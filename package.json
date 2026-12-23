@@ -21,7 +21,7 @@
 		"typecheck": "tsc --noEmit",
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
-		"test": "node --test test/package.test.ts",
+		"test": "node --test test/package.test.ts test/runs.test.ts",
 		"example": "node examples/collect.mjs"
 	},
 	"devDependencies": {

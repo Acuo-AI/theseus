@@ -1,6 +1,6 @@
 # Contributing to Theseus
 
-Start with the [clean install and example](README.md#run-the-example-from-source). Use a separate branch from `main` for each change. Open a pull request against `main` and include the behavior you checked, the results and any remaining risks. Update the relevant documentation or explain why the change needs none.
+Start with the [clean install and examples](README.md#run-the-examples). Use a separate branch from `main` for each change. Open a pull request against `main` and include the behavior you checked, the results and any remaining risks. Update the relevant documentation or explain why the change needs none.
 
 ## Local checks
 
@@ -11,9 +11,15 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 | `mise run check` | Checks formatting, lints, typechecks, builds and tests the package. |
 | `mise run ci` | Reinstalls from the lockfile and runs the same checks as the pull request. |
 | `mise run security` | Runs [Semgrep](https://semgrep.dev/docs/getting-started/quickstart) from your PATH and audits the locked npm dependencies. |
-| `mise run test` | Builds the package, packs it and tests the example in a separate process. |
+| `mise run test` | Tests run transitions and installs the packed release in a clean consumer. |
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
+
+## Run interface changes
+
+Use `mise run test` to exercise the source and the installed archive. The package test compiles a consumer against the shipped declarations. It compares local events and saved state with a worker that uses a different engine and restarts for each command. The cases include a plain reply, a calculation and a denied request. Run `mise exec -- node examples/calculator.mjs` after building to try the local handoff.
+
+Keep the host's record of actions independent from model output. Cover rejected results, cancellation and stale deliveries when changing a run transition. A change to the wire format needs a compatibility check against saved state.
 
 ## Prepare an independent release
 

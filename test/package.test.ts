@@ -96,4 +96,55 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		encoding: "utf8",
 	});
 	assert.equal(output.trimEnd(), "red kite");
+	for (const file of [
+		"examples/calculator.mjs",
+		"test/worker.mjs",
+		"test/host.mjs",
+	]) {
+		copyFileSync(file, join(consumer, file.split("/")[1]));
+	}
+	assert.equal(
+		execFileSync(process.execPath, ["calculator.mjs"], {
+			cwd: consumer,
+			encoding: "utf8",
+		}).trim(),
+		"12",
+	);
+	execFileSync(process.execPath, ["host.mjs"], { cwd: consumer });
+	writeFileSync(
+		join(consumer, "host.mts"),
+		`
+import {createHarness, protocolVersion, type Command, type Event, type RunState} from "@acuo/theseus";
+let saved:RunState|undefined;
+const harness=createHarness({
+store:{load:()=>saved,commit(next,expected){
+if((saved?.revision??0)!==expected)return false;
+saved=next;
+return true;
+}},
+async *model(turn,signal){
+if(!signal.aborted)yield {kind:"candidate",text:turn.input};
+},
+verifyResult:()=>false
+});
+const command:Command={version:protocolVersion,runId:"run",kind:"start",input:"Ready",instructions:"",tools:[]};
+const events:Event[]=[];
+for await(const event of harness.run(command))events.push(event);
+`,
+	);
+	execFileSync(
+		process.execPath,
+		[
+			join(process.cwd(), "node_modules", "typescript", "bin", "tsc"),
+			"--ignoreConfig",
+			"--noEmit",
+			"--strict",
+			"--target",
+			"ES2024",
+			"--module",
+			"NodeNext",
+			"host.mts",
+		],
+		{ cwd: consumer, stdio: "inherit" },
+	);
 });

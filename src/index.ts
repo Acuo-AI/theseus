@@ -1,3 +1,408 @@
+import { isDeepStrictEqual } from "node:util";
+
 export function collectText(chunks: readonly string[]): string {
 	return chunks.join("");
+}
+
+export const protocolVersion = 1;
+
+export type Json =
+	string | number | boolean | null | Json[] | { [key: string]: Json };
+type Fields = { [key: string]: Json };
+type Identity = { version: typeof protocolVersion; runId: string };
+type Position = Identity & { revision: number };
+
+export type Tool = { name: string; description: string; schema: Fields };
+export type ToolCall = { id: string; name: string; arguments: Fields };
+export type ToolResult = {
+	runId: string;
+	call: ToolCall;
+	outcome:
+		| { kind: "value"; value: Json }
+		| { kind: "effect"; receipt: Fields }
+		| { kind: "denied" | "failed"; reason: string };
+};
+export type Request = { input: string; instructions: string; tools: Tool[] };
+export type Command =
+	| (Identity & Request & { kind: "start" })
+	| (Position & { kind: "cancel" | "suspend" | "resume" })
+	| (Position & { kind: "results"; results: ToolResult[] });
+
+export type Proposal =
+	| { kind: "progress"; text: string }
+	| { kind: "calls"; calls: ToolCall[] }
+	| { kind: "candidate"; text: string };
+
+export type Event = Position &
+	(
+		| Proposal
+		| { kind: "started" | "suspended" | "cancelled" }
+		| { kind: "resumed"; pending: ToolCall[] }
+		| { kind: "accepted"; results: ToolResult[] }
+	);
+export type Turn = Identity & Request & { results: ToolResult[] };
+export type RunState = Turn &
+	Position & {
+		status: "running" | "waiting" | "suspended" | "cancelled" | "answered";
+		pending: ToolCall[];
+		candidate?: string;
+	};
+type Awaitable<T> = T | Promise<T>;
+export interface Store {
+	load(runId: string): Awaitable<RunState | undefined>;
+	commit(state: RunState, previousRevision: number): Awaitable<boolean>;
+}
+export type Model = (
+	turn: Turn,
+	signal: AbortSignal,
+) => AsyncIterable<Proposal>;
+export type Engine = (
+	turn: Turn,
+	model: Model,
+	signal: AbortSignal,
+) => AsyncIterable<Proposal>;
+export interface Adapters {
+	store: Store;
+	model: Model;
+	engine?: Engine;
+	verifyResult(result: ToolResult): Awaitable<boolean>;
+}
+
+function requireValid(condition: unknown, reason: string): asserts condition {
+	if (!condition) throw new Error(reason);
+}
+
+function copy<T>(value: T): T {
+	const decoded = JSON.parse(JSON.stringify(value));
+	requireValid(isDeepStrictEqual(value, decoded), "Use JSON-compatible data");
+	return decoded;
+}
+
+function object(value: unknown): value is Fields {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function identifier(value: unknown) {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function checkVersion(value: Identity) {
+	requireValid(
+		value?.version === protocolVersion,
+		`Unsupported contract version. Use version ${protocolVersion}.`,
+	);
+	requireValid(identifier(value.runId), "Provide a run ID");
+}
+
+function checkRequest(request: Request) {
+	requireValid(
+		typeof request.input === "string" &&
+			typeof request.instructions === "string" &&
+			Array.isArray(request.tools),
+		"Provide input, instructions and tools",
+	);
+	const seen = new Set<string>();
+	for (const tool of request.tools) {
+		requireValid(
+			identifier(tool?.name) &&
+				typeof tool.description === "string" &&
+				object(tool.schema) &&
+				!seen.has(tool.name),
+			"Describe each available tool once",
+		);
+		seen.add(tool.name);
+	}
+}
+
+function checkCalls(tools: Tool[], calls: ToolCall[]) {
+	const names = new Set(tools.map((tool) => tool.name));
+	const ids = new Set<string>();
+	for (const call of calls) {
+		requireValid(
+			identifier(call?.id) && !ids.has(call.id),
+			"Each call needs a unique ID",
+		);
+		requireValid(
+			names.has(call.name) && object(call.arguments),
+			"Use an available tool and an argument object",
+		);
+		ids.add(call.id);
+	}
+}
+
+function checkOutcome(result: ToolResult, runId: string) {
+	requireValid(result?.runId === runId, "Result belongs to another run");
+	const outcome = result.outcome;
+	switch (outcome?.kind) {
+		case "value":
+			requireValid(Object.hasOwn(outcome, "value"), "Supply the tool value");
+			break;
+		case "effect":
+			requireValid(
+				object(outcome.receipt) && Object.keys(outcome.receipt).length > 0,
+				"Supply the host receipt",
+			);
+			break;
+		case "failed":
+		case "denied":
+			requireValid(identifier(outcome.reason), "Supply the reason");
+			break;
+		default:
+			throw new Error("Unrecognized tool outcome");
+	}
+}
+
+function checkState(state: RunState, id: string) {
+	checkVersion(state);
+	checkRequest(state);
+	requireValid(
+		state.runId === id &&
+			Number.isSafeInteger(state.revision) &&
+			state.revision > 0,
+		"Invalid stored run or revision",
+	);
+	requireValid(
+		Array.isArray(state.pending) && Array.isArray(state.results),
+		"Invalid stored calls",
+	);
+	for (const result of state.results) checkOutcome(result, id);
+	checkCalls(state.tools, [
+		...state.results.map((r) => r.call),
+		...state.pending,
+	]);
+	requireValid(
+		["running", "waiting", "suspended", "answered", "cancelled"].includes(
+			state.status,
+		),
+		"Unknown run status",
+	);
+	requireValid(
+		state.status === "answered"
+			? typeof state.candidate === "string"
+			: state.candidate === undefined,
+		"Inconsistent answer",
+	);
+	if (state.status === "waiting")
+		requireValid(state.pending.length > 0, "No saved calls");
+	if (state.status === "running" || state.status === "answered")
+		requireValid(!state.pending.length, "Unresolved calls");
+}
+
+async function transition(
+	command: Command,
+	current: RunState | undefined,
+	verify: Adapters["verifyResult"],
+): Promise<[RunState, Event]> {
+	const { version, runId } = command;
+	if (command.kind === "start") {
+		requireValid(current === undefined, "Run already exists");
+		checkRequest(command);
+		const { input, instructions, tools } = command;
+		const position = { version, runId, revision: 1 };
+		return [
+			{
+				...position,
+				input,
+				instructions,
+				tools,
+				pending: [],
+				results: [],
+				status: "running",
+			},
+			{ ...position, kind: "started" },
+		];
+	}
+	requireValid(current, "Run not found");
+	requireValid(
+		command.revision === current.revision,
+		"Stale revision. Reload this run.",
+	);
+	requireValid(
+		current.status !== "answered" && current.status !== "cancelled",
+		"Run finished",
+	);
+	const position = { version, runId, revision: current.revision + 1 };
+	const next = { ...current, ...position };
+	switch (command.kind) {
+		case "suspend":
+			requireValid(current.status !== "suspended", "Run already suspended");
+			return [
+				{ ...next, status: "suspended" },
+				{ ...position, kind: "suspended" },
+			];
+		case "resume":
+			requireValid(
+				current.status === "suspended",
+				"Suspend the run before resuming it",
+			);
+			return [
+				{ ...next, status: next.pending.length ? "waiting" : "running" },
+				{ ...position, kind: "resumed", pending: next.pending },
+			];
+		case "cancel":
+			return [
+				{ ...next, status: "cancelled" },
+				{ ...position, kind: "cancelled" },
+			];
+		case "results": {
+			const { results } = command;
+			requireValid(
+				current.status === "waiting" &&
+					Array.isArray(results) &&
+					results.length === current.pending.length,
+				"Return one result per pending call",
+			);
+			for (const [index, result] of results.entries()) {
+				checkOutcome(result, runId);
+				requireValid(
+					isDeepStrictEqual(result.call, current.pending[index]),
+					"Match the original calls in order, including their arguments",
+				);
+			}
+			for (const result of results)
+				requireValid(
+					(await verify(copy(result))) === true,
+					"Host could not verify the result",
+				);
+			return [
+				{
+					...next,
+					status: "running",
+					results: [...next.results, ...results],
+					pending: [],
+				},
+				{ ...position, kind: "accepted", results },
+			];
+		}
+		default:
+			throw new Error("Unknown run command");
+	}
+}
+
+function finish(
+	state: RunState,
+	proposal: Exclude<Proposal, { kind: "progress" }>,
+): [RunState, Event] {
+	const position = {
+		version: state.version,
+		runId: state.runId,
+		revision: state.revision + 1,
+	};
+	if (proposal.kind === "calls") {
+		const { calls } = proposal;
+		requireValid(
+			Array.isArray(calls) && calls.length,
+			"Propose at least one call",
+		);
+		checkCalls(state.tools, [
+			...state.results.map((result) => result.call),
+			...calls,
+		]);
+		return [
+			{ ...state, ...position, status: "waiting", pending: calls },
+			{ ...position, kind: "calls", calls },
+		];
+	}
+	requireValid(
+		proposal.kind === "candidate" && typeof proposal.text === "string",
+		"Provide a candidate answer or calls",
+	);
+	return [
+		{ ...state, ...position, status: "answered", candidate: proposal.text },
+		{ ...position, kind: "candidate", text: proposal.text },
+	];
+}
+
+export function createHarness({
+	store,
+	model,
+	engine = (turn, call, signal) => call(turn, signal),
+	verifyResult,
+}: Adapters) {
+	const active = new Map<
+		string,
+		{ revision: number; controller: AbortController }
+	>();
+
+	async function current(position: Position) {
+		const latest = await store.load(position.runId);
+		if (latest === undefined) return false;
+		checkVersion(latest);
+		return (
+			latest.runId === position.runId && latest.revision === position.revision
+		);
+	}
+
+	function commit(state: RunState) {
+		return store.commit(copy(state), state.revision - 1);
+	}
+
+	async function* run(input: Command): AsyncGenerator<Event, void> {
+		checkVersion(input);
+		const command = copy(input);
+		const { runId, version } = command;
+		const saved = await store.load(runId);
+		if (saved !== undefined) checkState(saved, runId);
+		const [state, event] = await transition(
+			command,
+			saved === undefined ? undefined : copy(saved),
+			verifyResult,
+		);
+		requireValid(await commit(state), "Stale revision. Reload this run.");
+		const prior = active.get(runId);
+		if (prior && prior.revision >= state.revision) return;
+		const controller = new AbortController();
+		const { signal } = controller;
+		const { revision, input: prompt, instructions, tools, results } = state;
+		active.set(runId, { revision, controller });
+		prior?.controller.abort();
+		try {
+			if (!(await current(state)) || signal.aborted) return;
+			if (state.status !== "running") {
+				active.delete(runId);
+				yield copy(event);
+				return;
+			}
+			yield copy(event);
+			if (!(await current(state)) || signal.aborted) return;
+			const turn = copy({
+				version,
+				runId,
+				input: prompt,
+				instructions,
+				tools,
+				results,
+			});
+			for await (const output of engine(turn, model, signal)) {
+				if (!(await current(state)) || signal.aborted) return;
+				const proposal = copy(output);
+				if (proposal.kind === "progress") {
+					requireValid(
+						typeof proposal.text === "string",
+						"Provide progress text",
+					);
+					yield {
+						version,
+						runId,
+						revision,
+						kind: "progress",
+						text: proposal.text,
+					};
+					if (!(await current(state)) || signal.aborted) return;
+					continue;
+				}
+				const [next, update] = finish(state, proposal);
+				if ((await commit(next)) && (await current(next)) && !signal.aborted)
+					yield update;
+				return;
+			}
+			if (await current(state))
+				throw new Error("Engine stopped before proposing calls or an answer");
+		} catch (error) {
+			if (!signal.aborted) throw error;
+		} finally {
+			if (active.get(runId)?.controller === controller) active.delete(runId);
+		}
+	}
+	return { run };
 }
