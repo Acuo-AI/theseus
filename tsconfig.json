@@ -6,6 +6,7 @@
 		"strict": true,
 		"verbatimModuleSyntax": true,
 		"erasableSyntaxOnly": true,
+		"rewriteRelativeImportExtensions": true,
 		"noEmitOnError": true
 	},
 	"include": ["src", "test", "scripts"]
