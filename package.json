@@ -1,0 +1,29 @@
+{
+	"name": "@acuo/theseus",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./.build/index.d.ts",
+			"import": "./.build/index.js"
+		}
+	},
+	"files": [
+		".build"
+	],
+	"scripts": {
+		"fmt": "biome format src test examples package.json tsconfig.json tsconfig.build.json",
+		"lint": "biome lint --error-on-warnings src test examples",
+		"typecheck": "tsc --noEmit",
+		"build": "tsc -p tsconfig.build.json",
+		"test": "node --test test/package.test.ts",
+		"example": "node examples/collect.mjs"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.6.12",
+		"@types/node": "24.19.5",
+		"lefthook": "2.1.10",
+		"typescript": "6.0.3"
+	}
+}

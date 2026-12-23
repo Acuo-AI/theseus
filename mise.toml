@@ -1,0 +1,31 @@
+[tools]
+node = "24.20.0"
+
+[tasks.fmt]
+run = "npm run fmt"
+
+[tasks.lint]
+run = "npm run lint"
+
+[tasks.typecheck]
+run = "npm run typecheck"
+
+[tasks.build]
+run = "npm run build"
+
+[tasks.test]
+depends = ["build"]
+run = "npm test"
+
+[tasks.example]
+depends = ["build"]
+run = "npm run example"
+
+[tasks.check]
+depends = ["fmt", "lint", "typecheck", "test"]
+
+[tasks.ci]
+run = ["npm ci --ignore-scripts", "mise run check"]
+
+[tasks.security]
+run = ["semgrep scan --config p/typescript --metrics=off --error src test examples", "npm audit"]

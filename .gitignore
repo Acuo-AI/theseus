@@ -1,0 +1,6 @@
+.worktrees/
+node_modules/
+.build/
+*.tgz
+*.tsbuildinfo
+.DS_Store
