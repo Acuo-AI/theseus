@@ -1,6 +1,8 @@
 {
 	"name": "@acuo/theseus",
 	"version": "0.0.0",
+	"license": "Apache-2.0",
+	"description": "Standalone TypeScript harness for running agents inside an application or on its own.",
 	"private": true,
 	"type": "module",
 	"exports": {
@@ -10,13 +12,15 @@
 		}
 	},
 	"files": [
-		".build"
+		".build/index.js",
+		".build/index.d.ts"
 	],
 	"scripts": {
-		"fmt": "biome format src test examples package.json tsconfig.json tsconfig.build.json",
-		"lint": "biome lint --error-on-warnings src test examples",
+		"fmt": "biome format src test examples scripts package.json tsconfig.json tsconfig.build.json",
+		"lint": "biome lint --error-on-warnings src test examples scripts",
 		"typecheck": "tsc --noEmit",
 		"build": "tsc -p tsconfig.build.json",
+		"archive": "node scripts/pack.ts",
 		"test": "node --test test/package.test.ts",
 		"example": "node examples/collect.mjs"
 	},
