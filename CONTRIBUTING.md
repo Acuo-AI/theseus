@@ -1,6 +1,6 @@
 # Contributing to Theseus
 
-Start with the [clean install and example](README.md#run-the-example). Use a separate branch from `main` for each change. Open a pull request against `main` and include the behavior you checked, the results and any remaining risks. Update the relevant documentation or explain why the change needs none.
+Start with the [clean install and example](README.md#run-the-example-from-source). Use a separate branch from `main` for each change. Open a pull request against `main` and include the behavior you checked, the results and any remaining risks. Update the relevant documentation or explain why the change needs none.
 
 ## Local checks
 
@@ -14,6 +14,12 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 | `mise run test` | Builds the package, packs it and tests the example in a separate process. |
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
+
+## Prepare an independent release
+
+The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry point, its type declarations, package metadata, README and the Apache 2.0 license. The package test installs the same format in a fresh directory and checks its contents, lockfile, integrity and output.
+
+Only publish after release approval. Verify ownership of the npm scope and check the name, version and SHA-512 integrity of the exact archive before uploading it. After publication compare the registry's `dist.integrity` with the recorded value. Keep the previous consumer version and lockfile available for rollback. Theseus releases do not bump the application version.
 
 ## Review
 

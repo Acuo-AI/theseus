@@ -8,5 +8,5 @@
 		"erasableSyntaxOnly": true,
 		"noEmitOnError": true
 	},
-	"include": ["src", "test"]
+	"include": ["src", "test", "scripts"]
 }

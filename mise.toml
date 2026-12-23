@@ -17,6 +17,10 @@ run = "npm run build"
 depends = ["build"]
 run = "npm test"
 
+[tasks.archive]
+depends = ["build"]
+run = "npm run --silent archive"
+
 [tasks.example]
 depends = ["build"]
 run = "npm run example"
@@ -28,4 +32,4 @@ depends = ["fmt", "lint", "typecheck", "test"]
 run = ["npm ci --ignore-scripts", "mise run check"]
 
 [tasks.security]
-run = ["semgrep scan --config p/typescript --metrics=off --error src test examples", "npm audit"]
+run = ["semgrep scan --config p/typescript --metrics=off --error src test examples scripts", "npm audit"]
