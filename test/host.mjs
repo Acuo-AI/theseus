@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHarness } from "@acuo/theseus";
 import { request, scriptedModel } from "./calculator.mjs";
 
-async function calculate(remote, permit) {
+async function exercise(remote, start, permit) {
 	let authorized;
 	let current;
 	const events = [];
@@ -43,7 +43,18 @@ async function calculate(remote, permit) {
 			for await (const event of harness.run(command)) events.push(event);
 		}
 	}
-	await send(request);
+	await send(start);
+	if (!start.tools.length) {
+		assert.deepEqual(
+			events.map((e) => e.kind),
+			["started", "progress", "candidate"],
+		);
+		assert.equal(events.at(-1).text, start.input);
+		assert.equal(current.candidate, start.input);
+		assert.deepEqual(current.results, []);
+		assert.deepEqual(current.pending, []);
+		return { events, current };
+	}
 	const { version, runId, calls, revision } = events.at(-1);
 	assert.deepEqual(calls, [
 		{ id: "C", name: "add", arguments: { left: 7, right: 5 } },
@@ -97,8 +108,15 @@ async function calculate(remote, permit) {
 	);
 	return { events, current };
 }
+const plain = {
+	...request,
+	input: "Hello",
+	instructions: "Repeat the input.",
+	tools: [],
+};
+assert.deepEqual(await exercise(true, plain), await exercise(false, plain));
 for (const permit of [true, false])
 	assert.deepEqual(
-		await calculate(true, permit),
-		await calculate(false, permit),
+		await exercise(true, request, permit),
+		await exercise(false, request, permit),
 	);

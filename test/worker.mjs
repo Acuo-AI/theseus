@@ -16,6 +16,9 @@ const store = {
 const harness = createHarness({
 	store,
 	model: scriptedModel,
+	async *engine(turn, model, signal) {
+		if (!signal.aborted) yield* model(turn, signal);
+	},
 	verifyResult: (result) => isDeepStrictEqual(result, authorized),
 });
 try {

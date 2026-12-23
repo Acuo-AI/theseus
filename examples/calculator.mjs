@@ -20,7 +20,12 @@ export const request = {
 	],
 };
 
-export async function* scriptedModel({ results }) {
+export async function* scriptedModel({ results, tools, input }) {
+	if (!tools.length) {
+		yield { kind: "progress", text: "Reading the request" };
+		yield { kind: "candidate", text: input };
+		return;
+	}
 	if (!results.length) {
 		yield { kind: "progress", text: "Adding the numbers" };
 		yield {

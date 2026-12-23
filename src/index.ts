@@ -333,11 +333,8 @@ export function createHarness({
 		);
 	}
 
-	async function save(state: RunState) {
-		return (
-			(await store.commit(copy(state), state.revision - 1)) &&
-			(await current(state))
-		);
+	function commit(state: RunState) {
+		return store.commit(copy(state), state.revision - 1);
 	}
 
 	async function* run(input: Command): AsyncGenerator<Event, void> {
@@ -351,22 +348,21 @@ export function createHarness({
 			saved === undefined ? undefined : copy(saved),
 			verifyResult,
 		);
-		requireValid(await save(state), "Stale revision. Reload this run.");
+		requireValid(await commit(state), "Stale revision. Reload this run.");
 		const prior = active.get(runId);
-		if (prior && prior.revision < state.revision) {
-			active.delete(runId);
-			prior.controller.abort();
-		}
-		if (state.status !== "running") {
-			yield copy(event);
-			return;
-		}
-
+		if (prior && prior.revision >= state.revision) return;
 		const controller = new AbortController();
 		const { signal } = controller;
 		const { revision, input: prompt, instructions, tools, results } = state;
 		active.set(runId, { revision, controller });
+		prior?.controller.abort();
 		try {
+			if (!(await current(state)) || signal.aborted) return;
+			if (state.status !== "running") {
+				active.delete(runId);
+				yield copy(event);
+				return;
+			}
 			yield copy(event);
 			if (!(await current(state)) || signal.aborted) return;
 			const turn = copy({
@@ -392,11 +388,12 @@ export function createHarness({
 						kind: "progress",
 						text: proposal.text,
 					};
-					if (signal.aborted || !(await current(state))) return;
+					if (!(await current(state)) || signal.aborted) return;
 					continue;
 				}
 				const [next, update] = finish(state, proposal);
-				if ((await save(next)) && !signal.aborted) yield update;
+				if ((await commit(next)) && (await current(next)) && !signal.aborted)
+					yield update;
 				return;
 			}
 			if (await current(state))

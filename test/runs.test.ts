@@ -89,6 +89,43 @@ function fixture(model: Model = pair, engine?: Engine) {
 	};
 }
 
+function notebookHost(state: () => RunState, allowed = true) {
+	const notebook: string[] = [];
+	const recorded: ToolResult[] = [];
+	let attempts = 0;
+	function handle(event: Event) {
+		if (event.kind !== "calls") return;
+		const saved = state();
+		if (
+			saved.status !== "waiting" ||
+			saved.runId !== event.runId ||
+			saved.revision !== event.revision
+		)
+			return;
+		assert.deepEqual(event.calls, saved.pending);
+		for (const call of event.calls) {
+			if (!allowed) {
+				recorded.push({
+					runId: event.runId,
+					call,
+					outcome: { kind: "denied", reason: "No grant" },
+				});
+				continue;
+			}
+			attempts++;
+			const { text } = call.arguments;
+			assert.ok(typeof text === "string");
+			notebook.push(text);
+			recorded.push({
+				runId: event.runId,
+				call,
+				outcome: { kind: "effect", receipt: { line: notebook.length, text } },
+			});
+		}
+	}
+	return { handle, recorded, notebook, attempts: () => attempts };
+}
+
 test("the stream separates an answer from evidence and the caller can swap engines", async () => {
 	const model: Model = async function* (turn) {
 		assert.equal(turn.input, start.input);
@@ -116,6 +153,7 @@ test("the stream separates an answer from evidence and the caller can swap engin
 	});
 	assert.deepEqual(original.state().results, []);
 	assert.deepEqual(await read(other.connect().run(start)), events);
+	assert.deepEqual(other.state(), original.state());
 	assert.equal(invoked, 1);
 });
 
@@ -213,21 +251,19 @@ test("denial returns no proof of a write", async () => {
 		else yield { kind: "candidate", text: turn.results[0].outcome.kind };
 	});
 	const h = f.connect();
-	await read(h.run(start));
+	const host = notebookHost(f.state, false);
+	for await (const event of h.run(start)) host.handle(event);
 	const out = await read(
 		h.run({
 			...header,
 			revision: 2,
 			kind: "results",
-			results: [
-				{
-					runId: header.runId,
-					call: a,
-					outcome: { kind: "denied", reason: "No grant" },
-				},
-			],
+			results: host.recorded,
 		}),
 	);
+	for (const event of out) host.handle(event);
+	assert.equal(host.attempts(), 0);
+	assert.deepEqual(host.notebook, []);
 	assert.deepEqual(out.at(-1), {
 		...header,
 		revision: 4,
@@ -240,8 +276,15 @@ test("denial returns no proof of a write", async () => {
 test("stop between proposal and handoff leaves zero results even after restart", async () => {
 	const f = fixture();
 	const h = f.connect();
-	await read(h.run(start));
-	await read(h.run({ ...header, kind: "cancel", revision: 2 }));
+	const host = notebookHost(f.state);
+	const queued = await read(h.run(start));
+	assert.equal(queued.at(-1)?.kind, "calls");
+	for await (const event of h.run({ ...header, kind: "cancel", revision: 2 }))
+		host.handle(event);
+	for (const event of queued) host.handle(event);
+	assert.equal(host.attempts(), 0);
+	assert.deepEqual(host.notebook, []);
+	assert.deepEqual(host.recorded, []);
 	const stopped = structuredClone(f.state());
 	assert.deepEqual(stopped.results, []);
 	assert.equal(stopped.status, "cancelled");
@@ -421,25 +464,75 @@ test("a paused stream never advances its producer after Stop", async () => {
 	assert.equal(advanced, false);
 });
 
-test("an interrupted delivery uses the saved evidence and performs exactly two writes", async () => {
-	const notebook: string[] = [];
-	const recorded: ToolResult[] = [];
-	let attempts = 0;
-	const f = fixture();
-	function handle(event: Event) {
-		if (event.kind !== "calls") return;
-		for (const call of event.calls) {
-			attempts++;
-			const { text } = call.arguments;
-			assert.ok(typeof text === "string");
-			notebook.push(text);
-			recorded.push({
-				runId: event.runId,
-				call,
-				outcome: { kind: "effect", receipt: { line: notebook.length, text } },
-			});
+function delayRead(store: Store, revision: number) {
+	const captured = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const load = store.load;
+	store.load = async (id) => {
+		const snapshot = await load(id);
+		if (snapshot?.revision === revision) {
+			store.load = load;
+			captured.resolve();
+			await release.promise;
 		}
-	}
+		return snapshot;
+	};
+	return { captured: captured.promise, release: release.resolve };
+}
+
+test("a delayed start cannot take ownership from a resumed model", async () => {
+	const running = Promise.withResolvers<AbortSignal>();
+	const finish = Promise.withResolvers<void>();
+	const f = fixture(async function* (_, signal) {
+		running.resolve(signal);
+		await finish.promise;
+		yield { kind: "calls", calls: [a] };
+	});
+	const h = f.connect();
+	const delayed = delayRead(f.store, 1);
+	const original = h.run(start);
+	const first = original.next();
+	await delayed.captured;
+	await read(h.run({ ...header, kind: "suspend", revision: 1 }));
+	const resumed = read(h.run({ ...header, kind: "resume", revision: 2 }));
+	const signal = await running.promise;
+	delayed.release();
+	const stale = await first;
+	await read(h.run({ ...header, kind: "cancel", revision: 3 }));
+	finish.resolve();
+	assert.equal(signal.aborted, true);
+	assert.equal(stale.done, true);
+	assert.deepEqual(await resumed, [
+		{ ...header, kind: "resumed", revision: 3, pending: [] },
+	]);
+	assert.equal(f.seen.length, 1);
+	assert.equal(f.state().status, "cancelled");
+});
+
+test("Stop during a progress read does not advance the producer", async () => {
+	let advanced = false;
+	const f = fixture(async function* () {
+		yield { kind: "progress", text: "Working" };
+		advanced = true;
+		yield { kind: "calls", calls: [a] };
+	});
+	const h = f.connect();
+	const stream = h.run(start);
+	await stream.next();
+	await stream.next();
+	const delayed = delayRead(f.store, 1);
+	const next = stream.next();
+	await delayed.captured;
+	await read(h.run({ ...header, kind: "cancel", revision: 1 }));
+	delayed.release();
+	assert.equal((await next).done, true);
+	assert.equal(advanced, false);
+	assert.deepEqual(f.state().pending, []);
+});
+
+test("an interrupted delivery uses the saved evidence and performs exactly two writes", async () => {
+	const f = fixture();
+	const { notebook, recorded, attempts, handle } = notebookHost(f.state);
 	for await (const event of f.connect().run(start)) handle(event);
 	const saved = structuredClone(f.state());
 	assert.deepEqual(notebook, ["Iris", "Moss"]);
@@ -472,7 +565,7 @@ test("an interrupted delivery uses the saved evidence and performs exactly two w
 		results: recorded,
 	}))
 		handle(event);
-	assert.equal(attempts, 2);
+	assert.equal(attempts(), 2);
 	assert.deepEqual(notebook, ["Iris", "Moss"]);
 	assert.deepEqual(f.state().results, receipts);
 	assert.equal(f.seen.length, 2);
