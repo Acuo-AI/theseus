@@ -27,9 +27,15 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## Engine changes
+
+Run `mise exec -- node examples/dsh.mjs` after building. The [engine tests](test/dsh.test.ts) check requests, tool order, interruption, error paths and summary behavior against scripted conversations from the [original runtime](THIRD-PARTY-NOTICES.md). The [installed comparison](test/engine.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
+
+Compare the messages and tool outcomes that cross the host boundary. The adapter uses JSON objects for arguments and stores a full session checkpoint with the run. The original sidecar uses argument strings and can transmit event deltas. Its frames and saved files belong to the host. Keep the DSH packages pinned together and check their notices when updating them.
+
 ## Prepare an independent release
 
-The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry points, their type declarations, package metadata, README and the Apache 2.0 license. The package test installs the real archive offline in a fresh directory. It uses the locked runtime dependencies cached by the project install and checks the installed bytes, lockfile, declarations, integrity and example output.
+The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry points, their type declarations, package metadata, README, license and engine notices. The package test installs the real archive offline in a fresh directory. It uses the locked runtime dependencies cached by the project install and checks the installed bytes, lockfile, declarations, integrity and example output.
 
 Only publish after release approval. Verify ownership of the npm scope and check the name, version and SHA-512 integrity of the exact archive before uploading it. After publication compare the registry's `dist.integrity` with the recorded value. Keep the previous consumer version and lockfile available for rollback. Theseus releases do not bump the application version.
 

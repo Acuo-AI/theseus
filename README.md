@@ -20,9 +20,10 @@ mise run ci
 mise run example
 mise exec -- node examples/calculator.mjs
 mise exec -- node examples/dispatch.mjs
+mise exec -- node examples/dsh.mjs
 ```
 
-The [text example](examples/collect.mjs) joins three chunks and prints `red kite`. The [calculator](examples/calculator.mjs) asks for a tool, adds 7 and 5 locally and prints `12`. The [dispatch example](examples/dispatch.mjs) runs the same request through a registered local handler and prints `12`. All three run without credentials, an application or a model server.
+The [text example](examples/collect.mjs) prints `red kite`. The [calculator](examples/calculator.mjs), [registered handler](examples/dispatch.mjs) and [DSH engine](examples/dsh.mjs) all add 7 and 5 and print `12`. They run without credentials, an application or a model server.
 
 ## Drive a run
 
@@ -129,6 +130,28 @@ The default engine calls `model(turn, signal)`. Supply an `engine(turn, model, s
 
 Only serializable messages and caller-managed state need to travel between processes. Keep adapters, credentials and permission checks on the side that owns them. The [test host](test/host.mjs) and [worker](test/worker.mjs) use JSON on standard input and output to compare a local conversation with a new process for each command. The same interface works with other transports.
 
+### Use the DSH engine
+
+Select the engine when you create the harness. Set the context window and output budget in tokens for your model. The output budget must fit inside the window.
+
+```js
+import { createHarness } from "@acuo/theseus";
+import { createDshEngine } from "@acuo/theseus/dsh";
+
+const engine = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
+const harness = createHarness({ store, model, verifyResult, engine });
+```
+
+DSH assembles the prompt, manages conversation history and requests summaries when context runs low. It calls your `model(turn, signal, context)`. Send `context.messages` in order. They include the instructions and any tool calls and replies still in context. Use `turn.tools` for the current definitions and `context.toolChoice` for the request. On a `compaction` request, return a summary as a candidate with no calls. DSH uses the summary internally. On a `conversation` request, return calls or a candidate answer. Mark cut-off output with `truncated: true` and throw on a provider error. Neither can finish the run successfully.
+
+If a summary fails, DSH can make a fresh conversation request with the original messages. A failed summary never becomes an answer or a tool request.
+
+Pass tool arguments as JSON objects. Invalid JSON must be handled by the model adapter before a call can reach the host. Text alongside calls appears as progress. The host still handles permission, execution and verification. String results pass through to the model. Other values and receipts become JSON text. Denials and failures supply the reason.
+
+Save the entire run, including its optional `checkpoint`, in one commit. The checkpoint contains the engine's private session history, which can include model reasoning. Protect it like the conversation. Keep it out of events and model requests. After a restart, use the same engine to resume that run. DSH checks pending calls against its log before resuming or accepting results. When resuming a checkpoint, the harness asks the host to verify saved results again against independent evidence. This also covers an interruption just after acceptance. A summary changes the active conversation but leaves the host's verified results intact.
+
+Custom engines can use the fourth argument, `session`, to read `session.checkpoint` and stage a replacement with `session.save(value)` before yielding calls. The harness commits that value only with the new batch. A custom engine can supply `validate(state)` to reject an incompatible checkpoint before `resume` or `results`.
+
 ## Prepare a package
 
 Run `mise run archive` after setup. It writes a versioned npm archive under `.build/` and prints its filename, contents and SHA-512 integrity. This command works offline. It leaves the registry and any applications using Theseus unchanged.
@@ -138,3 +161,5 @@ Applications pin their own versions of `@acuo/theseus`. A release becomes availa
 ## License
 
 [Apache License 2.0](LICENSE)
+
+See [engine notices](THIRD-PARTY-NOTICES.md) for the adapted runtime and its dependencies.
