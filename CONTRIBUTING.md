@@ -89,6 +89,8 @@ Save a failure or denial before and after a verified receipt for the same call. 
 
 Let a failure prompt a second append. Restore the original receipt while saving calls or the answer, during authorization, before the write and after a restart. Check that the old approval and answer are stale and the corrected request can finish. Repeat with another append already completed in the interrupted batch. Preserve that receipt, grant the remaining work separately and check the final line count after one more correction.
 
+Hold the journal acknowledgement while another worker checks its signal before writing. Correct the request again before the unused replacement call runs. Test a verified receipt arriving before and after acceptance of a user decision. Check that the original decision survives alongside the service proof. Expire a trail fact while drafting, saving and checking delivery. Keep any remaining verified facts.
+
 ## Session changes
 
 Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.

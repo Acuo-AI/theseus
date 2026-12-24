@@ -304,7 +304,15 @@ export function createAssignment(options: AssignmentOptions) {
 							return false;
 					}
 					const report = await inspect.check(event.request);
-					if (report && !report.unresolved) return false;
+					const outcome = report?.results[0]?.outcome;
+					if (
+						report &&
+						!report.unresolved &&
+						(!outcome ||
+							outcome.kind === "effect" ||
+							(outcome.kind === "value" && !inspect.confirmed(event.request)))
+					)
+						return false;
 					if (await inspect.unchanged()) break;
 				}
 			} catch (error) {
@@ -372,7 +380,7 @@ export function createAssignment(options: AssignmentOptions) {
 	}
 
 	async function replaceUnused(saved: AssignmentState) {
-		if (!recovery || !saved.replaced) return;
+		if (!recovery || !saved.replaced || !saved.current.pending.length) return;
 		const { runId, pending, results } = saved.current;
 		const { journal } = recovery;
 		const offset = results.length;
@@ -399,13 +407,27 @@ export function createAssignment(options: AssignmentOptions) {
 		};
 		delete next.receiptCheck;
 		try {
-			if (await journal.commit(next, record.revision))
+			if (await journal.commit(next, record.revision)) {
 				guard?.(journal, offset, next);
+				return;
+			}
 		} catch (error) {
 			const latest = await journal.load(runId, offset);
 			if (!isDeepStrictEqual(latest, next)) throw error;
 			guard?.(journal, offset, latest);
+			return;
 		}
+		const latest = await journal.load(runId, offset);
+		if (!latest || latest.revision <= record.revision)
+			throw new Error("Could not save the replacement calls");
+		if (
+			!isDeepStrictEqual(
+				latest.entries.map((entry) => entry.call),
+				pending,
+			)
+		)
+			return replaceUnused(saved);
+		guard?.(journal, offset, latest);
 	}
 
 	async function dispatch(
@@ -435,15 +457,16 @@ export function createAssignment(options: AssignmentOptions) {
 			return connected[method](event, local);
 		const revoke = new AbortController();
 		const evidence = saved.proposal.evidence;
-		const release = observeReceipts(recovery.journal, (record) => {
-			for (const prior of evidence) {
-				if (record.runId !== prior.runId) continue;
-				const entry = record.entries.find((item) =>
-					isDeepStrictEqual(item.call, prior.call),
-				);
-				if (entry?.kind === "stored" && !isDeepStrictEqual(entry.result, prior))
-					revoke.abort();
-			}
+		const release = observeReceipts(recovery.journal, (proof) => {
+			if (
+				evidence.some(
+					(prior) =>
+						prior.runId === proof.runId &&
+						isDeepStrictEqual(prior.call, proof.call) &&
+						!isDeepStrictEqual(prior, proof),
+				)
+			)
+				revoke.abort();
 		});
 		try {
 			return await connected[method](
@@ -494,7 +517,10 @@ export function createAssignment(options: AssignmentOptions) {
 				throw new Error("Invalid saved operation batch");
 			if (index < offset + size) {
 				const entry = batch.entries[index - offset];
-				if (entry.kind !== "stored" || entry.result.outcome.kind === "value")
+				if (
+					entry.kind !== "confirmed" &&
+					(entry.kind !== "stored" || entry.result.outcome.kind === "value")
+				)
 					return;
 				return {
 					...previous,
@@ -631,22 +657,20 @@ export function createAssignment(options: AssignmentOptions) {
 						continue;
 					}
 					if (!(await relevant(request))) continue;
-					if (result.outcome.kind !== "value") {
-						const batch = await acceptedBatch(previous, index);
-						if (batch) {
-							const report = await reconcile(batch, new Set([result.call.id]));
-							const [receipt] = report.results;
-							if (
-								receipt &&
-								(receipt.outcome.kind === "effect" ||
-									result.outcome.kind !== "effect") &&
-								isDeepStrictEqual(receipt.call, result.call)
-							) {
-								evidence.push(receipt);
-								continue;
-							}
-							return blocked(request);
+					const batch = await acceptedBatch(previous, index);
+					if (batch) {
+						const report = await reconcile(batch, new Set([result.call.id]));
+						const [receipt] = report.results;
+						if (
+							receipt &&
+							(receipt.outcome.kind === "effect" ||
+								result.outcome.kind !== "effect") &&
+							isDeepStrictEqual(receipt.call, result.call)
+						) {
+							evidence.push(receipt);
+							continue;
 						}
+						return blocked(request);
 					}
 					if ((await adapters.verifyResult(structuredClone(result))) === true)
 						evidence.push(result);
@@ -691,6 +715,15 @@ export function createAssignment(options: AssignmentOptions) {
 		}
 		return {
 			unchanged,
+			confirmed: ({ runId, call }: ToolRequest) =>
+				snapshots.some(
+					(snapshot) =>
+						snapshot.runId === runId &&
+						snapshot.record?.entries.some(
+							(item) =>
+								item.kind === "confirmed" && isDeepStrictEqual(item.call, call),
+						),
+				),
 			collect,
 			reconcile,
 			check: (request: ToolRequest) => checkRequested(request, false),
@@ -756,6 +789,7 @@ export function createAssignment(options: AssignmentOptions) {
 		};
 		let retained: ToolResult[] = [];
 		if (prior.pending.length && recovery) {
+			await replaceUnused(saved);
 			const inspector = inspection(saved, new AbortController().signal);
 			if (retry) await inspector.retry(retry);
 			const report = await inspector.reconcile(
@@ -877,8 +911,7 @@ export function createAssignment(options: AssignmentOptions) {
 		const controller = new AbortController();
 		let interrupted: AssignmentState | undefined;
 		async function changed(saved: AssignmentState) {
-			if (!evidence.some(({ outcome }) => outcome.kind !== "value"))
-				return false;
+			if (!evidence.length) return false;
 			const checked = await review(saved, evidence, controller.signal);
 			if (!checked.request && isDeepStrictEqual(checked.evidence, evidence))
 				return false;
@@ -916,6 +949,7 @@ export function createAssignment(options: AssignmentOptions) {
 							saved.current.revision !== command.revision
 						)
 							return false;
+						await replaceUnused(saved);
 					} else if (saved) return false;
 					const history = saved?.previous ?? [];
 					let proposal: AssignmentState["proposal"];
@@ -928,7 +962,7 @@ export function createAssignment(options: AssignmentOptions) {
 						proposal = saved.proposal;
 					else if (
 						(next.status === "waiting" || next.status === "answered") &&
-						evidence.some(({ outcome }) => outcome.kind !== "value")
+						evidence.length
 					) {
 						proposal = { evidence };
 						if (saved?.current.checkpoint !== undefined)
@@ -986,6 +1020,7 @@ export function createAssignment(options: AssignmentOptions) {
 				)
 					break;
 				modelRevision = event.revision;
+				if (saved.current.status === "waiting") await replaceUnused(saved);
 				if (
 					saved.proposal &&
 					saved.current.status !== "suspended" &&

@@ -135,7 +135,7 @@ async function evidenceFilter(source) {
 		assert.equal(report.status, "complete");
 		const saved = journal.load(guide.runId, 0);
 		assert.equal((await send(owner, replace(initial))).text, answer);
-		assert.deepEqual(verified, ["forecast", "map"]);
+		assert.deepEqual(verified, Array(3).fill(["forecast", "map"]).flat());
 		assert.deepEqual(journal.load(guide.runId, 0), saved);
 		return;
 	}
@@ -150,7 +150,7 @@ async function evidenceFilter(source) {
 	assert.equal(corrected.text, answer);
 	assert.equal((await original.next()).value.kind, "superseded");
 	assert.deepEqual(store.load("hike").previous[0].results, results);
-	assert.deepEqual(verified, ["forecast", "map"]);
+	assert.deepEqual(verified, Array(3).fill(["forecast", "map"]).flat());
 }
 
 async function race(first, engine) {
@@ -1736,6 +1736,32 @@ async function lateProposal(split, stage, direct = false) {
 		assert.equal(await owner.isCurrent(event), true);
 		const old = answer ? await owner.retryDelivery(event.runId) : event;
 		if (stage === "restart") await f.suspend();
+		if (stage === "starting") {
+			const started = Promise.withResolvers(),
+				ack = Promise.withResolvers();
+			const commit = f.journal.commit;
+			f.journal.commit = async (next, previous) => {
+				if (
+					next.runId === "notes" &&
+					next.entries.at(-1).result?.outcome.kind === "effect" &&
+					f.batch().revision === previous
+				) {
+					f.host.failed = true;
+					started.resolve();
+					await ack.promise;
+					f.host.failed = false;
+				}
+				return commit(next, previous);
+			};
+			const settling = finishOriginal();
+			await started.promise;
+			assert.equal(
+				(await owner.dispatcher.dispatch(event)).status,
+				"cancelled",
+			);
+			ack.resolve();
+			await settling;
+		}
 		if (!["permission", "claim", "local"].includes(stage))
 			await finishOriginal();
 		if (!answer) {
@@ -1819,10 +1845,32 @@ async function replacementOperations(split, stage, direct = false) {
 	const fern = { ...lines[0], id: "3", arguments: { text: "Fern" } };
 	const poppy = { ...fern, id: "4", arguments: { text: "Poppy" } };
 	const moss = lines[1];
-	const ready = stage === "ready";
+	const second = stage === "second" || stage === "suspended";
+	const ready = stage === "ready" || second;
 	const accepted = stage === "accepted";
-	const live = stage === "live";
+	const delayed = ["before", "held", "lostAck", "failedAck"].includes(stage);
+	const live = stage === "live" || delayed;
 	const lost = stage === "lost";
+	const publishing = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	if (delayed) {
+		const commit = f.journal.commit;
+		f.journal.commit = async (next, previous) => {
+			if (
+				next.runId !== "notes" ||
+				next.entries.at(-1).result?.outcome.kind !== "effect" ||
+				f.batch().revision !== previous
+			)
+				return commit(next, previous);
+			if (stage !== "before") assert.equal(commit(next, previous), true);
+			publishing.resolve();
+			await release.promise;
+			if (stage === "lostAck") throw new Error("No acknowledgement");
+			if (stage === "failedAck") return false;
+			return stage === "before" ? commit(next, previous) : true;
+		};
+	}
+	let cancelled;
 	const finish = async () => {
 		f.host.failed = false;
 		f.host.saved = undefined;
@@ -1844,7 +1892,19 @@ async function replacementOperations(split, stage, direct = false) {
 	};
 	handler.execute = async (request, { signal }) => {
 		if (request.call.id === moss.id) {
-			await finish();
+			const settled = finish();
+			if (delayed) {
+				await publishing.promise;
+				cancelled = AbortSignal.any([signal]).aborted;
+				try {
+					signal.throwIfAborted();
+					return await execute(request);
+				} finally {
+					release.resolve();
+					await settled;
+				}
+			}
+			await settled;
 			signal.throwIfAborted();
 		}
 		const result = await execute(request);
@@ -1888,6 +1948,7 @@ async function replacementOperations(split, stage, direct = false) {
 	}
 	const stale = await createAssignment(f.options).dispatcher.dispatch(original);
 	assert.ok(["stale", "cancelled"].includes(stale.status));
+	if (delayed) assert.equal(cancelled, true);
 	assert.deepEqual(
 		f.ledger.map((r) => r.call),
 		ready || live ? lines : [...lines, fern],
@@ -1895,6 +1956,29 @@ async function replacementOperations(split, stage, direct = false) {
 	assert.equal(await createAssignment(f.options).isCurrent(original), false);
 	await f.suspend();
 	let event = await f.resume();
+	if (second) {
+		assert.deepEqual(event.calls, [fern]);
+		const owner = createAssignment(f.options);
+		const pending = stage === "suspended" ? await f.suspend() : event;
+		f.options.model = async function* (turn) {
+			assert.deepEqual(turn.evidence, f.ledger);
+			yield { kind: "candidate", text: "Iris 1, Moss 2" };
+		};
+		const revised = await send(createAssignment(f.options), {
+			...replace(pending, "Give only the two line numbers. Do not add Fern."),
+			nextRunId: "count",
+		});
+		assert.equal(revised.text, "Iris 1, Moss 2");
+		assert.equal((await owner.retryDelivery("count")).text, revised.text);
+		assert.equal(await owner.isCurrent(event), false);
+		assert.equal((await owner.dispatcher.dispatch(event)).status, "stale");
+		assert.deepEqual(grants, [moss]);
+		assert.deepEqual(
+			f.ledger.map((r) => r.call),
+			lines,
+		);
+		return;
+	}
 	if (lost || live) {
 		assert.equal(event.kind, "unresolved");
 		assert.equal(event.request.runId, "replacement");
@@ -1952,9 +2036,233 @@ async function replacementOperations(split, stage, direct = false) {
 	}
 }
 
+async function lateConfirmation(split, accepted, occurred, stage) {
+	const late = stage === "worker";
+	const f = await correctedNotebook(late ? "delay" : "lost", split);
+	const verify = f.options.verifyResult;
+	const decision = { kind: "value", value: { confirmedBy: "user", occurred } };
+	f.options.verifyResult = (result) =>
+		verify(result) ||
+		(isDeepStrictEqual(result.outcome, decision) &&
+			f.batch().entries.at(-1).kind === "confirmed");
+	const owner = createAssignment(f.options);
+	if (late) await f.suspend();
+	const event = late
+		? await f.resume()
+		: { ...position(f.current()), kind: "calls", calls: f.current().pending };
+	const held = await owner.dispatcher.dispatch(event);
+	assert.equal(held.status, "missing");
+	assert.equal(
+		await owner.dispatcher.confirm(event, { ...held.unresolved, occurred }),
+		true,
+	);
+	if (accepted) {
+		const report = await owner.dispatcher.dispatch(event);
+		assert.equal(report.userConfirmations, 1);
+		assert.deepEqual(report.results.at(-1).outcome, decision);
+		const stream = owner.run({
+			...position(f.current()),
+			kind: "results",
+			results: report.results,
+		});
+		assert.equal((await stream.next()).value.kind, "accepted");
+		await stream.return();
+	}
+	const before = structuredClone(f.current());
+	const lookups = f.lookups.length;
+	if (stage === "correct" || stage === "expired") f.host.saved = f.ledger[1];
+	if (stage === "delivery") f.host.saved = f.ledger[0];
+	let attempts = 0;
+	if (stage === "rejected" || stage === "acknowledgement") {
+		f.host.saved = f.ledger[1];
+		const commit = f.journal.commit;
+		f.journal.commit = (next, previous) => {
+			if (next.entries.at(-1).result && ++attempts === 1) {
+				if (stage === "rejected") return false;
+				assert.equal(commit(next, previous), true);
+				throw new Error("No acknowledgement");
+			}
+			return commit(next, previous);
+		};
+	}
+	if (late) {
+		f.release.resolve();
+		assert.equal((await f.running).status, "stale");
+	}
+	f.options.model = async function* (turn) {
+		const proof = turn.evidence.at(-1).outcome;
+		if (proof.kind === "value") {
+			assert.deepEqual(proof, decision);
+			if (stage === "proposal") f.host.saved = f.ledger[1];
+		}
+		yield {
+			kind: "candidate",
+			text:
+				proof.kind === "effect" ? "Iris 1, Moss 2" : "No verified line number",
+		};
+	};
+	let result = await f.correct();
+	if (stage === "rejected") {
+		assert.equal(attempts, 1);
+		assert.equal(result.kind, "unresolved");
+		assert.equal(await owner.isCurrent(result), true);
+		result = await f.resume();
+		assert.equal(attempts, 2);
+	}
+	if (stage === "acknowledgement") assert.equal(attempts, 1);
+	if (stage === "expired") {
+		f.ledger[1] = renewed(f.ledger[1]);
+		assert.equal(await owner.isCurrent(result), false);
+		const paused = await f.resume();
+		assert.equal(paused.kind, "unresolved");
+		assert.deepEqual(paused.request, held.unresolved);
+		f.host.proof = f.ledger[1];
+		result = await f.retry();
+	}
+	if (stage === "delivery") {
+		assert.equal(result.text, "No verified line number");
+		assert.equal(await owner.isCurrent(result), true);
+		f.host.saved = f.ledger[1];
+		assert.equal(await owner.isCurrent(result), false);
+		assert.equal(await owner.retryDelivery(result.runId), undefined);
+		result = await f.resume();
+	}
+	assert.equal(result.text, "Iris 1, Moss 2");
+	assert.deepEqual(f.store.load("book").previous, [before]);
+	f.host.saved = undefined;
+	assert.equal((await owner.retryDelivery(result.runId)).text, result.text);
+	const again = await send(createAssignment(f.options), {
+		...replace(result, "Check the service receipt for Moss."),
+		nextRunId: "again",
+	});
+	assert.equal(again.text, result.text);
+	const entry = f.batch().entries.at(-1);
+	assert.equal(entry.kind, "confirmed");
+	assert.equal(entry.occurred, occurred);
+	assert.deepEqual(entry.result, f.ledger[1]);
+	const retries = Number(stage === "expired");
+	assert.equal(f.lookups.length, lookups + retries);
+	assert.equal(f.batch().userRetries, retries);
+	assert.deepEqual(
+		f.ledger.map((r) => r.call),
+		lines,
+	);
+}
+
+async function expiredGuide(journaled, direct, stage) {
+	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
+	const slope = {
+		...fact,
+		call: { ...fact.call, id: "slope" },
+		outcome: { kind: "value", value: "Steep grade" },
+	};
+	const facts = stage === "candidate" ? [fact] : [fact, slope];
+	let valid = true;
+	const turns = [];
+	const handler = {
+		tool: guide.tools[0],
+		authorize: (_, signal) => signal,
+		execute: ({ call }) => facts.find((r) => r.call.id === call.id),
+	};
+	const options = {
+		assignmentId: "hike",
+		store,
+		applies: () => true,
+		verifyResult: (r) =>
+			isDeepStrictEqual(r, slope) || (valid && isDeepStrictEqual(r, fact)),
+		recovery: { journal, handlers: () => [handler], read: () => undefined },
+		async *model(turn) {
+			if (turn.runId === guide.runId) {
+				yield { kind: "calls", calls: facts.map((r) => r.call) };
+				return;
+			}
+			turns.push(turn.evidence);
+			const used = turn.evidence.some((r) => isDeepStrictEqual(r, fact));
+			if (used && stage === "progress")
+				yield { kind: "progress", text: "Checking trail length." };
+			if (used && (stage === "candidate" || stage === "calls")) valid = false;
+			if (used && stage === "calls")
+				yield { kind: "calls", calls: [fact.call] };
+			else yield { kind: "candidate", text: used ? "7 km" : "Length unknown" };
+		},
+	};
+	if (!direct) options.engine = dsh();
+	const owner = createAssignment(options);
+	let original = await send(owner, guide);
+	if (journaled) await owner.dispatcher.dispatch(original);
+	else {
+		const stream = owner.run({
+			...position(original),
+			kind: "results",
+			results: facts,
+		});
+		original = (await stream.next()).value;
+		await stream.return();
+	}
+	const commit = store.commit;
+	store.commit = (state, previous) => {
+		if (stage === "save" && state.current.status === "answered") valid = false;
+		return commit(state, previous);
+	};
+	let result;
+	for await (const event of owner.run(replace(original))) {
+		if (event.kind === "progress") valid = false;
+		assert.notEqual(event.kind, "calls");
+		result = event;
+	}
+	const fresh = createAssignment(options);
+	if (stage === "delivery") {
+		assert.equal(result.text, "7 km");
+		valid = false;
+		assert.equal(await fresh.isCurrent(result), false);
+		assert.equal(await fresh.retryDelivery(result.runId), undefined);
+		result = await send(fresh, { ...position(result), kind: "resume" });
+	}
+	assert.deepEqual(turns, [facts, facts.slice(1)]);
+	assert.equal(result.text, "Length unknown");
+	assert.equal(await fresh.isCurrent(result), true);
+	assert.equal((await fresh.retryDelivery(result.runId)).text, result.text);
+}
+
 if (!process.argv[2]) {
+	for (const split of [false, true]) {
+		for (const direct of [false, true])
+			for (const stage of [
+				"candidate",
+				"save",
+				"progress",
+				"calls",
+				"delivery",
+			])
+				await expiredGuide(split, direct, stage);
+		for (const accepted of [false, true])
+			for (const occurred of [false, true])
+				for (const stage of [
+					"correct",
+					"proposal",
+					"worker",
+					"delivery",
+					"rejected",
+					"acknowledgement",
+					"expired",
+				])
+					await lateConfirmation(split, accepted, occurred, stage);
+	}
 	for (const split of [false, true])
-		for (const stage of ["ready", "partial", "lost", "live", "accepted"]) {
+		for (const stage of [
+			"ready",
+			"partial",
+			"lost",
+			"live",
+			"accepted",
+			"before",
+			"held",
+			"lostAck",
+			"failedAck",
+			"second",
+			"suspended",
+		]) {
 			await replacementOperations(split, stage);
 			await replacementOperations(split, stage, true);
 		}
@@ -1966,6 +2274,7 @@ if (!process.argv[2]) {
 			"wait",
 			"permission",
 			"local",
+			"starting",
 			"claim",
 			"restart",
 			"saveCalls",

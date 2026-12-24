@@ -23,7 +23,7 @@ type Entry = { call: ToolCall } & (
 	| { kind: "ready" }
 	| { kind: "started" | "uncertain" | "waiting"; runRevision: number }
 	| { kind: "stored"; result: ToolResult }
-	| { kind: "confirmed"; occurred: boolean }
+	| { kind: "confirmed"; occurred: boolean; result?: ToolResult }
 );
 export interface RecoveryRecord {
 	version: 1;
@@ -39,24 +39,6 @@ export interface RecoveryRecord {
 export interface RecoveryJournal {
 	load(runId: string, offset: number): Awaitable<RecoveryRecord | undefined>;
 	commit(next: RecoveryRecord, previousRevision: number): Awaitable<boolean>;
-}
-const listeners = new WeakMap<
-	RecoveryJournal,
-	Set<(record: RecoveryRecord) => void>
->();
-
-export function observeReceipts(
-	journal: RecoveryJournal,
-	listener: (record: RecoveryRecord) => void,
-) {
-	const active = listeners.get(journal) ?? new Set();
-	listeners.set(journal, active);
-	active.add(listener);
-	return () => active.delete(listener);
-}
-
-function observed(journal: RecoveryJournal, record: RecoveryRecord) {
-	for (const listener of listeners.get(journal) ?? []) listener(record);
 }
 type Evidence = (
 	request: ToolRequest,
@@ -97,9 +79,36 @@ type JournalGuard = (
 ) => Release | undefined;
 
 const journalGuards = Symbol.for("@acuo/theseus/journal-guards/v1");
+const receiptSignals = Symbol.for("@acuo/theseus/receipt-signals/v1");
+type ReceiptSignals = {
+	pending: Set<ToolResult>;
+	listeners: Set<(proof: ToolResult) => void>;
+};
 const shared = globalThis as {
 	[journalGuards]?: WeakMap<object, Map<string, JournalGuard>>;
+	[receiptSignals]?: WeakMap<RecoveryJournal, ReceiptSignals>;
 };
+
+function signals(journal: RecoveryJournal): ReceiptSignals {
+	shared[receiptSignals] ??= new WeakMap();
+	const groups = shared[receiptSignals];
+	const active = groups.get(journal) ?? {
+		pending: new Set<ToolResult>(),
+		listeners: new Set<(proof: ToolResult) => void>(),
+	};
+	groups.set(journal, active);
+	return active;
+}
+
+export function observeReceipts(
+	journal: RecoveryJournal,
+	listener: (proof: ToolResult) => void,
+) {
+	const { pending, listeners } = signals(journal);
+	listeners.add(listener);
+	for (const proof of pending) listener(proof);
+	return () => listeners.delete(listener);
+}
 
 export function watchJournal(
 	store: DispatchOptions["store"],
@@ -176,7 +185,12 @@ export function compatible(
 		const call = state.pending[i];
 		if (
 			!entry ||
-			Object.keys(entry).length !== (entry.kind === "ready" ? 2 : 3) ||
+			Object.keys(entry).length !==
+				(entry.kind === "ready"
+					? 2
+					: entry.kind === "confirmed" && entry.result !== undefined
+						? 4
+						: 3) ||
 			!isDeepStrictEqual(entry.call, call) ||
 			(pending && entry.kind !== "ready")
 		)
@@ -186,7 +200,13 @@ export function compatible(
 				if (!matches(entry.result, { runId: state.runId, call })) return false;
 				break;
 			case "confirmed":
-				if (typeof entry.occurred !== "boolean") return false;
+				if (
+					typeof entry.occurred !== "boolean" ||
+					(entry.result !== undefined &&
+						(!matches(entry.result, { runId: state.runId, call }) ||
+							entry.result.outcome.kind !== "effect"))
+				)
+					return false;
 				break;
 			case "ready":
 				pending = true;
@@ -248,7 +268,6 @@ export function recoverySession(
 			return false;
 		guard?.(journal, updated.offset, updated);
 		record = updated;
-		observed(journal, updated);
 		return true;
 	}
 
@@ -264,17 +283,20 @@ export function recoverySession(
 			!record.failures.every((f) =>
 				latest.failures.some((next) => isDeepStrictEqual(f, next)),
 			) ||
-			record.entries.some(
-				(entry, i) =>
-					(entry.kind === "stored" && latest.entries[i].kind !== "stored") ||
-					(entry.kind === "confirmed" &&
-						!isDeepStrictEqual(entry, latest.entries[i])),
-			) ||
+			record.entries.some((entry, i) => {
+				const next = latest.entries[i];
+				if (entry.kind === "confirmed")
+					return (
+						next.kind !== "confirmed" ||
+						entry.occurred !== next.occurred ||
+						(!!entry.result && !next.result)
+					);
+				return entry.kind === "stored" && next.kind !== "stored";
+			}) ||
 			guard?.(journal, latest.offset, latest)
 		)
 			return "stale";
 		record = latest;
-		observed(journal, latest);
 		return "advanced";
 	}
 
@@ -493,10 +515,31 @@ export function recoverySession(
 		index: number,
 		result: ToolResult,
 	): Promise<Halt | ToolResult> {
+		if (result.outcome.kind !== "effect") return persist(index, result);
+		const { pending, listeners } = signals(journal);
+		pending.add(result);
+		try {
+			for (const listener of listeners) listener(result);
+			return await persist(index, result);
+		} finally {
+			pending.delete(result);
+		}
+	}
+
+	async function persist(
+		index: number,
+		result: ToolResult,
+	): Promise<Halt | ToolResult> {
 		const entry = record.entries[index];
-		const saved = { kind: "stored" as const, call: entry.call, result };
 		const reason = result.outcome.kind === "failed" ? "failed" : undefined;
 		for (;;) {
+			const prior = record.entries[index];
+			if (prior.kind === "confirmed" && result.outcome.kind !== "effect")
+				return "stale";
+			const saved: Entry =
+				prior.kind === "confirmed"
+					? { ...prior, result }
+					: { kind: "stored", call: entry.call, result };
 			let failure: unknown;
 			try {
 				if (await update(index, saved, reason)) return result;
@@ -526,9 +569,9 @@ export function recoverySession(
 				await remember(index, reason);
 				current = record.entries[index];
 			}
-			if (current.kind === "ready" || current.kind === "confirmed")
-				return "stale";
-			if (current.kind === "stored") {
+			if (current.kind === "ready") return "stale";
+			if (current.kind === "stored" || current.kind === "confirmed") {
+				if (!current.result) continue;
 				const receipt = result.outcome.kind === "effect";
 				const prior = current.result.outcome.kind;
 				if ((prior === "effect" || !receipt) && (await verify(current.result)))
@@ -563,15 +606,16 @@ export function recoverySession(
 		entry: Extract<Entry, { kind: "stored" | "confirmed" }>,
 		request: ToolRequest,
 	): ToolResult {
-		return entry.kind === "stored"
-			? entry.result
-			: {
-					...request,
-					outcome: {
-						kind: "value",
-						value: { confirmedBy: "user", occurred: entry.occurred },
-					},
-				};
+		if (entry.kind === "stored") return entry.result;
+		return (
+			entry.result ?? {
+				...request,
+				outcome: {
+					kind: "value",
+					value: { confirmedBy: "user", occurred: entry.occurred },
+				},
+			}
+		);
 	}
 
 	function negative(result: ToolResult) {
@@ -592,9 +636,13 @@ export function recoverySession(
 			unresolved = request;
 			return "missing" as const;
 		};
+		const confirmed = entry.kind === "confirmed";
 		const retry = isDeepStrictEqual(scope?.retry, request);
 		let report: ToolResult | undefined;
-		if (entry.kind === "stored" || entry.kind === "confirmed") {
+		if (confirmed) {
+			if (!entry.result) report = restored(entry, request);
+			else if (await verify(entry.result)) return entry.result;
+		} else if (entry.kind === "stored") {
 			const result = restored(entry, request);
 			if (!scope) return (await recheck(index, result)) ?? result;
 			if (await verify(result)) {
@@ -602,10 +650,8 @@ export function recoverySession(
 					return result;
 				report = result;
 			}
-			if (entry.kind === "stored" && result.outcome.kind === "value")
-				return "skip";
-			if (entry.kind === "confirmed" || (!retry && !wasWaiting(request)))
-				return missing();
+			if (result.outcome.kind === "value") return "skip";
+			if (!retry && !wasWaiting(request)) return missing();
 		}
 		if (
 			!reconcile &&
@@ -614,9 +660,10 @@ export function recoverySession(
 		)
 			return "stale";
 		const waiting =
-			(entry.kind === "waiting" || wasWaiting(request)) &&
-			mode !== "retry" &&
-			!retry;
+			!retry &&
+			(confirmed ||
+				(mode !== "retry" &&
+					(entry.kind === "waiting" || wasWaiting(request))));
 		if (
 			!reconcile &&
 			waiting &&
@@ -625,7 +672,8 @@ export function recoverySession(
 		) {
 			return missing();
 		}
-		if (!reconcile && !waiting && !(await claim(index))) return "stale";
+		if (!reconcile && !waiting && !confirmed && !(await claim(index)))
+			return "stale";
 		try {
 			const before = await current();
 			if (before) return before;
@@ -636,20 +684,21 @@ export function recoverySession(
 				try {
 					receipt = await options[source]?.(request, signal);
 				} catch (error) {
-					if (!scope) throw error;
+					if (!scope && !confirmed) throw error;
 					return "missing";
 				}
 				if (receipt === undefined) return;
 				const result = copy(receipt);
 				if (!result || !matches(result, request))
-					return retry ? "missing" : "unexpected";
+					return retry || confirmed ? "missing" : "unexpected";
 				if (
-					(entry.kind === "stored" &&
-						entry.result.outcome.kind === "effect" &&
+					((confirmed ||
+						(entry.kind === "stored" &&
+							entry.result.outcome.kind === "effect")) &&
 						result.outcome.kind !== "effect") ||
 					!(await verify(result))
 				)
-					return scope ? "missing" : "unexpected";
+					return scope || confirmed ? "missing" : "unexpected";
 				return result;
 			};
 			const sources: ("read" | "lookup")[] = ["read"];
@@ -676,7 +725,7 @@ export function recoverySession(
 						return stored;
 					report = stored;
 				}
-				if (reconcile) {
+				if (reconcile || confirmed) {
 					const status = await refresh();
 					if (status === "stale") return status;
 					const now = record.entries[index];
@@ -701,6 +750,7 @@ export function recoverySession(
 				if (result === "missing" && !retry) break;
 			}
 			if (report && (await verify(report))) return report;
+			if (confirmed) return missing();
 			if (
 				!reconcile &&
 				!(await update(
