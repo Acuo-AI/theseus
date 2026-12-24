@@ -1,45 +1,123 @@
+import { createHash } from "node:crypto";
+import { closeSync, mkdirSync, openSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness } from "@acuo/theseus";
 import { runHost } from "@acuo/theseus/host";
 import { createRecoverableDispatcher } from "@acuo/theseus/tools";
 
-function records() {
+function openOrders(sessionId) {
+	const directory = join(homedir(), ".theseus", "orders");
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const name = createHash("sha256").update(sessionId).digest("hex");
+	const file = join(directory, `${name}.sqlite`);
+	closeSync(openSync(file, "a", 0o600));
+	const db = new DatabaseSync(file, { timeout: 5000 });
+	try {
+		db.exec(`
+			PRAGMA synchronous = FULL;
+			CREATE TABLE IF NOT EXISTS records (
+				collection TEXT NOT NULL,
+				entry TEXT NOT NULL,
+				revision INTEGER NOT NULL,
+				body TEXT NOT NULL,
+				PRIMARY KEY (collection, entry)
+			);
+			CREATE TABLE IF NOT EXISTS receipts (
+				entry TEXT PRIMARY KEY,
+				result TEXT NOT NULL
+			);
+		`);
+		return db;
+	} catch (error) {
+		db.close();
+		throw error;
+	}
+}
+
+function records(db, collection) {
 	const saved = new Map();
 	const key = (id, offset) => JSON.stringify([id, offset]);
 	return {
-		load: (id, offset) => structuredClone(saved.get(key(id, offset))),
+		load(id, offset) {
+			const entry = key(id, offset);
+			if (!db) return structuredClone(saved.get(entry));
+			const row = db
+				.prepare("SELECT body FROM records WHERE collection=? AND entry=?")
+				.get(collection, entry);
+			if (row) return JSON.parse(row.body);
+		},
 		commit(next, previous) {
-			const id = key(next.runId, next.offset);
-			if ((saved.get(id)?.revision ?? 0) !== previous) return false;
-			saved.set(id, structuredClone(next));
+			const entry = key(next.runId, next.offset);
+			if (next.revision !== previous + 1) return false;
+			if (db) {
+				const body = JSON.stringify(next);
+				const result =
+					previous === 0
+						? db
+								.prepare("INSERT OR IGNORE INTO records VALUES (?,?,?,?)")
+								.run(collection, entry, next.revision, body)
+						: db
+								.prepare(
+									"UPDATE records SET revision=?, body=? WHERE collection=? AND entry=? AND revision=?",
+								)
+								.run(next.revision, body, collection, entry, previous);
+				return result.changes === 1;
+			}
+			if ((saved.get(entry)?.revision ?? 0) !== previous) return false;
+			saved.set(entry, structuredClone(next));
 			return true;
 		},
 	};
 }
 
-function orderService() {
+function orderService(db) {
 	const ledger = new Map();
 	const key = ({ runId, call }) => JSON.stringify([runId, call.id]);
-	const read = (request) => structuredClone(ledger.get(key(request)));
+	const holds =
+		db
+			?.prepare(
+				"SELECT count(*) AS n FROM receipts WHERE json_extract(result, '$.outcome.kind')='effect'",
+			)
+			.get().n ?? 0;
+	function read(request) {
+		if (!db) return structuredClone(ledger.get(key(request)));
+		const row = db
+			.prepare("SELECT result FROM receipts WHERE entry=?")
+			.get(key(request));
+		if (row) return JSON.parse(row.result);
+	}
 	function record(request, outcome) {
 		const result = { ...request, outcome };
-		ledger.set(key(request), structuredClone(result));
+		if (db)
+			db.prepare("INSERT INTO receipts VALUES (?,?)").run(
+				key(request),
+				JSON.stringify(result),
+			);
+		else ledger.set(key(request), structuredClone(result));
 		return result;
 	}
 	const orders = {
-		store: records(),
-		journal: records(),
+		store: records(db, "store"),
+		journal: records(db, "journal"),
 		grant: new AbortController(),
-		attempts: 0,
-		changes: 0,
+		attempts: holds,
+		changes: holds,
 		read,
 		deny(request) {
-			if (!ledger.has(key(request)))
+			if (!read(request))
 				record(request, { kind: "denied", reason: "Permission denied" });
 			return false;
 		},
 		execute(request, signal) {
 			signal.throwIfAborted();
+			const previous = read(request);
+			if (previous)
+				return isDeepStrictEqual(previous.call, request.call)
+					? previous
+					: undefined;
 			if (request.call.name === "shippingDate")
 				return record(request, { kind: "value", value: "May 12" });
 			if (orders.grant.signal.aborted) return;
@@ -92,10 +170,16 @@ async function* scripted({ input, results }) {
 
 export function createHost({
 	approve,
-	orders = orderService(),
+	orders,
+	sessionId,
 	model = scripted,
 	engine,
 }) {
+	const db =
+		orders === undefined && sessionId !== undefined
+			? openOrders(sessionId)
+			: undefined;
+	orders ??= orderService(db);
 	const { store, journal, read } = orders;
 	const lifetime = new AbortController();
 	const verifyResult = (result) => isDeepStrictEqual(read(result), result);
@@ -149,7 +233,10 @@ export function createHost({
 		store,
 		journal,
 		engine,
-		close: () => lifetime.abort(),
+		close() {
+			lifetime.abort();
+			if (db?.isOpen) db.close();
+		},
 	};
 }
 
