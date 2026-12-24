@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { fitHistory, structure, tokens } from "./budget.ts";
+import { publicText } from "./output.ts";
+import { validateBatch } from "./validation.ts";
 import type {
 	Model,
 	ModelContext,
@@ -31,6 +34,8 @@ const errors = {
 		"The model rejected the request. Check the model and its supported settings.",
 	limited:
 		"The service reached a usage limit. Check your quota or try again later.",
+	sensitive:
+		"Remove the connection credential from the request or settings before retrying.",
 	private:
 		"The reply contained the connection's credential. Check the endpoint and replace the key.",
 	storage:
@@ -98,6 +103,66 @@ function credential(config: Connection, env: NodeJS.ProcessEnv) {
 	)
 		throw new ConnectionError("credentials");
 	return key;
+}
+
+export function protect(profiles: readonly Connection[], env = process.env) {
+	const keys = new Set<string>();
+	for (const { keyEnv } of profiles) {
+		const key = keyEnv && Object.hasOwn(env, keyEnv) ? env[keyEnv] : undefined;
+		if (key) keys.add(key);
+	}
+	function normalized(plain: string) {
+		return plain.normalize("NFKC").replace(/[\p{Cc}\p{Cf}]/gu, "");
+	}
+	function inspect(
+		value: unknown,
+		code: "private" | "sensitive" = "sensitive",
+	) {
+		if (!keys.size) return;
+		if (typeof value === "string") {
+			const plain = publicText(value);
+			const visible = normalized(plain);
+			for (const key of keys) {
+				if (value.includes(key) || plain.includes(key) || visible.includes(key))
+					throw new ConnectionError(code);
+			}
+		} else if (Array.isArray(value)) {
+			for (const item of value) inspect(item, code);
+		} else if (value && typeof value === "object") {
+			for (const [field, item] of Object.entries(value)) {
+				inspect(field, code);
+				inspect(item, code);
+			}
+		}
+	}
+	function visible(value: string) {
+		if (value.includes("\x1b") || value.includes("\x9b")) return 0;
+		if (!keys.size) return value.length;
+		inspect(value, "private");
+		const text = normalized(publicText(value));
+		let end = value.length;
+		for (const key of keys) {
+			for (let n = Math.min(key.length - 1, text.length); n > 0; n--) {
+				if (!text.endsWith(key.slice(0, n))) continue;
+				if (text !== value) return 0;
+				end = Math.min(end, value.length - n);
+				break;
+			}
+		}
+		return end;
+	}
+	for (const { name, model, url, keyEnv } of profiles) {
+		inspect([
+			name,
+			model,
+			url,
+			keyEnv,
+			new URLSearchParams(
+				`url=${url.replaceAll("+", "%2B").replaceAll("&", "%26")}`,
+			).get("url"),
+		]);
+	}
+	return { inspect, visible };
 }
 
 const failure = z.object({
@@ -187,6 +252,7 @@ export async function checkConnection(
 	env = process.env,
 ) {
 	const current = connection(config);
+	protect([current], env);
 	const response = await request(current, credential(current, env), signal);
 	if (!response) return false;
 	const value = await response.json().catch(() => undefined);
@@ -209,6 +275,7 @@ export type Usage = {
 };
 export type ProviderOptions = {
 	env?: NodeJS.ProcessEnv;
+	guard?: ReturnType<typeof protect>;
 	history?: ModelMessage[];
 	context?: string;
 	onUsage?: (usage: Usage) => void;
@@ -241,7 +308,9 @@ function reported(
 	if (counts.length) return { purpose, ...Object.fromEntries(counts) };
 }
 
-function messagesFor(turn: Turn, context?: ModelContext) {
+type Material = Pick<Turn, "input" | "instructions" | "tools" | "results">;
+
+function messagesFor(turn: Material, context?: ModelContext) {
 	if (context) {
 		const effects = new Set(
 			turn.results
@@ -279,7 +348,7 @@ function messagesFor(turn: Turn, context?: ModelContext) {
 
 function prepare(
 	config: Connection,
-	turn: Turn,
+	turn: Material,
 	context: ModelContext | undefined,
 	history: ModelMessage[],
 	attachment?: string,
@@ -319,6 +388,10 @@ function prepare(
 						function: { name: wire, description, parameters: schema },
 					};
 				});
+	const contextTokens = Math.min(
+		config.contextTokens,
+		context?.contextTokens ?? config.contextTokens,
+	);
 	const output = Math.min(
 		config.outputTokens,
 		context?.outputTokens ?? config.outputTokens,
@@ -326,7 +399,8 @@ function prepare(
 	if (
 		!Number.isSafeInteger(output) ||
 		output < 1 ||
-		output >= (context?.contextTokens ?? config.contextTokens)
+		!Number.isSafeInteger(contextTokens) ||
+		output >= contextTokens
 	)
 		throw new ConnectionError("setup");
 	const body = {
@@ -355,7 +429,37 @@ function prepare(
 		})),
 		...(tools.length ? { tools, tool_choice: "auto" } : {}),
 	};
-	return { body, available, compact };
+	let remaining = contextTokens - output;
+	for (const message of body.messages) {
+		remaining -= tokens(message.content ?? "");
+		if (message.tool_calls) remaining -= structure(message.tool_calls);
+		if (message.tool_call_id) remaining -= structure(message.tool_call_id);
+	}
+	if (body.tools) remaining -= structure(body.tools);
+	return {
+		body,
+		available,
+		compact,
+		contextTokens,
+		outputTokens: output,
+		remaining,
+	};
+}
+
+export function checkRequest(
+	config: Connection,
+	input: string,
+	tools: Material["tools"],
+	attachment?: string,
+) {
+	const required = prepare(
+		config,
+		{ input, tools, instructions: "", results: [] },
+		undefined,
+		[],
+		attachment,
+	);
+	if (required.remaining < 0) throw new ConnectionError("context");
 }
 
 const piece = z.string().nullish();
@@ -435,20 +539,15 @@ function append(
 	calls.set(index, call);
 }
 
-function parseArguments(raw: string, key?: string): ToolCall["arguments"] {
+function parseArguments(raw: string): ToolCall["arguments"] {
 	let fields = 0;
 	let value: unknown;
 	try {
-		value = JSON.parse(raw, (name, part: unknown) => {
+		value = JSON.parse(raw, (_name, part: unknown) => {
 			if (typeof part === "number" && !Number.isFinite(part))
 				throw new ConnectionError("arguments");
 			if (part && typeof part === "object" && !Array.isArray(part))
 				fields += Object.keys(part).length;
-			if (
-				key &&
-				(name.includes(key) || (typeof part === "string" && part.includes(key)))
-			)
-				throw new ConnectionError("private");
 			return part;
 		});
 	} catch (error) {
@@ -470,38 +569,26 @@ function parseArguments(raw: string, key?: string): ToolCall["arguments"] {
 function complete(
 	calls: Map<number, PartialCall>,
 	available: Map<string, string>,
-	used: Set<string>,
-	key?: string,
-): ToolCall[] {
-	return Array.from({ length: calls.size }, (_, i) => {
-		const current = calls.get(i);
-		if (!current?.id?.trim() || used.has(current.id))
-			throw new ConnectionError("arguments");
+	turn: Turn,
+	guard: ReturnType<typeof protect>,
+) {
+	const proposed = Array.from({ length: calls.size }, (_, index) => {
+		const current = calls.get(index);
+		if (!current?.id?.trim()) throw new ConnectionError("arguments");
 		const name = available.get(current.name);
 		if (!name) throw new ConnectionError("tools");
-		used.add(current.id);
-		if (key && current.id.includes(key)) throw new ConnectionError("private");
-		return {
-			id: current.id,
-			name,
-			arguments: parseArguments(current.args, key),
-		};
+		return { id: current.id, name, arguments: parseArguments(current.args) };
 	});
-}
-
-function visible(text: string, key?: string) {
-	if (!key) return text.length;
-	if (text.includes(key)) throw new ConnectionError("private");
-	for (let n = Math.min(key.length - 1, text.length); n > 0; n--) {
-		if (text.endsWith(key.slice(0, n))) return text.length - n;
-	}
-	return text.length;
+	guard.inspect(proposed, "private");
+	if (!validateBatch(turn, proposed)) throw new ConnectionError("arguments");
+	return proposed;
 }
 
 export function createProvider(
 	selected: Connection,
 	{
 		env = process.env,
+		guard = protect([selected], env),
 		history = [],
 		context: attachment,
 		onUsage,
@@ -509,15 +596,49 @@ export function createProvider(
 ): Model {
 	const current = connection(selected);
 	const key = credential(current, env);
-	const past = structuredClone(history);
-	return async function* (turn, signal, context): AsyncGenerator<ModelReply> {
-		const { body, available, compact } = prepare(
-			current,
-			turn,
-			context,
-			past,
-			attachment,
-		);
+	guard.inspect([history, attachment]);
+	let past = structuredClone(history);
+	const model: Model = async function* (
+		turn,
+		signal,
+		context,
+	): AsyncGenerator<ModelReply> {
+		const prepareWith = (messages: ModelMessage[]) =>
+			prepare(current, turn, context, messages, attachment);
+		let prepared = prepareWith(past);
+		guard.inspect(prepared.body);
+		if (prepared.remaining < 0) {
+			const { compact, contextTokens, outputTokens } = prepared;
+			if (compact || !past.length) throw new ConnectionError("context");
+			const required = prepareWith([]);
+			const kept = await fitHistory(
+				past,
+				required.remaining,
+				{
+					contextTokens,
+					outputTokens,
+					async summarize(messages, signal) {
+						for await (const event of model(turn, signal, {
+							purpose: "compaction",
+							toolChoice: "none",
+							contextTokens,
+							outputTokens,
+							messages,
+						})) {
+							if (event.kind === "candidate") return event.text;
+						}
+						throw new ConnectionError("invalid");
+					},
+				},
+				signal,
+			);
+			if (!kept) throw new ConnectionError("context");
+			prepared = prepareWith(kept);
+			if (prepared.remaining < 0) throw new ConnectionError("context");
+			guard.inspect(prepared.body);
+			past = kept;
+		}
+		const { body, available, compact } = prepared;
 		const purpose = context?.purpose ?? "conversation";
 		const response = await request(current, key, signal, body, (value) => {
 			const stats = reported(value, purpose);
@@ -532,10 +653,16 @@ export function createProvider(
 		try {
 			for await (const raw of frames(response)) {
 				signal.throwIfAborted();
-				stats = reported(raw?.usage, purpose) ?? stats;
+				const counts = reported(raw?.usage, purpose);
+				if (counts) stats = { ...stats, ...counts };
 				if (raw?.error) throw rejection(raw.error);
 				const result = frame.safeParse(raw);
-				if (!result.success) throw new ConnectionError("invalid");
+				if (!result.success)
+					throw new ConnectionError(
+						result.error.issues.some(({ path }) => path.includes("tool_calls"))
+							? "arguments"
+							: "invalid",
+					);
 				const [choice] = result.data.choices;
 				if (!choice) continue;
 				if (finish || choice.index || (choice.delta && choice.message))
@@ -545,17 +672,38 @@ export function createProvider(
 					throw new ConnectionError("invalid");
 				if (update?.refusal) throw new ConnectionError("rejected");
 				if (update?.function_call) throw new ConnectionError("tools");
+				if (
+					choice.message &&
+					(calls.size ||
+						(update?.tool_calls?.length &&
+							choice.finish_reason !== "tool_calls"))
+				)
+					throw new ConnectionError("arguments");
+				const indexes = new Set<number>();
 				for (const [i, part] of (update?.tool_calls ?? []).entries()) {
 					if (!available.size) throw new ConnectionError("tools");
-					if (choice.delta && part.index == null)
-						throw new ConnectionError("arguments");
-					append(calls, part, part.index ?? i);
+					const index = part.index ?? i;
+					if (indexes.has(index)) throw new ConnectionError("arguments");
+					indexes.add(index);
+					if (choice.message) {
+						if (
+							index !== i ||
+							!part.id?.trim() ||
+							part.type !== "function" ||
+							!part.function?.name?.trim() ||
+							!part.function.arguments?.trim()
+						)
+							throw new ConnectionError("arguments");
+					} else if (part.index == null) throw new ConnectionError("arguments");
+					append(calls, part, index);
 				}
 				if (update?.content) {
 					text += update.content;
-					const offset = sent + visible(text.slice(sent), key);
-					if (!compact && choice.delta && offset > sent)
-						yield { kind: "progress", text: text.slice(sent, offset) };
+					const offset = sent + guard.visible(text.slice(sent));
+					if (!compact && choice.delta && offset > sent) {
+						const progress = publicText(text.slice(sent, offset));
+						if (progress) yield { kind: "progress", text: progress };
+					}
 					sent = offset;
 				}
 				finish = choice.finish_reason ?? undefined;
@@ -570,20 +718,22 @@ export function createProvider(
 			if (stats) onUsage?.(stats);
 		}
 		signal.throwIfAborted();
+		guard.inspect(text, "private");
 		if (!finish) throw new ConnectionError("interrupted");
 		if (finish === "length") throw new ConnectionError("truncated");
 		if (finish === "tool_calls" && calls.size) {
-			const used = new Set(turn.results.map((result) => result.call.id));
-			yield { kind: "calls", calls: complete(calls, available, used, key) };
+			yield { kind: "calls", calls: complete(calls, available, turn, guard) };
 			return;
 		}
 		if (calls.size || finish === "tool_calls" || finish === "function_call")
 			throw new ConnectionError("tools");
 		if (finish !== "stop") throw new ConnectionError("rejected");
+		const progress = publicText(text.slice(sent));
+		text = publicText(text);
 		if (!text.trim()) throw new ConnectionError("invalid");
-		if (!compact && sent < text.length)
-			yield { kind: "progress", text: text.slice(sent) };
+		if (!compact && progress) yield { kind: "progress", text: progress };
 		signal.throwIfAborted();
 		yield { kind: "candidate", text };
 	};
+	return model;
 }

@@ -13,7 +13,12 @@ import {
 	type ModelOptions,
 	type Selection,
 } from "./connections.ts";
-import { connection, ConnectionError, type Usage } from "./provider.ts";
+import {
+	checkRequest,
+	connection,
+	ConnectionError,
+	type Usage,
+} from "./provider.ts";
 import { resultFor, type Evidence } from "./output.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 
@@ -46,7 +51,7 @@ export async function clientHost(
 	approve: HostOptions["approve"],
 	context?: string,
 	onUsage?: (usage: Usage) => void,
-	bind?: (selected: Selection) => void,
+	bind?: (selected: Selection, inspect: (value: unknown) => void) => void,
 ): Promise<Host> {
 	const profiles = connections();
 	const history = session.history();
@@ -57,8 +62,14 @@ export async function clientHost(
 			const selected = options.selection ?? {
 				connection: profiles.resolve(options.model),
 			};
-			const driver = modelDriver(selected, { history, context, onUsage });
-			bind?.(selected);
+			const guard = profiles.guard(selected.connection);
+			const driver = modelDriver(selected, {
+				history,
+				context,
+				onUsage,
+				guard,
+			});
+			bind?.(selected, guard.inspect);
 			return { ...driver, store, journal };
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
@@ -113,12 +124,14 @@ function immutable<T>(value: T): T {
 
 function observedHost(host: Host, evidence: Evidence): Host {
 	const { harness, dispatcher } = host;
+	let tools: Evidence["tools"];
 	return {
 		harness,
 		dispatcher: {
 			discover() {
-				evidence.tools = immutable(structuredClone(dispatcher.discover()));
-				return evidence.tools;
+				tools ??= immutable(structuredClone(dispatcher.discover()));
+				evidence.tools = tools;
+				return tools;
 			},
 			dispatch: (event, signal) => dispatcher.dispatch(event, signal),
 		},
@@ -183,13 +196,16 @@ export async function perform({
 			"Restore the original model settings before continuing.",
 		);
 	let active: Selection | undefined;
+	let check: ((value: unknown) => void) | undefined;
 	const host = await clientHost(
 		selected,
 		session,
 		approve,
 		saved?.context ?? context,
 		onUsage,
-		(selection) => {
+		(selection, inspect) => {
+			inspect(input);
+			check = inspect;
 			active = selection;
 		},
 	);
@@ -205,6 +221,12 @@ export async function perform({
 			saved?.expected ??
 				(prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? [])),
 		);
+		const observed = observedHost(host, evidence);
+		if (active && input !== undefined) {
+			const tools = observed.dispatcher.discover();
+			check?.([tools, evidence.expected]);
+			checkRequest(active.connection, input, tools, context);
+		}
 		const request =
 			input === undefined
 				? await session.resume(host, checked)
@@ -226,7 +248,6 @@ export async function perform({
 				evidence.results.push(...structuredClone(state.results));
 			}
 		}
-		const observed = observedHost(host, evidence);
 		delegated = true;
 		const result = await runHost(observed, request, {
 			signal,

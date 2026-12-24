@@ -704,7 +704,10 @@ test("a qualified name maps back to the original tool even when another tool use
 						{
 							index: 1,
 							id: "second",
-							function: { name: "tool_1", arguments: '{"value": "key:colon"}' },
+							function: {
+								name: "tool_1",
+								arguments: '{"order":218,"value": "key:colon"}',
+							},
 						},
 						{
 							index: 0,
@@ -745,3 +748,216 @@ test("the count reported by a rejected request is attributed to the failure", as
 	await assert.rejects(collect(model(turn, signal)), { code: "tools" });
 	assert.deepEqual(usage, [{ purpose: "conversation", inputTokens: 10 }]);
 });
+
+test("usage combines fields from every frame with the last reported value", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		sse(
+			res,
+			{ choices: [], usage: { prompt_tokens: 7, cost: 0 } },
+			chunk({ content: "OK" }, "stop"),
+			{ choices: [], usage: { completion_tokens: 3 } },
+			"[DONE]",
+		);
+		res.end();
+	});
+	const usage: Usage[] = [];
+	const provider = createProvider(fixture.local, {
+		onUsage: (value) => usage.push(value),
+	});
+	await collect(provider(turn, signal));
+	assert.deepEqual(usage, [
+		{ purpose: "conversation", inputTokens: 7, outputTokens: 3, cost: 0 },
+	]);
+});
+
+test("a response is checked as a complete batch against the advertised schema", async (t) => {
+	const proposal = (
+		id: string,
+		args: string,
+		index?: number,
+		name = call.name,
+	) => ({ id, index, type: "function", function: { name, arguments: args } });
+	const good = proposal("first", '{"order":218}');
+	const invalid = [
+		[proposal("first", '{"or', 0), proposal("first", 'der":218}', 0, "")],
+		[good, proposal("second", '{"order":"218"}')],
+		[good, proposal("second", "{}")],
+		[good, proposal("first", '{"order":218}')],
+		[good, proposal("second", '{"order":218}', 0)],
+		[proposal("first", '{"order":218}', 1)],
+		[{ ...good, type: undefined }],
+		[{ ...good, function: { name: call.name } }],
+	];
+	const fixture = await endpoint(t, (res, index) => {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				choices: [
+					{
+						index: 0,
+						finish_reason: "tool_calls",
+						message: {
+							role: "assistant",
+							tool_calls: invalid[index] ?? [good],
+						},
+					},
+				],
+			}),
+		);
+	});
+	const model = createProvider(fixture.local);
+	for (const _ of invalid)
+		await assert.rejects(collect(model(turn, signal)), { code: "arguments" });
+	assert.deepEqual(await collect(model(turn, signal)), [
+		{ kind: "calls", calls: [{ ...call, id: "first" }] },
+	]);
+});
+
+test("normalizing split control sequences cannot reconstruct a credential", async (t) => {
+	const parts = ["\u001b[0m", "\u0000", "\u200b", "\r\n"];
+	const fixture = await endpoint(t, (res, index) => {
+		const value = secret.slice(0, 6) + parts[index] + secret.slice(6);
+		sse(
+			res,
+			...Array.from(value, (content) => chunk({ content })),
+			chunk({}, "stop"),
+			"[DONE]",
+		);
+		res.end();
+	});
+	const model = createProvider(fixture.hosted, { env });
+	for (const _ of parts) {
+		const seen: string[] = [];
+		await assert.rejects(
+			async () => {
+				for await (const reply of model(turn, signal))
+					if (reply.kind !== "calls") seen.push(reply.text);
+			},
+			{ code: "private" },
+		);
+		assert.deepEqual(seen, []);
+	}
+});
+
+test("tool arguments and IDs cannot reconstruct credentials after display normalization", async (t) => {
+	const value = `${secret.slice(0, 7)}\u001b[0m${secret.slice(7)}`;
+	const fixture = await endpoint(t, (res, i) => {
+		sse(
+			res,
+			chunk(
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: i === 0 ? value : "normal",
+							type: "function",
+							function: {
+								name: call.name,
+								arguments: JSON.stringify({
+									order: 218,
+									nested: i === 1 ? { [value]: "x" } : [value],
+								}),
+							},
+						},
+					],
+				},
+				"tool_calls",
+			),
+			"[DONE]",
+		);
+		res.end();
+	});
+	for (let i = 0; i < 3; i++)
+		await assert.rejects(
+			collect(createProvider(fixture.hosted, { env })(turn, signal)),
+			{ code: "private" },
+		);
+});
+
+for (const route of ["local", "hosted"] as const) {
+	test(
+		route +
+			" budgets history, attachments, schemas and active messages before posting",
+		async (t) => {
+			const fixture = await endpoint(t, (res) => {
+				sse(res, chunk({ content: "Order 218." }, "stop"), stats, "[DONE]");
+				res.end();
+			});
+			const config = {
+				...fixture[route],
+				contextTokens: 128,
+				outputTokens: 32,
+			};
+			const plain = { ...turn, tools: [], instructions: "" };
+			const long = Array.from(
+				{ length: 100 },
+				(_, i) => `${String(i).padStart(3, "0")} 0123456789ab`,
+			).join("\n");
+			const history: ModelContext["messages"] = [
+				{ role: "user", content: "Order 218" },
+				{ role: "assistant", content: long },
+			];
+			const usage: Usage[] = [];
+			const model = createProvider(config, {
+				env,
+				history,
+				onUsage: (event) => usage.push(event),
+			});
+			const replies = await collect(model(plain, signal));
+			assert.equal(replies.at(-1)?.kind, "candidate");
+			assert.equal(usage.at(-1)?.purpose, "conversation");
+			assert.ok(usage.some((event) => event.purpose === "compaction"));
+			assert.equal(usage.length, fixture.requests.length);
+			const last = fixture.requests.at(-1)?.body.messages as {
+				content: string;
+			}[];
+			assert.match(JSON.stringify(last), /Order 218/);
+			assert.equal(last.at(-1)?.content, plain.input);
+			assert.equal(history[1].content, long);
+			for (const [index, { body }] of fixture.requests.entries()) {
+				const messages = body.messages as { content: string }[];
+				assert.ok(
+					messages.reduce(
+						(sum, m) => sum + 8 + Math.ceil(m.content.length / 4),
+						0,
+					) <= 96,
+				);
+				if (index < fixture.requests.length - 1)
+					assert.equal(body.tools, undefined);
+			}
+			const count = fixture.requests.length;
+			const tooLarge = createProvider(config, {
+				env,
+				history,
+				context: "read this line".repeat(800),
+			});
+			await assert.rejects(collect(tooLarge(plain, signal)), {
+				code: "context",
+			});
+			const active = createProvider(config, { env });
+			await assert.rejects(
+				collect(
+					active(
+						{ ...turn, tools: [{ ...turn.tools[0], description: long }] },
+						signal,
+					),
+				),
+				{ code: "context" },
+			);
+			for (const purpose of ["conversation", "compaction"] as const) {
+				await assert.rejects(
+					collect(
+						active(plain, signal, {
+							...budget,
+							purpose,
+							toolChoice: "none",
+							messages: [{ role: "system", content: long }],
+						}),
+					),
+					{ code: "context" },
+				);
+			}
+			assert.equal(fixture.requests.length, count);
+		},
+	);
+}

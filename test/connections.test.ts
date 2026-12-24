@@ -206,3 +206,26 @@ test("the hosted default uses the official endpoint and an environment reference
 	assert.equal(profile.url, openAIUrl);
 	assert.equal(profile.keyEnv, "OPENAI_API_KEY");
 });
+
+test("saved credentials cannot appear in later settings or endpoint checks", async (t) => {
+	const { file, seen, read, addLocal, addHosted } = await fixture(t);
+	await read().select(addHosted, signal);
+	const before = readFileSync(file);
+	for (const settings of [
+		addLocal.replace("add local ", "add synthetic-value "),
+		addLocal.replace("local/id", "synthetic-value"),
+		addLocal.replace("/v1/", "/synthetic-value/"),
+		addLocal.replace("/v1/", "/synthetic%2Dvalue/"),
+		addLocal.replace("local/id", "synthetic-\u200bvalue"),
+	]) {
+		await assert.rejects(read().select(settings, signal), {
+			code: "sensitive",
+		});
+		assert.deepEqual(readFileSync(file), before);
+	}
+	assert.equal(seen.length, 1);
+	const original = JSON.parse(before.toString());
+	original.profiles[0].model = "synthetic-value";
+	writeFileSync(file, JSON.stringify(original));
+	assert.throws(() => read().list(), { code: "storage" });
+});

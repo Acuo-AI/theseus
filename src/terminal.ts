@@ -411,6 +411,13 @@ export class Terminal {
 				},
 			});
 		} catch (error) {
+			if (
+				error instanceof ConnectionError &&
+				error.code === "context" &&
+				input &&
+				!session.pendingSettings()
+			)
+				this.editor.insert(input, true);
 			this.notice =
 				error instanceof SetupError || error instanceof ConnectionError
 					? error.message

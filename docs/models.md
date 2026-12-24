@@ -36,7 +36,7 @@ The hosted route uses `https://api.openai.com/v1`. To select another compatible 
 
 A successful setup selects the connection. To change its settings, repeat the add command with the same name. Theseus checks the server's model list before saving. If a local server doesn't implement model listing, the new settings are saved after the first successful reply. A failed setup leaves the previously saved selection intact.
 
-Use `/model local` or `/model hosted` to switch in a conversation. The next request includes the conversation history. Start a new conversation with `/new` before switching if you want to keep earlier messages off the new endpoint. An unfinished request keeps its original connection. A failed local request stays local.
+Use `/model local` or `/model hosted` to switch in a conversation. The next request includes conversation history. Theseus checks incoming replies and outgoing messages for credentials from your configured connections, including after removing terminal controls. Start a new conversation with `/new` before switching if you want to keep earlier messages off the new endpoint. An unfinished request keeps its original connection. A failed local request stays local.
 
 From a shell, select a saved name for one request.
 
@@ -63,7 +63,7 @@ theseus --host ./orders.mjs --model local
 
 The example has May 12 on file. A successful read produces a `verified` event with the outcome `value`. The answer alone can't establish that a read happened. In the interactive example, ask “Put order 218 on hold” and decline the request. A model that skips the tool can't confirm a hold. Run the example without `--model` to use its offline script.
 
-The default context window is 8,192 tokens with 1,024 reserved for output. Set `--context` to the model's window and `--output` to a smaller positive token budget. Summaries can't invoke tools. Usage comes from the server when it supplies counts.
+The default context window is 8,192 tokens with 1,024 reserved for output. Set `--context` to the model's window and `--output` to a smaller positive token budget. Theseus estimates the space for earlier messages, your request, piped input, tools and their results. If earlier turns no longer fit, it asks the selected model to summarize them in smaller requests. These can incur additional charges. Summaries can't invoke tools. The full conversation stays available in the terminal. Usage comes from the server when it supplies counts.
 
 | If this happens | What to check |
 | --- | --- |
@@ -71,7 +71,8 @@ The default context window is 8,192 tokens with 1,024 reserved for output. Set `
 | Credentials are rejected | Make sure the named variable exists in the launching shell and the account can use that model. |
 | A model isn't found | Check the exact ID and the API base URL. A saved name such as `local` can differ from the model ID. |
 | The model can't call a tool | Check that the model and server support streamed function calls and that the host offers the tool. |
-| Tool arguments are invalid | Check the tool's input requirements before asking the model to try again. |
+| Tool arguments are invalid | Theseus checks the entire proposal before it can run. Correct the request or the endpoint and resume the conversation to retry. |
+| The request exceeds the context window | Shorten your request or piped input, or select a larger window. Theseus keeps the current request and piped input intact. |
 | A reply reaches the token limit | Increase the output budget within the context window or ask for a shorter reply. |
 | A stream ends early | Check the connection. Check any completed actions before retrying an interrupted request. |
 

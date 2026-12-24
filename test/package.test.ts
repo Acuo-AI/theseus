@@ -41,6 +41,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.match(upgrade.version, /-test-upgrade$/);
 	const files = [
 		".build/approval.js",
+		".build/budget.js",
 		".build/cli.js",
 		".build/client.js",
 		".build/commands.js",
@@ -65,6 +66,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/terminal.js",
 		".build/tools.d.ts",
 		".build/tools.js",
+		".build/validation.js",
 		"LICENSE",
 		"README.md",
 		"THIRD-PARTY-NOTICES.md",

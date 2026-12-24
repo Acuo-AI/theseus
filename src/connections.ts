@@ -21,6 +21,7 @@ import {
 	checkConnection,
 	connection,
 	openAIUrl,
+	protect,
 } from "./provider.ts";
 
 export type Selection = { connection: Connection; confirm?: () => void };
@@ -96,6 +97,7 @@ export function connections({
 			const names = new Set(profiles.map((c) => c.name));
 			if (names.size !== profiles.length || !names.has(value.selected))
 				throw new Error();
+			protect(profiles, env);
 			return { profiles, selected: value.selected };
 		} catch {
 			throw new ConnectionError("storage");
@@ -137,6 +139,7 @@ export function connections({
 		const config = /^add\s/.test(argument)
 			? parse(argument)
 			: resolve(argument);
+		guard(config);
 		const checked = await checkConnection(config, signal, env);
 		signal.throwIfAborted();
 		const selection: Selection = { connection: config };
@@ -149,7 +152,10 @@ export function connections({
 		return selection;
 	}
 
-	return { parse, list: () => read().profiles, resolve, select };
+	function guard(active: Connection) {
+		return protect([...read().profiles, active], env);
+	}
+	return { parse, list: () => read().profiles, resolve, select, guard };
 }
 
 export function modelAction(

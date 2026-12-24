@@ -27,6 +27,10 @@ const options = {
 };
 const observed = [];
 let mode = "text";
+const list = Array.from(
+	{ length: 100 },
+	(_, i) => `${String(i).padStart(3, "0")} 0123456789ab`,
+).join("\n");
 const stopped = Promise.withResolvers();
 const checking = Promise.withResolvers();
 const disconnected = Promise.withResolvers();
@@ -50,6 +54,30 @@ const server = createServer(async (req, res) => {
 	const body = JSON.parse(await text(req));
 	observed.push({ source, body });
 	if (mode === "unknown") return res.writeHead(404).end(credential);
+	if (mode === "duplicate" || mode === "wrong") {
+		const call = (name, args) => ({
+			id: "one",
+			type: "function",
+			index: 0,
+			function: { name, arguments: args },
+		});
+		const tool_calls =
+			mode === "duplicate"
+				? [call("shippingDate", '{"or'), call("", 'der":218}')]
+				: [call("shippingDate", '{"order":"218"}')];
+		res.writeHead(200, { "content-type": "application/json" });
+		return res.end(
+			JSON.stringify({
+				choices: [
+					{
+						index: 0,
+						finish_reason: "tool_calls",
+						message: { role: "assistant", tool_calls },
+					},
+				],
+			}),
+		);
+	}
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	function send(delta, finish_reason = null) {
 		const data = JSON.stringify({
@@ -59,6 +87,15 @@ const server = createServer(async (req, res) => {
 		res.write(`${data.slice(6)}\r\n\r\n`);
 	}
 	const result = body.messages.findLast((message) => message.role === "tool");
+	if (mode === "ansi") {
+		send({ content: `${credential.slice(0, 8)}\x1b[` });
+		send({ content: `0m${credential.slice(8)}` }, "stop");
+		return res.end("data: [DONE]\n\n");
+	}
+	if (mode === "list") {
+		send({ content: list }, "stop");
+		return res.end("data: [DONE]\n\n");
+	}
 	if (mode === "echo") {
 		send({ content: credential.slice(0, 8) });
 		send({ content: credential.slice(8) }, "stop");
@@ -296,7 +333,7 @@ try {
 		observed.at(-1).body.messages.find((m) => m.role === "tool").content,
 		"May 12",
 	);
-	mode = "echo";
+	mode = "ansi";
 	await switched.see(
 		"The reply contained the connection's credential",
 		"Try again.\r",
@@ -304,6 +341,63 @@ try {
 	await switched.see("Enter to continue.");
 	await switched.leave();
 	assert.doesNotMatch(JSON.stringify(latest(true)), /private/);
+	mode = "text";
+	const recovered = launch(
+		"resume",
+		latest(true).last.id,
+		...usingHost,
+		"--model",
+		"local",
+	);
+	await recovered.see("Enter to continue.");
+	await recovered.see("hosted confirmed.", "\r");
+	await recovered.see(idle);
+	await recovered.see("local confirmed.", "Another question.\r");
+	await recovered.see(idle);
+	await recovered.leave();
+	assert.equal(observed.at(-1).source, "local");
+	assert.doesNotMatch(JSON.stringify(latest(true)), /private/);
+	for (const format of ["text", "json", "jsonl"]) {
+		mode = "ansi";
+		await run(["--model", "hosted", "--format", format, "Respond."], 1);
+		assert.doesNotMatch(JSON.stringify(latest()), /private/);
+		assert.deepEqual(latest().history, []);
+	}
+	for (const bad of ["duplicate", "wrong"]) {
+		mode = bad;
+		const before = observed.length;
+		const events = await run(
+			[
+				...usingHost,
+				"--model",
+				"hosted",
+				"--format",
+				"jsonl",
+				"When does order 218 ship?",
+			],
+			1,
+		);
+		assert.match(events, /invalid tool arguments/);
+		assert.doesNotMatch(events, /requested|verified/);
+		assert.equal(observed.length, before + 1);
+		const failed = latest(true);
+		assert.equal(failed.turn.status, "running");
+		assert.deepEqual(failed.history, []);
+		mode = "read";
+		const retry = launch(
+			"resume",
+			failed.last.id,
+			...usingHost,
+			"--model",
+			"local",
+		);
+		await retry.see("Enter to continue.");
+		await retry.see("Ships on May 12.", "\r");
+		await retry.see(idle);
+		await retry.leave();
+		assert.equal(observed.at(-1).source, "hosted");
+		assert.equal(latest(true).turn.status, "answered");
+	}
 	const hold = [
 		...usingHost,
 		"--model",
@@ -448,6 +542,51 @@ try {
 		"hosted confirmed.\n",
 	);
 	assert.equal(observed.at(-1).body.model, "hosted-id");
+	const small = launch("--model", "hosted");
+	await small.see(idle);
+	mode = "list";
+	await small.see("099 0123456789ab", "Remember my list.\r");
+	await small.see(idle);
+	mode = "text";
+	await small.see(
+		"The next request will use tiny.",
+		add("tiny", "local").replace("8192", "128").replace("512", "32"),
+	);
+	await small.see(idle);
+	const start = observed.length;
+	await small.see("local confirmed.", "Recall it.\r");
+	await small.see(idle);
+	const sent = observed.length;
+	await small.see(
+		"The request exceeds the context window",
+		`\x1b[200~${"a".repeat(360)}\x1b[201~\r`,
+	);
+	await small.see("a".repeat(64));
+	await small.see(idle);
+	assert.equal(observed.length, sent);
+	await small.leave();
+	assert.ok(observed.length > start + 1);
+	for (const { body } of observed.slice(start)) {
+		assert.equal(body.max_tokens, 32);
+		assert.ok(
+			body.messages.reduce(
+				(sum, m) => sum + 8 + Math.ceil(m.content.length / 4),
+				0,
+			) <= 96,
+		);
+	}
+	assert.equal(observed.at(-1).body.messages.at(-1).content, "Recall it.");
+	assert.equal(latest().history[1].content, list);
+	const before = observed.length;
+	const huge = await run(
+		["--model", "tiny", "--format", "json", "Read this."],
+		1,
+		"read this line".repeat(800),
+	);
+	assert.match(JSON.parse(huge).message, /context window/);
+	assert.doesNotMatch(huge, /read this line/);
+	await run(["--model", "tiny", "Do this."], 1, credential);
+	assert.equal(observed.length, before);
 	assert.doesNotMatch(JSON.stringify(observed), /private|MOCK_MODEL_KEY/);
 	console.log(
 		"Local and hosted model fixtures, switching, tool results and Stop passed.",
