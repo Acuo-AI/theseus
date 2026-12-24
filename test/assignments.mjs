@@ -2311,7 +2311,7 @@ async function stopSelection(stage, cancel, engine) {
 	if (!cancel) assert.equal(next.text, answer);
 }
 
-async function mixedRecovery(split, direct, stage) {
+async function mixedRecovery(split, direct, stage, accepted = false) {
 	const read = { id: "check", name: "read", arguments: { line: 3 } };
 	const tool = {
 		name: read.name,
@@ -2373,9 +2373,14 @@ async function mixedRecovery(split, direct, stage) {
 	const observed = `${baseline}, 3 empty`;
 	f.options.model = async function* (turn, _, context) {
 		if (turn.evidence[1].outcome.kind !== "effect") {
+			const pending = written ? [fern, lines[1]] : [lines[1]];
 			yield {
 				kind: "calls",
-				calls: written ? [read, fern, lines[1]] : [read, lines[1]],
+				calls: accepted
+					? turn.results.length
+						? pending
+						: [read]
+					: [read, ...pending],
 			};
 			return;
 		}
@@ -2428,8 +2433,19 @@ async function mixedRecovery(split, direct, stage) {
 					? [{ kind: "value", label: "Line 3", value: "empty" }]
 					: [{ kind: "missing", label: "Line 3" }],
 	};
-	const original = await f.correct();
+	let original = await f.correct();
 	const owner = createAssignment(f.options);
+	if (accepted) {
+		assert.deepEqual(original.calls, [read]);
+		const report = await owner.dispatcher.dispatch(original);
+		assert.equal(report.status, "complete");
+		original = await send(owner, {
+			...position(original),
+			kind: "results",
+			results: report.results,
+		});
+		assert.deepEqual(original.calls, written ? [fern, lines[1]] : [lines[1]]);
+	}
 	assert.equal((await owner.dispatcher.dispatch(original)).status, "cancelled");
 	await f.suspend();
 	let event = await f.resume();
@@ -2479,7 +2495,10 @@ async function mixedRecovery(split, direct, stage) {
 			kind: "retryReceipt",
 			request: waiting.request,
 		});
-		assert.equal(f.journal.load("replacement", 0).userRetries, 1);
+		assert.equal(
+			f.journal.load("replacement", Number(accepted)).userRetries,
+			1,
+		);
 		assert.deepEqual(f.lookups, [fern.id]);
 	}
 	const expected = append ? full : stage === "fresh" ? observed : baseline;
@@ -2496,6 +2515,58 @@ async function mixedRecovery(split, direct, stage) {
 		append ? [...lines, fern] : lines,
 	);
 	assert.equal(reads, 1);
+}
+
+async function acceptedReading(direct, stage) {
+	const f = await correctedNotebook("stored", false, undefined, guide.tools);
+	if (direct) delete f.options.engine;
+	const read = { ...fact, runId: "replacement" };
+	f.host.alternate = read;
+	const reader = {
+		tool: guide.tools[0],
+		authorize: (_, signal) => signal,
+		execute: () => read,
+	};
+	f.options.recovery.handlers = () => [reader];
+	f.options.model = async function* (turn, _, context) {
+		if (!turn.results.length && f.host.alternate) {
+			yield { kind: "calls", calls: [read.call] };
+			return;
+		}
+		const known = turn.results.length > 0;
+		if (context)
+			assert.equal(JSON.stringify(context.messages).includes("7 km"), known);
+		if (stage === "candidate") f.host.alternate = undefined;
+		yield { kind: "candidate", text: known ? "7 km" : "Length unknown" };
+	};
+	const owner = createAssignment(f.options);
+	const event = await f.correct();
+	const report = await owner.dispatcher.dispatch(event);
+	const command = {
+		...position(event),
+		kind: "results",
+		results: report.results,
+	};
+	let result;
+	if (stage === "suspended") {
+		const stream = owner.run(command);
+		assert.equal((await stream.next()).value.kind, "accepted");
+		await stream.return();
+		await f.suspend();
+		f.host.alternate = undefined;
+		result = await f.resume();
+	} else result = await send(owner, command);
+	if (stage === "delivery") {
+		assert.equal(result.text, "7 km");
+		f.host.alternate = undefined;
+		assert.equal(await owner.isCurrent(result), false);
+		assert.equal(await owner.retryDelivery(result.runId), undefined);
+		result = await f.resume();
+	}
+	assert.equal(result.text, "Length unknown");
+	assert.equal((await owner.retryDelivery(result.runId)).text, result.text);
+	assert.deepEqual(f.current().results, [read]);
+	assert.equal(f.ledger.length, 2);
 }
 
 async function pendingStop(kind, outcome, engine) {
@@ -2600,6 +2671,10 @@ async function pendingStop(kind, outcome, engine) {
 }
 
 if (!process.argv[2]) {
+	for (const stage of ["candidate", "suspended", "delivery"]) {
+		await acceptedReading(true, stage);
+		await acceptedReading(false, stage);
+	}
 	for (const kind of ["suspend", "cancel"])
 		for (const outcome of ["saved", "lost", "rejected", "failed"]) {
 			await pendingStop(kind, outcome);
@@ -2617,8 +2692,10 @@ if (!process.argv[2]) {
 			"delivery",
 			"receipt",
 		]) {
-			await mixedRecovery(split, false, stage);
-			await mixedRecovery(split, true, stage);
+			for (const accepted of [false, true]) {
+				await mixedRecovery(split, false, stage, accepted);
+				await mixedRecovery(split, true, stage, accepted);
+			}
 		}
 	for (const stage of ["current", "answer", "correction"])
 		for (const cancel of [false, true]) {

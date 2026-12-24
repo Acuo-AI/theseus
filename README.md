@@ -233,7 +233,7 @@ If the current proposal is stale, `retryDelivery` has no answer to return. Reloa
 
 Keep the optional `proposal`, `restored` and `replaced` fields when saving or copying the record. They preserve the earlier evidence and checkpoint, the number of results kept after an interrupted batch, and any unused calls that a fresh decision can replace. Existing records still load.
 
-For an interrupted batch, `current.results` keeps each completed call in order, including a read that later expired. This keeps the next call aligned with its journal entry. The model and answer checks receive only the restored results that still verify. Theseus records that subset in `proposal.retained` and checks it again before dispatch or delivery. A later correction can still recover a write made after the expired read.
+For an interrupted batch, `current.results` keeps each completed call in order, including a read that later expired. This keeps the next call aligned with its journal entry. The model and answer checks receive only results that still verify, including reads accepted in earlier batches of the corrected request. Theseus records that subset in `proposal.retained` and checks it again before dispatch or delivery. A later correction can still recover a write made after the expired read.
 
 If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
 

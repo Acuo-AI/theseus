@@ -95,7 +95,7 @@ function proposalEvidence(record: AssignmentState) {
 	if (!proposal) return [];
 	return [
 		...proposal.evidence,
-		...(proposal.retained ?? restoredResults(record)),
+		...(proposal.retained ?? record.current.results),
 	];
 }
 
@@ -145,13 +145,13 @@ function checkRecord(record: AssignmentState, id: string) {
 	if (record.proposal) {
 		if (
 			!Array.isArray(record.proposal.evidence) ||
-			(!record.proposal.evidence.length && !record.restored) ||
+			(!record.proposal.evidence.length && !record.current.results.length) ||
 			(record.proposal.retained !== undefined &&
 				(!Array.isArray(record.proposal.retained) ||
 					!record.proposal.retained.every(
 						(result) =>
 							result.runId === record.current.runId &&
-							restoredResults(record).some((prior) =>
+							record.current.results.some((prior) =>
 								isDeepStrictEqual(prior.call, result.call),
 							),
 					))) ||
@@ -679,10 +679,12 @@ export function createAssignment(options: AssignmentOptions) {
 				return { evidence, request };
 			}
 			const attempts = [...saved.previous];
-			if (saved.restored)
+			if (saved.previous.length || saved.restored)
 				attempts.push({
 					...saved.current,
-					results: restoredResults(saved),
+					results: saved.previous.length
+						? saved.current.results
+						: restoredResults(saved),
 					pending: [],
 				});
 			for (const previous of attempts) {
@@ -874,7 +876,7 @@ export function createAssignment(options: AssignmentOptions) {
 			delete next.candidate;
 			delete next.checkpoint;
 			next.pending = [];
-			if (retained.length) {
+			if (prior.results.length || retained.length) {
 				next.results = [...prior.results, ...retained];
 				updated.restored = next.results.length;
 			} else if (saved.proposal?.checkpoint !== undefined)
@@ -977,7 +979,7 @@ export function createAssignment(options: AssignmentOptions) {
 			};
 		} else action = command;
 		const { runId } = action;
-		const prefix =
+		let prefix =
 			original?.current.runId === runId ? restoredResults(original) : [];
 		let evidence: ToolResult[] = [];
 		const previousEvidence = () =>
@@ -987,18 +989,40 @@ export function createAssignment(options: AssignmentOptions) {
 		let unresolved = original?.unresolved;
 		let deferred = original?.deferred;
 		const controller = new AbortController();
-		const visible =
-			original &&
-			prefix.length &&
+		let visible = prefix;
+		const view = (state: RunState) => [
+			...visible,
+			...state.results.slice(prefix.length),
+		];
+		let rebuild = false;
+		if (
+			original?.previous.length &&
 			(action.kind === "resume" || action.kind === "results")
-				? (
-						await inspection(
-							{ ...original, previous: [] },
-							controller.signal,
-							"journal",
-						).collect()
-					).evidence
-				: prefix;
+		) {
+			const { current } = original;
+			const count =
+				action.kind === "resume" && !current.pending.length
+					? current.results.length
+					: prefix.length;
+			if (count) {
+				const verified = await inspection(
+					{ ...original, previous: [], restored: count },
+					controller.signal,
+					"journal",
+				).collect();
+				visible = verified.evidence.filter((item) =>
+					prefix.some((r) => r.call.id === item.call.id),
+				);
+				if (
+					count > prefix.length &&
+					!isDeepStrictEqual(verified.evidence, view(current))
+				) {
+					rebuild = true;
+					prefix = current.results;
+					visible = verified.evidence;
+				}
+			}
+		}
 		let interrupted: AssignmentState | undefined;
 		async function changed(saved: AssignmentState) {
 			if (!evidence.length && !prefix.length) return false;
@@ -1032,12 +1056,11 @@ export function createAssignment(options: AssignmentOptions) {
 			store: {
 				async load(id) {
 					const state = await current(id);
-					return state && prefix.length
-						? {
-								...state,
-								results: [...visible, ...state.results.slice(prefix.length)],
-							}
-						: state;
+					if (!state || !prefix.length) return state;
+					const projected = { ...state, results: view(state) };
+					if (rebuild && state.revision === original?.current.revision)
+						delete projected.checkpoint;
+					return projected;
 				},
 				async commit(next, previous) {
 					if (prefix.length) {
@@ -1088,7 +1111,7 @@ export function createAssignment(options: AssignmentOptions) {
 						(evidence.length || prefix.length)
 					) {
 						proposal = { evidence: previousEvidence() };
-						if (prefix.length) proposal.retained = retained();
+						if (next.results.length) proposal.retained = retained();
 						if (saved?.current.checkpoint !== undefined)
 							proposal.checkpoint = saved.current.checkpoint;
 					}
@@ -1096,9 +1119,7 @@ export function createAssignment(options: AssignmentOptions) {
 						assignmentId,
 						revision: revision + 1,
 						current: next,
-						...(previous && saved?.restored
-							? { restored: saved.restored }
-							: {}),
+						...(previous && prefix.length ? { restored: prefix.length } : {}),
 						...(previous &&
 						saved?.replaced &&
 						next.results.length === saved.current.results.length &&
@@ -1182,7 +1203,7 @@ export function createAssignment(options: AssignmentOptions) {
 				const checked = await inspect.collect(requested);
 				evidence = checked.evidence;
 				unresolved = checked.request;
-				if (unresolved || !isDeepStrictEqual(visible, retained())) {
+				if (unresolved || !isDeepStrictEqual(view(saved.current), retained())) {
 					interrupted = saved;
 					break;
 				}

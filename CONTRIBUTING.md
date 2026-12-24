@@ -111,6 +111,8 @@ Pause tool selection while checking a trail fact, preparing an answer and correc
 
 Interrupt a replacement batch with a read before a completed append and again before an untouched append. Expire the read before resume, while answering and before delivery. Verify that the next append runs once, any completed receipt survives another correction and the answer uses only current facts. Hold a cancellation or suspension acknowledgement while a handler waits to write. Check the service ledger before and after releasing it. Reject the save and verify that the prior request can recover.
 
+Repeat with the read accepted in its own batch. Expire it while authorizing the next action, during a suspension and after the answer is saved. Check both engines with and without a late receipt. Keep the accepted call in the journal and leave its expired value out of the answer.
+
 ## Session changes
 
 Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.
