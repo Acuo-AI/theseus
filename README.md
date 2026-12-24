@@ -1,4 +1,9 @@
-# Theseus
+<h1>
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" type="image/webp" srcset=".github/assets/theseus.webp">
+    <img src=".github/assets/theseus.png" width="100%" alt="Theseus by Acuo">
+  </picture>
+</h1>
 
 Theseus is a portable TypeScript interface for running an agent in a script or behind an application. You provide the model, available tools, session store and result verification. A caller can change the engine without changing how it handles tool requests or verifies outcomes.
 
