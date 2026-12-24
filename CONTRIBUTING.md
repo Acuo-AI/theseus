@@ -12,6 +12,8 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 | `mise run ci` | Reinstalls from the lockfile and runs the same checks as the pull request. |
 | `mise run security` | Runs [Semgrep](https://semgrep.dev/docs/getting-started/quickstart) from your PATH and audits the locked npm dependencies. |
 | `mise run test` | Checks run transitions, tool dispatch and the package in a clean consumer. |
+| `mise run archive` | Builds the npm tarball and prints its SHA-512 integrity and file list. |
+| `mise run preview` | Builds a standalone consumer with the original tarball and a disposable upgrade. |
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
 
@@ -46,6 +48,12 @@ Run `mise exec -- node examples/dsh.mjs` after building. The [engine tests](test
 Compare the messages and tool outcomes that cross the host boundary. The adapter uses JSON objects for arguments and stores a full session checkpoint with the run. The original sidecar uses argument strings and can transmit event deltas. Its frames and saved files belong to the host. Keep the DSH packages pinned together and check their notices when updating them.
 
 ## Prepare an independent release
+
+To reproduce the private preview, use a fresh checkout of the reviewed revision. Run the [README setup](README.md#run-the-examples), then `mise run archive` and `mise run preview`. The latter prints a new folder and two integrity values. Check the first against the archive output. Copy only that folder to a clean location outside the checkout and [verify both files](README.md#try-the-standalone-preview) with the values printed by the builder. Retain the original package and lockfile together with the corresponding tarball. Never ship the second build as an update.
+
+The Linux build supplies one copy of the project to all three verification jobs. Each runs it before checkout, then checks the source separately. Inspect the log for the actual platform, Node and npm versions, both artifact digests, effect counts and restored pin. A change in either digest requires verifying those bytes again. The consumer uses its own compiler, MCP server and child processes. They stay out of the npm archive. The package test corrupts each file in turn and checks that verification stops before install.
+
+Keep the [compatibility notes](README.md#compatibility) and [engine notices](THIRD-PARTY-NOTICES.md) current. The preview exercises scripted runs with protocol 1. Compare the default loop, DSH and the replacement engine against the same host record. Check that late replies cannot move a cancelled run forward. Report only the test counts and fixture outputs. Leave credentials, run data and checkpoint contents out of diagnostics.
 
 The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry points, their type declarations, package metadata, README, license and engine notices. The package test installs the real archive offline in a fresh directory. It uses the locked runtime dependencies cached by the project install and checks the installed bytes, lockfile, declarations, integrity and example output.
 

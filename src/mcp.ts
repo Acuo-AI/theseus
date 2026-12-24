@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import manifest from "../package.json" with { type: "json" };
 import {
 	Client,
 	type CallToolResult,
@@ -43,7 +44,7 @@ export async function connectMcpTool(
 	signal?: AbortSignal,
 ): Promise<McpConnection | undefined> {
 	const client = new Client(
-		{ name: "theseus", version: "0.0.0" },
+		{ name: "theseus", version: manifest.version },
 		{ logger: {} },
 	);
 	let open = true;

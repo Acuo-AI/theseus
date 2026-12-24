@@ -54,6 +54,14 @@ assert.equal(local.records.length, 1);
 assert.equal(app.ledger().calculations, 1);
 assert.equal(app.ledger().attempts, 0);
 assert.deepEqual(app.ledger().lines, []);
+console.log(
+	"sum",
+	direct.answer,
+	"local calculations",
+	local.records.length,
+	"host calculations",
+	app.ledger().calculations,
+);
 
 for (const allowed of [true, false]) {
 	const tool = {
@@ -135,4 +143,8 @@ for (const allowed of [true, false]) {
 		)
 	).at(-1);
 	assert.equal(reply.text, allowed ? "I added Iris." : "I didn’t add Iris.");
+	console.log(allowed ? "authorized" : "denied", {
+		attempts: ledger.attempts,
+		writes: ledger.lines.length,
+	});
 }

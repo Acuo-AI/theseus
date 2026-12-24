@@ -28,6 +28,32 @@ The [text example](examples/collect.mjs) prints `red kite`. The [calculator](exa
 
 The [recovery example](examples/recovery.mjs) saves two receipts, drops the second reply and replaces the worker. It prints `Iris and Moss. 2 writes.`
 
+## Try the standalone preview
+
+The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a different version for the upgrade test. Neither needs a registry account.
+
+Use a fresh copy of the preview folder outside any checkout. From that folder run the following command, replacing both quoted values with the complete `sha512-` strings supplied by the builder, in order.
+
+```sh
+npm --ignore-scripts run verify -- "ORIGINAL_INTEGRITY" "UPGRADE_INTEGRITY"
+```
+
+The first install fetches the public dependencies pinned in the lockfile. With those already cached, add `--offline` before `run`. The verifier checks the archives before installing, compiles the consumer with its own TypeScript and tests both local and delegated work. It reinstalls the first version without development tools, upgrades to the second version, then restores the original manifests and runs a clean install. It replaces the test project's `node_modules` each time.
+
+Expect `red kite`, sums of `12` and exactly two writes for Iris and Moss. Denial, revocation before execution and Stop before dispatch leave the notebook empty. With a missing receipt, the host can verify Moss with one lookup. Without proof the worker asks about Moss alone. The test server records one stamp for the successful MCP call. The final version and integrity must match the first pair.
+
+### Compatibility
+
+The tested combination is Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. The DSH packages use 0.2.2-rc.5 with Cordis 4.1.0. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
+
+### Embed or remove the package
+
+In a private test application, keep the verified archive alongside the application manifests. Install the first build with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.1.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
+
+For diagnostics, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
+
+To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`. To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
+
 ## Drive a run
 
 `createHarness({ store, model, verifyResult, engine })` returns a `run(command)` function. Iterate its events with `for await`. The generator advances when the caller reads it.

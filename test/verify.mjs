@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const npm = process.env.npm_execpath;
+assert.ok(npm, "Run npm run verify with both expected SHA-512 values");
+const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+const { original, upgrade, dependencies, devDependencies } =
+	read("preview.json");
+const name = "@acuo/theseus";
+const installed = `node_modules/${name}`;
+const [expected, expectedUpgrade] = process.argv.slice(2);
+assert.equal(
+	original.integrity,
+	expected,
+	"Supply the original SHA-512 integrity from the builder",
+);
+assert.notEqual(original.version, upgrade.version);
+assert.equal(
+	upgrade.integrity,
+	expectedUpgrade,
+	"Supply the upgrade SHA-512 integrity from the builder",
+);
+assert.notEqual(original.integrity, upgrade.integrity);
+function checkArchive(record) {
+	assert.equal(record.name, name);
+	assert.equal(record.filename, `acuo-theseus-${record.version}.tgz`);
+	const digest = createHash("sha512")
+		.update(readFileSync(record.filename))
+		.digest("base64");
+	assert.equal(
+		`sha512-${digest}`,
+		record.integrity,
+		"Archive integrity mismatch",
+	);
+}
+checkArchive(original);
+checkArchive(upgrade);
+
+const manifests = ["package.json", "package-lock.json"].map((file) => [
+	file,
+	readFileSync(file),
+]);
+function checkPin(record) {
+	const pin = `file:${record.filename}`;
+	const manifest = read("package.json");
+	const lock = read("package-lock.json");
+	assert.deepEqual(manifest.dependencies, { [name]: pin });
+	assert.deepEqual(lock.packages[""].dependencies, manifest.dependencies);
+	assert.deepEqual(manifest.devDependencies, devDependencies);
+	assert.deepEqual(lock.packages[""].devDependencies, devDependencies);
+	const entry = lock.packages[installed];
+	assert.equal(entry.resolved, pin);
+	assert.equal(entry.version, record.version);
+	assert.equal(entry.license, "Apache-2.0");
+	assert.equal(entry.integrity, record.integrity);
+	assert.deepEqual(entry.dependencies, dependencies);
+	assert.ok(!entry.link && !entry.dev);
+}
+
+function runNpm(...args) {
+	execFileSync(
+		process.execPath,
+		[npm, ...args, "--ignore-scripts", "--no-fund", "--no-audit"],
+		{ stdio: "inherit" },
+	);
+}
+
+function run(...args) {
+	execFileSync(process.execPath, args, { stdio: "inherit" });
+}
+
+function example(file, expected) {
+	const observed = execFileSync(process.execPath, [file], {
+		encoding: "utf8",
+	}).trim();
+	assert.equal(observed, expected);
+	console.log(observed);
+}
+
+function install(record, step) {
+	checkArchive(record);
+	checkPin(record);
+	const runtimeOnly = step === "pinned";
+	runNpm(
+		"ci",
+		runtimeOnly ? "--omit=dev" : "--include=dev",
+		...(step === "original" ? [] : ["--offline"]),
+	);
+	checkPin(record);
+	const manifest = read(join(installed, "package.json"));
+	assert.equal(manifest.name, name);
+	assert.equal(manifest.version, record.version);
+	assert.equal(manifest.license, "Apache-2.0");
+	assert.deepEqual(manifest.dependencies, dependencies);
+	assert.equal(manifest.scripts, undefined);
+	assert.equal(manifest.devDependencies, undefined);
+	assert.equal(manifest.private, undefined);
+	assert.match(
+		readFileSync(join(installed, "LICENSE"), "utf8"),
+		/Apache License\s+Version 2\.0, January 2004/,
+	);
+	assert.match(
+		readFileSync(join(installed, "THIRD-PARTY-NOTICES.md"), "utf8"),
+		/MIT License/,
+	);
+	for (const [dep, version] of Object.entries({
+		...dependencies,
+		...(runtimeOnly ? {} : devDependencies),
+	})) {
+		assert.equal(
+			read(join("node_modules", dep, "package.json")).version,
+			version,
+		);
+	}
+	console.log(step, record.name, record.version, record.integrity);
+	example("collect.mjs", "red kite");
+	if (runtimeOnly) {
+		assert.ok(!existsSync("node_modules/typescript"));
+		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
+		run("interrupt.mjs");
+		example("dispatch.mjs", "12");
+	}
+}
+
+console.log(
+	process.platform,
+	process.arch,
+	process.version,
+	execFileSync(process.execPath, [npm, "--version"], {
+		encoding: "utf8",
+	}).trim(),
+);
+install(original, "original");
+run(
+	"node_modules/typescript/bin/tsc",
+	"--ignoreConfig",
+	"--noEmit",
+	"--strict",
+	"--types",
+	"node",
+	"--target",
+	"ES2024",
+	"--module",
+	"NodeNext",
+	"consumer.mts",
+);
+for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
+	example(script, "12");
+example("recovery.mjs", "Iris and Moss. 2 writes.");
+for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
+	run(script);
+run("mcp.mjs", resolve("mcp-server.mjs"));
+
+for (const [file, bytes] of manifests)
+	assert.deepEqual(readFileSync(file), bytes);
+install(original, "pinned");
+try {
+	runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
+	install(upgrade, "updated");
+} finally {
+	for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+}
+install(original, "restored");

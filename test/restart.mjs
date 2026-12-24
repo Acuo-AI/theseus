@@ -330,6 +330,13 @@ function scenarioRun(mode, scenario) {
 		assert.equal(count("grant B"), 1);
 		assert.equal(count("decision"), assisted ? 1 : 0);
 		assert.equal(count("model"), 2);
+		if (scenario === "saved" || scenario === "unknown" || scenario === "lookup")
+			console.log(mode, scenario, {
+				attempts: service.attempts.length,
+				writes: service.lines.length,
+				lookups: service.lookups.length,
+				decisions: count("decision"),
+			});
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
