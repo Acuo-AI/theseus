@@ -19,7 +19,10 @@ function describe({ name, version, filename, integrity }: Archive) {
 }
 
 function successor(version: string) {
-	return version.replace(/\d+$/, (suffix) => String(Number(suffix) + 1));
+	return version.replace(
+		/\d+$/,
+		(suffix) => `${Number(suffix) + 1}-test-upgrade`,
+	);
 }
 
 export function preparePreview(directory: string) {
@@ -74,6 +77,7 @@ export function preparePreview(directory: string) {
 	save("preview.json", {
 		original: describe(original),
 		upgrade: describe(upgrade),
+		bin: source.bin,
 		dependencies: source.dependencies,
 		devDependencies,
 	});
@@ -87,6 +91,7 @@ export function preparePreview(directory: string) {
 		"test/engine.mjs",
 		"test/reads.mjs",
 		"test/host.mjs",
+		"test/imports.mjs",
 		"test/interrupt.mjs",
 		"test/mcp.mjs",
 		"test/mcp-server.mjs",
