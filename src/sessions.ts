@@ -1,12 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
-import {
-	closeSync,
-	existsSync,
-	mkdirSync,
-	openSync,
-	realpathSync,
-} from "node:fs";
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { sessionFolder } from "./session-path.ts";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -49,16 +43,6 @@ class SessionError extends Error {}
 
 function check(value: unknown, message: string): asserts value {
 	if (!value) throw new SessionError(message);
-}
-
-function folder({ directory, project, host }: SessionScope) {
-	const home = directory ?? join(homedir(), ".theseus", "sessions");
-	const key = createHash("sha256")
-		.update(
-			JSON.stringify([realpathSync(project ?? process.cwd()), host ?? null]),
-		)
-		.digest("hex");
-	return join(home, key);
 }
 
 function database(path: string) {
@@ -105,7 +89,7 @@ function database(path: string) {
 }
 
 export function listSessions(options: SessionScope = {}): SessionSummary[] {
-	const file = join(folder(options), "sessions.sqlite");
+	const file = join(sessionFolder(options), "sessions.sqlite");
 	if (!existsSync(file)) return [];
 	const db = new DatabaseSync(file, { timeout: 5000 });
 	try {
@@ -172,7 +156,7 @@ function acquire(path: string, id: string) {
 }
 
 export function openSession(options: SessionOptions = {}) {
-	const path = folder(options);
+	const path = sessionFolder(options);
 	const id = options.id ?? randomUUID();
 	const unavailable = "No saved conversation matches this selection.";
 	if (options.id !== undefined)
