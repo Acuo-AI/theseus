@@ -13,7 +13,6 @@ import {
 } from "./output.ts";
 import type { Event, ToolCall } from "./index.js";
 import type { HostResult } from "./host.js";
-
 import type { DispatchReport, RecoveryReport } from "./tools.js";
 
 function recovered(report: DispatchReport): report is RecoveryReport {
@@ -27,6 +26,7 @@ function recovered(report: DispatchReport): report is RecoveryReport {
 
 function observe(evidence: Evidence, format: Format) {
 	let pending: HostResult["report"];
+	let sawCandidate = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
 	const emit = (item: object) => {
 		if (format === "jsonl") console.log(JSON.stringify(item));
@@ -56,6 +56,9 @@ function observe(evidence: Evidence, format: Format) {
 				case "calls":
 					batch = { runId: event.runId, calls: event.calls };
 					emit({ type: "requested", count: event.calls.length });
+					break;
+				case "candidate":
+					sawCandidate = true;
 					break;
 				case "accepted":
 					pending = undefined;
@@ -91,6 +94,12 @@ function observe(evidence: Evidence, format: Format) {
 				report?.status === "cancelled"
 			)
 				return resultFor(evidence, undefined, "cancelled");
+			if (
+				!result &&
+				(sawCandidate ||
+					evidence.results.some((result) => result.outcome.kind === "denied"))
+			)
+				return resultFor(evidence);
 			if (report?.status === "needs_approval")
 				return resultFor(evidence, undefined, "needs_approval");
 			if (

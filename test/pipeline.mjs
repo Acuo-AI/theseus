@@ -179,6 +179,21 @@ try {
 		assert.equal(lines.filter((r) => r.type === "verified").length, 1);
 		assert.equal(read().at(-1).changes, changes);
 	}
+	for (const [access, outcome, code] of [
+		["denied", "denied", 5],
+		["invented", "unresolved", 6],
+		["ask", "needs_approval", 4],
+	]) {
+		const result = invoke([...host, "--format", "json", "hold"], code, "", {
+			TEST_ACCESS: access,
+			TEST_CLOSE: "yes",
+		});
+		const last = JSON.parse(result.stdout);
+		assert.equal(last.outcome, outcome);
+		assert.equal(last.effects, 0);
+		assert.equal(last.answer, undefined);
+		assert.equal(read().at(-1).attempts, 0);
+	}
 	for (const late of [false, true]) {
 		const result = invoke(
 			[...host, "--format", "jsonl", "hold"],
