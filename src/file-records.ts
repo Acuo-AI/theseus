@@ -1,0 +1,138 @@
+import { closeSync, constants, fstatSync, mkdirSync, openSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { digest, errors, FileError, type FileTarget } from "./file-paths.ts";
+import type { ToolResult } from "./index.js";
+import type { ToolRequest } from "./tools.js";
+
+type Outcome = ToolResult["outcome"];
+
+export function fileRecords(root: string, directory: string) {
+	const file = join(directory, "files.sqlite");
+
+	function use<T>(action: (db: DatabaseSync) => T) {
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		const fd = openSync(
+			file,
+			constants.O_CREAT | constants.O_NOFOLLOW | constants.O_RDWR,
+			0o600,
+		);
+		try {
+			const info = fstatSync(fd);
+			if (
+				!info.isFile() ||
+				info.nlink !== 1 ||
+				(process.platform !== "win32" && info.mode & 0o077)
+			)
+				throw new FileError(errors.access);
+		} finally {
+			closeSync(fd);
+		}
+		const db = new DatabaseSync(file, { timeout: 5000 });
+		try {
+			db.exec(`
+				PRAGMA synchronous = FULL;
+				CREATE TABLE IF NOT EXISTS operations (
+					id TEXT PRIMARY KEY,
+					request TEXT NOT NULL,
+					path TEXT,
+					target TEXT,
+					snapshot TEXT,
+					outcome TEXT CHECK(outcome IS NULL OR json_valid(outcome))
+				);
+				CREATE INDEX IF NOT EXISTS file_paths ON operations(path);
+				CREATE INDEX IF NOT EXISTS file_targets ON operations(target);
+			`);
+			return action(db);
+		} finally {
+			db.close();
+		}
+	}
+
+	function key({ runId, call }: ToolRequest) {
+		return [
+			digest(JSON.stringify([root, runId, call.id])),
+			digest(
+				JSON.stringify([
+					call.name,
+					Object.keys(call.arguments)
+						.sort()
+						.map((key) => [key, call.arguments[key]]),
+				]),
+			),
+		] as const;
+	}
+
+	function read(request: ToolRequest): ToolResult | undefined {
+		const saved = use((db) =>
+			db
+				.prepare("SELECT outcome FROM operations WHERE id=? AND request=?")
+				.get(...key(request)),
+		);
+		if (typeof saved?.outcome === "string")
+			return {
+				runId: request.runId,
+				call: request.call,
+				outcome: JSON.parse(saved.outcome),
+			};
+	}
+
+	async function perform(
+		request: ToolRequest,
+		file: FileTarget | FileError,
+		action: () => Promise<Outcome>,
+	) {
+		const keys = key(request);
+		const { call, runId } = request;
+		const resource = (path: string) =>
+			digest(JSON.stringify([root, runId, path]));
+		const path = resource(resolve(root, String(call.arguments.path)));
+		const target = file instanceof FileError ? null : resource(file.target);
+		const stamp =
+			file instanceof FileError
+				? null
+				: digest(JSON.stringify([target, file.stamp]));
+		const snapshot = call.name === "read_file" ? stamp : null;
+		const tracked = call.name === "read_file" || call.name === "edit_file";
+		const acquired = use((db) =>
+			db
+				.prepare(
+					"INSERT OR IGNORE INTO operations(id,request,path,target,snapshot) VALUES(?,?,?,?,?)",
+				)
+				.run(...keys, tracked ? path : null, tracked ? target : null, snapshot),
+		);
+		if (!acquired.changes) return read(request);
+		const last =
+			call.name === "edit_file" && target
+				? use((db) =>
+						db
+							.prepare(`
+			SELECT snapshot FROM operations
+			WHERE (path=? OR target=?) AND json_extract(outcome,'$.kind') IN ('value','effect')
+			ORDER BY rowid DESC LIMIT 1
+		`)
+							.get(path, target),
+					)
+				: undefined;
+		const outcome: Outcome =
+			last?.snapshot && last.snapshot !== stamp
+				? { kind: "failed", reason: errors.changed }
+				: await action();
+		const saved = use((db) =>
+			db
+				.prepare(
+					"UPDATE operations SET outcome=? WHERE id=? AND request=? AND outcome IS NULL",
+				)
+				.run(JSON.stringify(outcome), ...keys),
+		);
+		if (!saved.changes) return;
+		return { runId: request.runId, call: request.call, outcome };
+	}
+	return {
+		read,
+		perform,
+		verifyResult: (result: ToolResult) =>
+			isDeepStrictEqual(read(result), result),
+	};
+}

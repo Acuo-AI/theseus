@@ -1,0 +1,231 @@
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { editBytes, saveFile } from "./file-edits.ts";
+import {
+	digest,
+	errors,
+	failure,
+	FileError,
+	fileSpace,
+	textContent,
+	type FileScope,
+	type FileTarget,
+} from "./file-paths.ts";
+import { fileRecords } from "./file-records.ts";
+import type { Json, Tool, ToolResult } from "./index.js";
+import type { ManagedTool } from "./permissions.js";
+import type { ToolRequest } from "./tools.js";
+
+const operations = {
+	list_directory: [
+		"List a folder",
+		"List the entries in a project folder. Use . for the current folder.",
+	],
+	inspect_path: [
+		"Inspect a file or folder",
+		"Get the type and size of a project path.",
+	],
+	read_file: [
+		"Read a file",
+		"Read a text file in the project. Keep the version for editing.",
+	],
+	create_file: [
+		"Create a file",
+		"Create a new text file in an existing project folder. Existing files are preserved.",
+	],
+	edit_file: [
+		"Edit a file",
+		"Replace one unique passage in a project text file. Use the exact old text and include the version from the latest read.",
+	],
+};
+
+export type FileOperation = keyof typeof operations;
+type Access = ReturnType<ManagedTool["access"]>;
+type Options = FileScope & {
+	access?(operation: FileOperation, target?: string): Access;
+};
+
+function definition(name: FileOperation): Tool {
+	const properties: Record<string, Json> = {
+		path: { type: "string", minLength: 1, title: "Path" },
+	};
+	const required = ["path"];
+	if (name === "create_file") {
+		properties.content = { type: "string", writeOnly: true };
+		required.push("content");
+	}
+	if (name === "edit_file") {
+		properties.oldText = { type: "string", minLength: 1, writeOnly: true };
+		properties.newText = { type: "string", writeOnly: true };
+		properties.version = { type: "string", pattern: "^[a-f0-9]{64}$" };
+		required.push("oldText", "newText");
+	}
+	return {
+		name,
+		description: operations[name][1],
+		schema: {
+			type: "object",
+			properties,
+			required,
+			additionalProperties: false,
+		},
+	};
+}
+
+function quote(value: Json) {
+	return JSON.stringify(value).replace(
+		/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+		(character) =>
+			`\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
+function describe(
+	name: FileOperation,
+	request: ToolRequest,
+	selection: FileTarget | FileError,
+) {
+	const args = request.call.arguments;
+	const target = quote(
+		selection instanceof FileError ? args.path : selection.name,
+	);
+	switch (name) {
+		case "create_file":
+			return `Create ${target}?\nContents ${quote(args.content)}`;
+		case "edit_file":
+			return `Edit ${target}?\nReplace ${quote(args.oldText)}\nWith ${quote(args.newText)}`;
+		case "list_directory":
+			return `List the contents of ${target}?`;
+		case "read_file":
+			return `Read ${target}?`;
+		case "inspect_path":
+			return `Inspect ${target}?`;
+	}
+}
+
+export function fileDiagnostic(result: ToolResult) {
+	const { outcome, call } = result;
+	if (
+		Object.hasOwn(operations, call.name) &&
+		outcome.kind === "failed" &&
+		Object.values(errors).includes(outcome.reason)
+	)
+		return outcome.reason;
+}
+
+export function fileTools({
+	access = () => "ask",
+	...scope
+}: Options = {}): ManagedTool[] {
+	const space = fileSpace(scope);
+	const records = fileRecords(space.root, space.directory);
+
+	function list(target: FileTarget) {
+		if (target.type !== "directory") throw new FileError(errors.folder);
+		const entries = [];
+		for (const bytes of readdirSync(target.target, { encoding: "buffer" })) {
+			const name = bytes.toString("utf8");
+			if (!Buffer.from(name).equals(bytes)) throw new FileError(errors.text);
+			try {
+				const entry = space.locate(join(target.target, name));
+				if (access("list_directory", entry.target) !== "denied")
+					entries.push({ name, type: entry.type });
+			} catch (error) {
+				if (![errors.denied, errors.missing].includes(failure(error).message))
+					throw error;
+			}
+		}
+		return entries.sort((a, b) =>
+			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+		);
+	}
+
+	function managed(name: FileOperation): ManagedTool {
+		const selected = new WeakMap<ToolRequest, FileTarget | FileError>();
+		function selection(request: ToolRequest) {
+			let saved = selected.get(request);
+			if (!saved) {
+				try {
+					saved = space.locate(
+						String(request.call.arguments.path),
+						name === "create_file" ? "create" : "existing",
+					);
+				} catch (error) {
+					saved = failure(error);
+				}
+				selected.set(request, saved);
+			}
+			return saved;
+		}
+
+		return {
+			title: operations[name][0],
+			access(request) {
+				if (!request) return access(name);
+				const target = selection(request);
+				if (target instanceof FileError)
+					return target.message === errors.denied ? "denied" : access(name);
+				return access(name, target.target);
+			},
+			describe: (request) => describe(name, request, selection(request)),
+			handler: {
+				tool: definition(name),
+				authorize(request, signal) {
+					selection(request);
+					return signal;
+				},
+				execute(request, { signal, permitted }) {
+					const target = selection(request);
+					const check = () => {
+						if (signal.aborted || !permitted())
+							throw new FileError(errors.denied);
+					};
+					return records.perform(request, target, async () => {
+						try {
+							check();
+							if (target instanceof FileError) throw target;
+							target.current();
+							if (name === "create_file" || name === "edit_file") {
+								const bytes = editBytes(target, request.call.arguments);
+								const receipt = await saveFile(target, bytes, check, (path) =>
+									space.locate(path ?? String(request.call.arguments.path)),
+								);
+								return { kind: "effect", receipt };
+							}
+							let value: Json;
+							if (name === "list_directory") value = list(target);
+							else if (name === "inspect_path")
+								value = {
+									path: target.name,
+									type: target.type,
+									...(target.type === "file"
+										? { bytes: Number(target.info?.size) }
+										: {}),
+								};
+							else {
+								const bytes = target.read();
+								value = {
+									content: textContent(bytes).text,
+									version: digest(bytes),
+								};
+							}
+							check();
+							target.current();
+							return { kind: "value", value };
+						} catch (error) {
+							const reason = failure(error).message;
+							return {
+								kind: reason === errors.denied ? "denied" : "failed",
+								reason,
+							};
+						}
+					});
+				},
+			},
+			read: records.read,
+			verifyResult: records.verifyResult,
+		};
+	}
+
+	return (Object.keys(operations) as FileOperation[]).map(managed);
+}
