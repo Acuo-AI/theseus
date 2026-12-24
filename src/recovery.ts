@@ -40,6 +40,24 @@ export interface RecoveryJournal {
 	load(runId: string, offset: number): Awaitable<RecoveryRecord | undefined>;
 	commit(next: RecoveryRecord, previousRevision: number): Awaitable<boolean>;
 }
+const listeners = new WeakMap<
+	RecoveryJournal,
+	Set<(record: RecoveryRecord) => void>
+>();
+
+export function observeReceipts(
+	journal: RecoveryJournal,
+	listener: (record: RecoveryRecord) => void,
+) {
+	const active = listeners.get(journal) ?? new Set();
+	listeners.set(journal, active);
+	active.add(listener);
+	return () => active.delete(listener);
+}
+
+function observed(journal: RecoveryJournal, record: RecoveryRecord) {
+	for (const listener of listeners.get(journal) ?? []) listener(record);
+}
 type Evidence = (
 	request: ToolRequest,
 	signal: AbortSignal,
@@ -230,6 +248,7 @@ export function recoverySession(
 			return false;
 		guard?.(journal, updated.offset, updated);
 		record = updated;
+		observed(journal, updated);
 		return true;
 	}
 
@@ -255,6 +274,7 @@ export function recoverySession(
 		)
 			return "stale";
 		record = latest;
+		observed(journal, latest);
 		return "advanced";
 	}
 
@@ -644,8 +664,18 @@ export function recoverySession(
 					result &&
 					typeof result !== "string" &&
 					(!report || !negative(result))
-				)
-					return await store(index, result);
+				) {
+					const stored = await store(index, result);
+					if (
+						typeof stored === "string" ||
+						!retry ||
+						source !== "read" ||
+						!options.lookup ||
+						!negative(stored)
+					)
+						return stored;
+					report = stored;
+				}
 				if (reconcile) {
 					const status = await refresh();
 					if (status === "stale") return status;

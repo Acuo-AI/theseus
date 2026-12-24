@@ -1494,7 +1494,7 @@ async function negativeReceipt(split, kind, order) {
 	);
 	assert.deepEqual(
 		f.lookups,
-		archived || order === "before" || order === "reverse" ? ["2"] : ["2", "2"],
+		archived || order === "before" ? ["2"] : ["2", "2"],
 	);
 }
 
@@ -1672,7 +1672,311 @@ async function rejectedCheck(split, kind, late) {
 	assert.equal(f.batch().userRetries, 1);
 }
 
+async function lateProposal(split, stage, direct = false) {
+	const f = await correctedNotebook("delay", split);
+	if (direct) delete f.options.engine;
+	f.host.failed = true;
+	f.host.saved = {
+		...f.ledger[1],
+		outcome: { kind: "failed", reason: "Reply unavailable" },
+	};
+	let released = false;
+	const finishOriginal = async () => {
+		if (released) return;
+		released = true;
+		f.host.failed = false;
+		f.host.saved = undefined;
+		f.release.resolve();
+		assert.equal((await f.running).status, "stale");
+		assert.deepEqual(f.batch().entries.at(-1).result, f.ledger[1]);
+	};
+	const commit = f.store.commit;
+	f.store.commit = async (next, previous) => {
+		if (
+			(stage === "saveCalls" && next.current.status === "waiting") ||
+			(stage === "saveAnswer" && next.current.status === "answered")
+		)
+			await finishOriginal();
+		const saved = commit(next, previous);
+		if (stage === "acknowledge" && next.current.status === "answered")
+			await finishOriginal();
+		return saved;
+	};
+	const handler = f.options.recovery.handlers()[0];
+	const permissions = [];
+	handler.authorize = async (request, signal) => {
+		permissions.push(request);
+		if (stage === "permission") await finishOriginal();
+		if (stage === "local") f.host.saved = f.ledger[1];
+		return signal;
+	};
+	if (stage === "claim") {
+		const commitBatch = f.journal.commit;
+		f.journal.commit = async (next, previous) => {
+			const saved = commitBatch(next, previous);
+			if (next.runId === "replacement" && next.entries[0].kind === "started")
+				await finishOriginal();
+			return saved;
+		};
+	}
+	const answer = ["answer", "saveAnswer", "acknowledge"].includes(stage);
+	f.options.model = async function* (turn) {
+		assert.equal(turn.runId, "replacement");
+		f.evidence.push(turn.evidence);
+		if (turn.evidence[1].outcome.kind === "effect")
+			yield { kind: "candidate", text: "Iris 1, Moss 2" };
+		else if (answer)
+			yield { kind: "candidate", text: "Only Iris was appended" };
+		else yield { kind: "calls", calls: [lines[1]] };
+	};
+	let event = await f.correct();
+	const owner = createAssignment(f.options);
+	if (!["saveCalls", "saveAnswer", "acknowledge"].includes(stage)) {
+		assert.equal(event.kind, answer ? "candidate" : "calls");
+		assert.equal(await owner.isCurrent(event), true);
+		const old = answer ? await owner.retryDelivery(event.runId) : event;
+		if (stage === "restart") await f.suspend();
+		if (!["permission", "claim", "local"].includes(stage))
+			await finishOriginal();
+		if (!answer) {
+			for (const method of ["dispatch", "retryDelivery", "reconcile"]) {
+				const report = await owner.dispatcher[method](event);
+				assert.ok(["cancelled", "stale"].includes(report.status));
+			}
+			assert.equal(
+				await owner.dispatcher.confirm(event, {
+					runId: event.runId,
+					call: lines[1],
+					occurred: true,
+				}),
+				false,
+			);
+		}
+		assert.equal(await owner.isCurrent(event), false);
+		if (stage === "local") await finishOriginal();
+		assert.equal(await owner.isCurrent(old), false);
+		assert.equal(await owner.retryDelivery(event.runId), undefined);
+		if (stage === "wait") await f.suspend();
+		event = await f.resume();
+	}
+	assert.equal(event.kind, "candidate");
+	assert.equal(event.text, "Iris 1, Moss 2");
+	assert.equal(await owner.isCurrent(event), true);
+	assert.equal((await owner.retryDelivery(event.runId)).text, event.text);
+	assert.equal(f.current().candidate, event.text);
+	assert.deepEqual(
+		f.ledger.map((r) => r.call),
+		lines,
+	);
+	assert.equal(f.evidence.length, 2);
+	assert.deepEqual(f.evidence.at(-1), f.ledger);
+	assert.deepEqual(f.lookups, []);
+	assert.equal(f.batch().userRetries, 0);
+	assert.equal(
+		permissions.length,
+		["permission", "claim", "local"].includes(stage) ? 1 : 0,
+	);
+}
+
+async function proofDuringInspection(split) {
+	const f = await correctedNotebook("delay", split);
+	const held = await f.correct();
+	f.waiting(held);
+	const verify = f.options.verifyResult;
+	f.options.verifyResult = async (result) => {
+		if (result.call.id === "1") {
+			f.release.resolve();
+			await f.running;
+			assert.deepEqual(f.batch().entries.at(-1).result, f.ledger[1]);
+		}
+		return verify(result);
+	};
+	const owner = createAssignment(f.options);
+	assert.equal(await owner.isCurrent(held), false);
+	assert.equal(await owner.isCurrent(held), false);
+	await f.finished(await f.resume());
+	assert.deepEqual(f.lookups, ["2"]);
+	assert.equal(f.batch().userRetries, 0);
+}
+
+async function retryNegativeRead(split, kind) {
+	const f = await correctedNotebook("lost", split);
+	f.waiting(await f.correct());
+	f.host[kind] = true;
+	f.host.saved = {
+		...f.ledger[1],
+		outcome: { kind, reason: "Reply unavailable" },
+	};
+	f.host.proof = f.ledger[1];
+	await f.finished(await f.retry());
+	assert.deepEqual(f.lookups, ["2", "2"]);
+	assert.equal(f.batch().userRetries, 1);
+}
+
+async function replacementOperations(split, stage, direct = false) {
+	const f = await correctedNotebook("delay", split);
+	if (direct) delete f.options.engine;
+	const fern = { ...lines[0], id: "3", arguments: { text: "Fern" } };
+	const poppy = { ...fern, id: "4", arguments: { text: "Poppy" } };
+	const moss = lines[1];
+	const ready = stage === "ready";
+	const accepted = stage === "accepted";
+	const live = stage === "live";
+	const lost = stage === "lost";
+	const finish = async () => {
+		f.host.failed = false;
+		f.host.saved = undefined;
+		f.release.resolve();
+		assert.equal((await f.running).status, "stale");
+	};
+	f.host.failed = true;
+	f.host.saved = {
+		...f.ledger[1],
+		outcome: { kind: "failed", reason: "Reply unavailable" },
+	};
+	const handler = f.options.recovery.handlers()[0];
+	const execute = handler.execute;
+	const grants = [];
+	handler.authorize = async (request, signal) => {
+		grants.push(request.call);
+		if (request.call.id === moss.id && !live) await finish();
+		return signal;
+	};
+	handler.execute = async (request, { signal }) => {
+		if (request.call.id === moss.id) {
+			await finish();
+			signal.throwIfAborted();
+		}
+		const result = await execute(request);
+		if (lost && request.call.id === fern.id) {
+			await finish();
+			return;
+		}
+		return result;
+	};
+	f.options.model = async function* (turn) {
+		if (turn.evidence[1].outcome.kind !== "effect") {
+			yield {
+				kind: "calls",
+				calls: accepted
+					? [turn.results.length ? moss : fern]
+					: ready || live
+						? [moss]
+						: [fern, moss],
+			};
+			return;
+		}
+		assert.deepEqual(turn.evidence, f.ledger.slice(0, 2));
+		const todo = [fern, poppy].find(
+			(call) =>
+				!turn.results.some((result) => isDeepStrictEqual(call, result.call)),
+		);
+		if (todo) yield { kind: "calls", calls: [todo] };
+		else yield { kind: "candidate", text: "Iris 1, Moss 2, Fern 3, Poppy 4" };
+	};
+	let original = await f.correct();
+	if (accepted) {
+		const owner = createAssignment(f.options);
+		const { status, results } = await owner.dispatcher.dispatch(original);
+		assert.equal(status, "complete");
+		original = await send(owner, {
+			...position(original),
+			kind: "results",
+			results,
+		});
+		assert.deepEqual(original.calls, [moss]);
+	}
+	const stale = await createAssignment(f.options).dispatcher.dispatch(original);
+	assert.ok(["stale", "cancelled"].includes(stale.status));
+	assert.deepEqual(
+		f.ledger.map((r) => r.call),
+		ready || live ? lines : [...lines, fern],
+	);
+	assert.equal(await createAssignment(f.options).isCurrent(original), false);
+	await f.suspend();
+	let event = await f.resume();
+	if (lost || live) {
+		assert.equal(event.kind, "unresolved");
+		assert.equal(event.request.runId, "replacement");
+		assert.deepEqual(event.request.call, live ? moss : fern);
+		const proof = live
+			? {
+					...event.request,
+					outcome: { kind: "denied", reason: "Stopped before append" },
+				}
+			: f.ledger.at(-1);
+		f.host.alternate = proof;
+		f.host.proof = proof;
+		event = await send(createAssignment(f.options), {
+			...position(event),
+			kind: "retryReceipt",
+			request: event.request,
+		});
+		assert.equal(f.journal.load("replacement", 0).userRetries, 1);
+	}
+	const calls = [];
+	while (event.kind === "calls") {
+		calls.push(...event.calls);
+		const owner = createAssignment(f.options);
+		const report = await owner.dispatcher.dispatch(event);
+		assert.equal(report.status, "complete");
+		event = await send(owner, {
+			...position(event),
+			kind: "results",
+			results: report.results,
+		});
+	}
+	assert.deepEqual(calls, ready || live ? [fern, poppy] : [poppy]);
+	assert.deepEqual(
+		f.ledger.map((item) => item.call),
+		[...lines, fern, poppy],
+	);
+	assert.equal(event.text, "Iris 1, Moss 2, Fern 3, Poppy 4");
+	assert.equal(
+		(await createAssignment(f.options).retryDelivery(event.runId)).text,
+		event.text,
+	);
+	assert.equal(grants.filter((call) => call.id === fern.id).length, 1);
+	assert.equal(grants.filter((call) => call.id === poppy.id).length, 1);
+	if (!live) {
+		f.options.model = async function* (turn) {
+			assert.deepEqual(turn.evidence, f.ledger);
+			yield { kind: "candidate", text: "Four lines." };
+		};
+		const revised = await send(createAssignment(f.options), {
+			...replace(event, "Count the lines."),
+			nextRunId: "count",
+		});
+		assert.equal(revised.text, "Four lines.");
+		assert.equal(f.ledger.length, 4);
+	}
+}
+
 if (!process.argv[2]) {
+	for (const split of [false, true])
+		for (const stage of ["ready", "partial", "lost", "live", "accepted"]) {
+			await replacementOperations(split, stage);
+			await replacementOperations(split, stage, true);
+		}
+	for (const split of [false, true]) {
+		await proofDuringInspection(split);
+		for (const kind of ["failed", "denied"])
+			await retryNegativeRead(split, kind);
+		for (const stage of [
+			"wait",
+			"permission",
+			"local",
+			"claim",
+			"restart",
+			"saveCalls",
+			"saveAnswer",
+			"acknowledge",
+			"answer",
+		]) {
+			await lateProposal(split, stage);
+			await lateProposal(split, stage, true);
+		}
+	}
 	for (const split of [false, true]) {
 		await deliveredWhileSuspended(split);
 		await savingWait(split, "arrives");

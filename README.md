@@ -204,6 +204,12 @@ If two workers return proof of the same operation, Theseus keeps the first saved
 
 The host can pause at `resumed` or `progress`. Theseus rechecks receipts when the host continues and before saving proposed calls or an answer. If proof expires, Theseus discards the draft. It resumes with refreshed proof when available or asks for the missing receipt. If `isCurrent` returns false for an earlier request for proof, reload the assignment. A late receipt may already have resolved it. A plain resume can use that receipt without another service lookup or user retry.
 
+A late receipt can also change an answer or action that was already saved. For example, a failed reply might prompt a second append. If the first worker then supplies the receipt, the earlier proposal is stale. Check `isCurrent` again before showing or granting it. The assignment dispatcher rechecks before invoking the tool. Workers sharing the same journal object receive a cancellation signal if a new receipt replaces the evidence they used. A worker in another process still needs the host's check at the resource.
+
+If the current proposal is stale, `retryDelivery` has no answer to return. Reload the current assignment and send `resume` with its latest position, even if the store still shows the old answer or pending calls. Theseus keeps the input and run ID, checks for work already attempted and resumes with the current evidence. A partly completed batch keeps verified results. A missing receipt still needs reconciliation. A new operation requires a fresh grant.
+
+Keep the optional `proposal`, `restored` and `replaced` fields when saving or copying the record. They preserve the earlier evidence and checkpoint, the number of results kept after an interrupted batch, and any unused calls that a fresh decision can replace. Existing records still load.
+
 If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
 
 Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
