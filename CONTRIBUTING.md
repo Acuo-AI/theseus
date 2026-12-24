@@ -25,7 +25,7 @@ Keep the host's record of actions independent from model output. Cover rejected 
 
 ## Tool dispatch
 
-Run `mise exec -- node examples/dispatch.mjs` after building to exercise the local calculator. Run `mise run test` to compare it with an authorized child process. The installed test sends the same calculation to [the scripted host](test/tool-host.mjs), checks both answers and counts requests, attempts and recorded writes separately. It exercises both an allowed and a denied append.
+Run `mise exec -- node examples/dispatch.mjs` after building to exercise the local calculator. Run `mise run test` to compare it with an authorized child process. The installed test sends the same calculation to [the scripted host](test/tool-host.mjs), checks both answers and counts requests, attempts and recorded writes separately. For appends the host checks permission at approval and again at execution. Test approval, denial and withdrawal between those checks. Only the approved case can create a line and a receipt.
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
