@@ -241,7 +241,19 @@ function reported(
 	if (counts.length) return { purpose, ...Object.fromEntries(counts) };
 }
 
-function direct(turn: Turn) {
+function messagesFor(turn: Turn, context?: ModelContext) {
+	if (context) {
+		const effects = new Set(
+			turn.results
+				.filter(({ outcome }) => outcome.kind === "effect")
+				.map(({ call }) => call.id),
+		);
+		return context.messages.map((message) =>
+			message.role === "tool" && message.callId && effects.has(message.callId)
+				? { ...message, content: JSON.stringify({ kind: "effect" }) }
+				: message,
+		);
+	}
 	const messages: ModelMessage[] = [];
 	if (turn.instructions)
 		messages.push({ role: "system", content: turn.instructions });
@@ -273,7 +285,7 @@ function prepare(
 	attachment?: string,
 ) {
 	const compact = context?.purpose === "compaction";
-	const messages = [...(context?.messages ?? direct(turn))];
+	const messages = messagesFor(turn, context);
 	if (!compact) {
 		const additional = [...history];
 		if (attachment !== undefined)

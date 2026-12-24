@@ -311,6 +311,55 @@ test("summary uses the supplied context without tools or visible partial text", 
 	});
 });
 
+test("the provider shares verified values and keeps change receipts with the host, including in summaries", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify(answer));
+	});
+	const hold = { ...call, id: "write1", name: "hold" };
+	const receipt = { order: 218, tracking: "private receipt" };
+	const input = {
+		...turn,
+		results: [
+			{
+				runId: turn.runId,
+				call,
+				outcome: { kind: "value" as const, value: "May 12" },
+			},
+			{
+				runId: turn.runId,
+				call: hold,
+				outcome: { kind: "effect" as const, receipt },
+			},
+		],
+	};
+	for (const route of [fixture.local, fixture.hosted]) {
+		const model = createProvider(route, { env });
+		for (const purpose of ["conversation", "compaction"] as const) {
+			const context: ModelContext = {
+				...budget,
+				purpose,
+				toolChoice: "none",
+				messages: [
+					{ role: "assistant", content: "", calls: [call, hold] },
+					{ role: "tool", callId: call.id, content: "May 12" },
+					{ role: "tool", callId: hold.id, content: JSON.stringify(receipt) },
+				],
+			};
+			await collect(model(input, signal, context));
+			const messages = fixture.requests.at(-1)?.body.messages as {
+				content: string;
+			}[];
+			assert.equal(messages.at(-2)?.content, "May 12");
+			assert.deepEqual(JSON.parse(messages.at(-1)?.content ?? ""), {
+				kind: "effect",
+			});
+			assert.doesNotMatch(JSON.stringify(messages), /private/);
+			assert.equal(context.messages.at(-1)?.content, JSON.stringify(receipt));
+		}
+	}
+});
+
 test("a plain JSON reply and verified denial retain their meaning without inventing usage", async (t) => {
 	const fixture = await endpoint(t, (res) => {
 		res.writeHead(200, { "content-type": "application/json" });

@@ -1,5 +1,7 @@
 # Connect a model
 
+If you installed the command in a project, run `npm exec --offline -- theseus` there. For the shell examples below, replace `theseus` with `npm exec --offline -- theseus` as needed. `--offline` keeps npm from fetching a package. The selected model can still receive network requests.
+
 Start `theseus` and enter `/model` to choose a saved connection. Use `/model add` to set one up. Each connection has a name you choose and a model ID the server recognizes.
 
 ## Local server
@@ -48,8 +50,18 @@ With an explicit `--host`, choose a model that host supports. A model change pre
 ## Check a connection
 
 1. In a fresh conversation, ask the model to remember a short public phrase. Switch connections, ask it to repeat the phrase and check the reply. Try the same saved names with `theseus run --model` after restarting.
-2. To check [function calling](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat), choose a read the host offers. Ask for a value you can verify independently. Compare the answer with the source. Decline a request that needs permission and check that the service didn't execute it.
+2. To check [function calling](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat), try the included orders example below. Look for a verified value and compare the answer with the order record.
 3. Ask for a long reply and press Ctrl+C during generation. The draft should stay unfinished. Check that the server observed the interruption.
+
+From the preview directory containing `orders.mjs`, try both connections with the same host.
+
+```sh
+theseus run --host ./orders.mjs --model local --format jsonl "When does order 218 ship?"
+theseus run --host ./orders.mjs --model hosted --format jsonl "When does order 218 ship?"
+theseus --host ./orders.mjs --model local
+```
+
+The example has May 12 on file. A successful read produces a `verified` event with the outcome `value`. The answer alone can't establish that a read happened. In the interactive example, ask “Put order 218 on hold” and decline the request. A model that skips the tool can't confirm a hold. Run the example without `--model` to use its offline script.
 
 The default context window is 8,192 tokens with 1,024 reserved for output. Set `--context` to the model's window and `--output` to a smaller positive token budget. Summaries can't invoke tools. Usage comes from the server when it supplies counts.
 
@@ -65,4 +77,4 @@ The default context window is 8,192 tokens with 1,024 reserved for output. Set `
 
 ## Test without an account
 
-From the repository, use `mise exec -- node --test test/provider.test.ts test/connections.test.ts`. The tests use temporary settings, synthetic credentials and HTTP servers on the loopback interface for both routes. They check split text and arguments, verified reads, denial, summaries, usage, selection, cancellation and errors. A pass verifies the local fixtures. Run the connection checks above separately if you want to test a live service.
+From the repository, run `mise run test` to check the installed CLI and both model adapters. For a focused run, use `mise exec -- node --test test/provider.test.ts test/connections.test.ts`. The tests use temporary settings, synthetic credentials and HTTP servers on the loopback interface for both routes. They check split text and arguments, verified reads, denial, summaries, usage, selection, cancellation and errors. A pass verifies the local fixtures. Run the connection checks above separately if you want to test a live service.

@@ -6,11 +6,20 @@ import {
 	type HostOptions,
 	type RunOptions,
 } from "./host.ts";
+import {
+	connections,
+	createModelHost,
+	modelDriver,
+	type ModelOptions,
+	type Selection,
+} from "./connections.ts";
+import { connection, ConnectionError, type Usage } from "./provider.ts";
 import { resultFor, type Evidence } from "./output.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 
 export class SetupError extends Error {}
-export type ClientOptions = { host?: string; model?: string; project?: string };
+export { ConnectionError };
+export type ClientOptions = ModelOptions & { project?: string };
 export type Conversation = ReturnType<typeof openSession>;
 
 export function scope(options: ClientOptions) {
@@ -36,21 +45,53 @@ export async function clientHost(
 	session: Conversation,
 	approve: HostOptions["approve"],
 	context?: string,
-) {
-	if (!options.host)
-		throw new SetupError(
-			"Select a model connection or supply --host with a host module.",
+	onUsage?: (usage: Usage) => void,
+	bind?: (selected: Selection) => void,
+): Promise<Host> {
+	const profiles = connections();
+	const history = session.history();
+	const { store, journal } = session;
+	let problem: ConnectionError | undefined;
+	function connectModel() {
+		try {
+			const selected = options.selection ?? {
+				connection: profiles.resolve(options.model),
+			};
+			const driver = modelDriver(selected, { history, context, onUsage });
+			bind?.(selected);
+			return { ...driver, store, journal };
+		} catch (error) {
+			if (error instanceof ConnectionError) problem = error;
+			throw error;
+		}
+	}
+	if (!options.host) {
+		const { model, engine } = connectModel();
+		return createModelHost(
+			{
+				store,
+				journal,
+				engine,
+				handlers: () => [],
+				read: () => undefined,
+				verifyResult: () => false,
+			},
+			model,
 		);
+	}
 	let host: Host;
 	try {
 		host = await loadHost(options.host, {
 			sessionId: session.id,
-			history: session.history(),
+			history,
 			approve,
 			context,
 			modelName: options.model,
+			connectModel: options.model ? connectModel : undefined,
+			listModels: () => profiles.list().map((c) => c.name),
 		});
 	} catch {
+		if (problem) throw problem;
 		throw new SetupError(
 			"Check the host module, its imports and its createHost export.",
 		);
@@ -85,6 +126,26 @@ function observedHost(host: Host, evidence: Evidence): Host {
 	};
 }
 
+export async function hostModels(
+	shell: { options: ClientOptions; session?: Conversation },
+	signal: AbortSignal,
+	name?: string,
+) {
+	if (!shell.options.host || !shell.session) return [];
+	signal.throwIfAborted();
+	const host = await clientHost(
+		{ ...shell.options, model: name },
+		shell.session,
+		() => undefined,
+	);
+	try {
+		signal.throwIfAborted();
+		return host.listModels?.() ?? (host.modelName ? [host.modelName] : []);
+	} finally {
+		await host.close?.();
+	}
+}
+
 export async function perform({
 	session,
 	options,
@@ -94,28 +155,70 @@ export async function perform({
 	signal,
 	onEvent,
 	onDispatch,
+	onUsage,
 	evidence = { results: [], expected: [] },
 }: RunOptions & {
 	options: ClientOptions;
 	session: Conversation;
 	evidence?: Evidence;
+	onUsage?: (usage: Usage) => void;
 	input?: string;
 	context?: string;
 	approve: HostOptions["approve"];
 }) {
 	signal?.throwIfAborted();
-	const host = await clientHost(options, session, approve, context);
+	const saved = input === undefined ? session.pendingSettings() : undefined;
+	const selected = saved
+		? {
+				...options,
+				model: saved.model,
+				selection:
+					saved.connection === undefined
+						? undefined
+						: { connection: connection(saved.connection) },
+			}
+		: options;
+	if (input === undefined && !selected.host && !selected.selection)
+		throw new SetupError(
+			"Restore the original model settings before continuing.",
+		);
+	let active: Selection | undefined;
+	const host = await clientHost(
+		selected,
+		session,
+		approve,
+		saved?.context ?? context,
+		onUsage,
+		(selection) => {
+			active = selection;
+		},
+	);
+	function checked(text: string, results = evidence.results) {
+		const answer = resultFor({ results, expected: evidence.expected }, text);
+		return answer.outcome === "answered" ? answer.answer : answer.message;
+	}
 	let delegated = false;
 	try {
 		signal?.throwIfAborted();
 		const prompt = input ?? session.lastTurn()?.input;
 		evidence.expected = structuredClone(
-			prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? []),
+			saved?.expected ??
+				(prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? [])),
 		);
 		const request =
 			input === undefined
-				? await session.resume(host)
-				: await session.start(input, host);
+				? await session.resume(host, checked)
+				: await session.start(
+						input,
+						host,
+						{
+							expected: evidence.expected,
+							model: host.modelName ?? active?.connection.name,
+							connection: active?.connection,
+							context,
+						},
+						checked,
+					);
 		if (request.kind === "resume") {
 			const state = await session.current(host);
 			if (state) {
@@ -125,15 +228,16 @@ export async function perform({
 		}
 		const observed = observedHost(host, evidence);
 		delegated = true;
-		return await runHost(observed, request, {
+		const result = await runHost(observed, request, {
 			signal,
 			onDispatch,
 			async onEvent(event) {
-				if (event.kind === "candidate") {
-					const answer = resultFor(evidence, event.text);
-					event.text =
-						answer.outcome === "answered" ? answer.answer : answer.message;
-				}
+				if (event.kind === "candidate") event.text = checked(event.text);
+				if (
+					event.kind === "progress" &&
+					resultFor(evidence, "").outcome !== "answered"
+				)
+					return;
 				session.observe(event);
 				if (event.kind === "accepted") {
 					const results = structuredClone(event.results);
@@ -142,6 +246,9 @@ export async function perform({
 				} else await onEvent?.(event);
 			},
 		});
+		return result.kind === "candidate"
+			? { ...result, text: checked(result.text) }
+			: result;
 	} finally {
 		if (!delegated) await host.close?.();
 	}

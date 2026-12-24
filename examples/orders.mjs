@@ -172,15 +172,23 @@ export function createHost({
 	approve,
 	orders,
 	sessionId,
-	model = scripted,
+	model,
 	engine,
+	modelName,
+	connectModel,
+	listModels,
 }) {
+	const connected =
+		model === undefined && modelName ? connectModel?.() : undefined;
 	const db =
 		orders === undefined && sessionId !== undefined
 			? openOrders(sessionId)
 			: undefined;
 	orders ??= orderService(db);
-	const { store, journal, read } = orders;
+	const { store, journal } = connected ?? orders;
+	model ??= connected?.model ?? scripted;
+	engine ??= connected?.engine;
+	const { read } = orders;
 	const lifetime = new AbortController();
 	const verifyResult = (result) => isDeepStrictEqual(read(result), result);
 	const schema = {
@@ -225,6 +233,8 @@ export function createHost({
 		read,
 	});
 	return {
+		modelName: connected ? modelName : undefined,
+		listModels,
 		expectedEffects: (input) =>
 			holdRequested(input) ? [{ name: "hold", arguments: { order: 218 } }] : [],
 		harness,

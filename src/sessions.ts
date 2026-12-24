@@ -16,6 +16,9 @@ import type {
 	Command,
 	Engine,
 	Event,
+	Json,
+	ToolCall,
+	ToolResult,
 	ModelMessage,
 	RunState,
 	Store,
@@ -47,6 +50,13 @@ type Activity = {
 	changes: (ApprovalLabel | null)[];
 	unconfirmed?: ApprovalLabel[];
 };
+type RequestSettings = {
+	model?: string;
+	connection?: Json;
+	context?: string;
+	expected: Pick<ToolCall, "name" | "arguments">[];
+};
+type Review = (text: string, results: ToolResult[]) => string;
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
 type Turn = Pick<
@@ -96,6 +106,13 @@ function database(path: string) {
 				approval TEXT CHECK(approval IS NULL OR json_valid(approval)),
 				changes TEXT NOT NULL CHECK(json_valid(changes)),
 				unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS requests (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				settings TEXT NOT NULL CHECK(json_valid(settings)),
 				PRIMARY KEY (session, run),
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
@@ -304,13 +321,37 @@ export function openSession(options: SessionOptions = {}) {
 
 	const active = new Map<
 		string,
-		{ source: Source; input?: string; release(): void }
+		{
+			source: Source;
+			input?: string;
+			release(): void;
+			settings?: RequestSettings;
+			review?: Review;
+		}
 	>();
 
 	function lastTurn() {
 		const state = last()?.state;
 		if (state)
 			return Object.freeze({ input: state.input, status: state.status });
+	}
+
+	function pendingSettings(): RequestSettings | undefined {
+		const current = last()?.state;
+		if (!current || finished(current)) return;
+		const row = db
+			.prepare("SELECT settings FROM requests WHERE session=? AND run=?")
+			.get(id, current.runId);
+		if (!row) return;
+		const settings = JSON.parse(String(row.settings));
+		check(
+			Array.isArray(settings?.expected) &&
+				(settings.model === undefined || typeof settings.model === "string") &&
+				(settings.context === undefined ||
+					typeof settings.context === "string"),
+			"Restore the original model settings before continuing.",
+		);
+		return settings;
 	}
 
 	function release(runId: string) {
@@ -350,6 +391,11 @@ export function openSession(options: SessionOptions = {}) {
 		db.prepare(
 			"INSERT INTO turns(session,run,title,external,state) VALUES (?,?,?,?,?)",
 		).run(id, state.runId, title, Number(external), JSON.stringify(state));
+		const settings = active.get(state.runId)?.settings;
+		if (settings && !finished(state))
+			db.prepare(
+				"INSERT INTO requests(session,run,settings) VALUES(?,?,?)",
+			).run(id, state.runId, JSON.stringify(settings));
 		db.prepare("INSERT INTO handoffs(session,run,source) VALUES (?,?,?)").run(
 			id,
 			state.runId,
@@ -358,6 +404,11 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	function replace(state: Turn) {
+		if (finished(state))
+			db.prepare("DELETE FROM requests WHERE session=? AND run=?").run(
+				id,
+				state.runId,
+			);
 		db.prepare("UPDATE turns SET state=? WHERE session=? AND run=?").run(
 			JSON.stringify(state),
 			id,
@@ -472,6 +523,8 @@ export function openSession(options: SessionOptions = {}) {
 		owner?: Owner,
 		pending = false,
 		input?: string,
+		review?: Review,
+		settings?: RequestSettings,
 	) {
 		const target = selected(owner);
 		const source = sourceOf(target);
@@ -512,7 +565,7 @@ export function openSession(options: SessionOptions = {}) {
 				else return prior.progress.release;
 			},
 		);
-		active.set(runId, { source, input, release: detach });
+		active.set(runId, { source, input, release: detach, review, settings });
 	}
 
 	function original(runId: string, owner: Owner) {
@@ -548,6 +601,16 @@ export function openSession(options: SessionOptions = {}) {
 					(prior && finished(prior))
 				)
 					return false;
+				const review = active.get(next.runId)?.review;
+				if (
+					review &&
+					next.status === "answered" &&
+					next.candidate !== undefined
+				)
+					next = {
+						...next,
+						candidate: review(next.candidate, structuredClone(next.results)),
+					};
 				if (prior) replace(next);
 				else add(next, false);
 				if (
@@ -809,7 +872,12 @@ export function openSession(options: SessionOptions = {}) {
 		return read(owner);
 	}
 
-	async function start(input: string, owner?: Owner) {
+	async function start(
+		input: string,
+		owner?: Owner,
+		settings?: RequestSettings,
+		review?: Review,
+	) {
 		const previous = last();
 		if (previous && !finished(previous.state)) {
 			const state = await current(owner);
@@ -824,6 +892,8 @@ export function openSession(options: SessionOptions = {}) {
 			owner,
 			false,
 			owner && !owner.store ? input : undefined,
+			review,
+			structuredClone(settings),
 		);
 		try {
 			if (owner?.store && owner.store !== store)
@@ -840,12 +910,12 @@ export function openSession(options: SessionOptions = {}) {
 		}
 	}
 
-	async function resume(owner: Owner & { harness: Harness }) {
+	async function resume(owner: Owner & { harness: Harness }, review?: Review) {
 		const prior = last();
 		const saved = await read(owner, true);
 		if (!saved && prior?.external && prior.state.revision === 0) {
 			const { runId, input } = prior.state;
-			watch(runId, owner);
+			watch(runId, owner, false, undefined, review);
 			return { kind: "start" as const, runId, input };
 		}
 		check(saved, "Choose a conversation with unfinished work.");
@@ -856,7 +926,7 @@ export function openSession(options: SessionOptions = {}) {
 		);
 		const { runId, version } = saved;
 
-		watch(runId, owner, saved.pending.length > 0);
+		watch(runId, owner, saved.pending.length > 0, undefined, review);
 		let revision = saved.revision;
 		if (saved.status !== "suspended") {
 			let event: Event | undefined;
@@ -885,6 +955,7 @@ export function openSession(options: SessionOptions = {}) {
 		transcript: () => transcript(db, id),
 		recordActivity,
 		lastTurn,
+		pendingSettings,
 		current,
 		start,
 		resume,

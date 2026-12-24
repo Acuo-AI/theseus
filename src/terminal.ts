@@ -1,5 +1,7 @@
 import { parseArgs } from "node:util";
 import {
+	hostModels,
+	ConnectionError,
 	openConversation,
 	perform,
 	scope,
@@ -8,6 +10,7 @@ import {
 	type Conversation,
 } from "./client.ts";
 import type { HostResult } from "./host.js";
+import { modelAction } from "./connections.ts";
 import { observe } from "./run.ts";
 import {
 	exitStatus,
@@ -39,6 +42,7 @@ export interface Action {
 }
 
 const commands: Action[] = [
+	modelAction(undefined, hostModels),
 	{
 		name: "/new",
 		key: "Ctrl+N",
@@ -408,7 +412,7 @@ export class Terminal {
 			});
 		} catch (error) {
 			this.notice =
-				error instanceof SetupError
+				error instanceof SetupError || error instanceof ConnectionError
 					? error.message
 					: signal.aborted
 						? "Check the saved request before trying again."
