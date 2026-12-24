@@ -468,6 +468,49 @@ test("a wait inside the handler rechecks permission at its own boundary", async 
 	assert.deepEqual(f.attempts, []);
 });
 
+for (const change of [
+	"cancel",
+	"suspend",
+	"arguments",
+	"revision",
+	"none",
+] as const) {
+	test(`a waiting handler checks the saved request after ${change}`, async (t) => {
+		const f = orders(t);
+		const host = f.host();
+		const hold = f.hold.handler.execute;
+		const checks: boolean[] = [];
+		f.hold.handler.execute = async (request, context) => {
+			checks.push(await context.recheck());
+			const state = f.state();
+			assert.ok(state);
+			if (change === "cancel" || change === "suspend") {
+				const events = [];
+				for await (const event of host.harness.run({
+					kind: change,
+					runId: state.runId,
+					revision: state.revision,
+					version: state.version,
+				}))
+					events.push(event.kind);
+				assert.deepEqual(events, [
+					change === "cancel" ? "cancelled" : "suspended",
+				]);
+			}
+			if (change === "arguments") state.pending[0].arguments.order = 219;
+			if (change === "revision") state.revision++;
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			const allowed = await context.recheck();
+			checks.push(allowed);
+			if (allowed) return hold(request, context);
+		};
+		f.decisions.push(true);
+		await runHost(host, f.start);
+		assert.deepEqual(checks, [true, change === "none"]);
+		assert.deepEqual(f.attempts, change === "none" ? [218] : []);
+	});
+}
+
 test("an unverified receipt cannot prove an approved action", async (t) => {
 	const f = orders(t);
 	f.hold.handler.execute = (request) => ({

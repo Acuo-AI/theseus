@@ -365,7 +365,7 @@ Each entry pairs a public `title` and `handler` with the owner's checks.
 
 * `access()` reports the current rule for the menu. `access(request)` checks the exact operation. Return `"allowed"`, `"ask"` or `"denied"`. The handler's `authorize` still has to supply a live grant. The CLI asks for a decision when required.
 * `describe(request)` returns a safe action and resolved target for the approval prompt. For example, use “Put order 218 on hold?” Keep credentials and private inputs out of it. Return `undefined` when the operation can't be identified safely. A changed target or changed arguments need a new decision.
-* In `execute`, check the signal and call `permitted()` after any wait, immediately before acting. Check the service's own authorization at the resource too. Preserve a receipt even if access is withdrawn after the operation.
+* In `execute`, use `await context.recheck()` after any wait, immediately before acting. It reloads the saved run and checks the grant and request again. Stop if it returns false. Check `context.signal` and `context.permitted()` for synchronous permission changes. Check the service's own authorization at the resource too. Preserve a receipt even if access is withdrawn after the operation.
 * Provide `read`, optional `lookup` and `verifyResult` for the owner's evidence. Use `onDenied` to record a blocked call in the owner's ledger as well. A denial can't stand in for an unknown result.
 
 Hosts that decide access directly can keep their existing handlers and `approve` callback. Without an inventory, the menus list their public tools as managed by the host.

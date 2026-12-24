@@ -19,7 +19,10 @@ export interface ManagedTool
 	handler: Omit<ToolHandler, "execute"> & {
 		execute(
 			request: ToolRequest,
-			context: Parameters<ToolHandler["execute"]>[1] & { permitted(): boolean },
+			context: Parameters<ToolHandler["execute"]>[1] & {
+				permitted(): boolean;
+				recheck(): Promise<boolean>;
+			},
 		): ReturnType<ToolHandler["execute"]>;
 	};
 	access(request?: ToolRequest): Access;
@@ -180,7 +183,13 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 					await onDenied(request);
 					return denied(request);
 				}
-				return handler.execute(request, { ...context, permitted: valid });
+				return handler.execute(request, {
+					...context,
+					permitted: valid,
+					async recheck() {
+						return !!context.current && (await context.current()) && valid();
+					},
+				});
 			},
 		};
 		return { adapter, current };
