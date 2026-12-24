@@ -217,6 +217,17 @@ function checkState(state: RunState, id: string) {
 		requireValid(!state.pending.length, "Unresolved calls");
 }
 
+async function verifyResults(
+	results: ToolResult[],
+	verify: Adapters["verifyResult"],
+) {
+	for (const result of results)
+		requireValid(
+			(await verify(copy(result))) === true,
+			"Host could not verify the result",
+		);
+}
+
 async function transition(
 	command: Command,
 	current: RunState | undefined,
@@ -264,6 +275,8 @@ async function transition(
 				current.status === "suspended",
 				"Suspend the run before resuming it",
 			);
+			if (current.checkpoint !== undefined)
+				await verifyResults(current.results, verify);
 			return [
 				{ ...next, status: next.pending.length ? "waiting" : "running" },
 				{ ...position, kind: "resumed", pending: next.pending },
@@ -288,11 +301,7 @@ async function transition(
 					"Match the original calls in order, including their arguments",
 				);
 			}
-			for (const result of results)
-				requireValid(
-					(await verify(copy(result))) === true,
-					"Host could not verify the result",
-				);
+			await verifyResults(results, verify);
 			return [
 				{
 					...next,

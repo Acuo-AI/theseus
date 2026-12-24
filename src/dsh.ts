@@ -13,6 +13,7 @@ import LlmRuntime, {
 	createUserMessage,
 } from "@deepseek-ai/dsh-llm";
 import SessionStore, {
+	adoptSessionEvent,
 	interruptedTurnClosers,
 	SessionId,
 	type SessionEvent,
@@ -47,6 +48,7 @@ function ensure(value: unknown, message: string): asserts value {
 }
 
 function asCall(id: string, name: string, args: string): ToolCall {
+	ensure(typeof args === "string", "Invalid tool arguments");
 	const input = JSON.parse(args);
 	ensure(
 		input && typeof input === "object" && !Array.isArray(input),
@@ -103,11 +105,35 @@ function content(outcome: ToolResult["outcome"]) {
 	}
 }
 
+function outcomeKind({ outcome }: ToolResult) {
+	return outcome.kind === "value" && typeof outcome.value === "string"
+		? "text"
+		: outcome.kind;
+}
+
+function matchesContent(text: string, outcome: ToolResult["outcome"]) {
+	if (
+		outcome.kind === "effect" ||
+		(outcome.kind === "value" && typeof outcome.value !== "string")
+	) {
+		try {
+			return isDeepStrictEqual(
+				JSON.parse(text),
+				outcome.kind === "effect" ? outcome.receipt : outcome.value,
+			);
+		} catch {
+			return false;
+		}
+	}
+	return text === content(outcome);
+}
+
 const checkpoint = z.object({
 	engine: z.literal("dsh"),
 	version: z.literal(1),
 	runId: z.string(),
 	sessionId: z.uuid(),
+	resultKinds: z.array(z.enum(["text", "value", "effect", "denied", "failed"])),
 	events: z.array(
 		z.custom<SessionEvent>(
 			(e) => !!e && typeof e === "object" && "data" in e && "type" in e,
@@ -133,23 +159,29 @@ function restore(
 		parsed.success && parsed.data.runId === turn.runId,
 		"Invalid engine checkpoint",
 	);
-	const { sessionId, events } = parsed.data;
+	const { sessionId, events, resultKinds } = parsed.data;
+	for (const event of events) adoptSessionEvent(event);
 	const calls = events.filter((e): e is CallEvent => e.type === "tool/call");
 	const returned = events.filter((e) => e.type === "tool/result");
 	const pending = calls.slice(returned.length);
 	const requested = events
 		.filter((e) => e.type === "assistant/message")
 		.flatMap(({ data }) =>
-			(describe(data.message).calls ?? []).map((call) => ({
-				call,
-				turn: data.turn,
-				step: data.step,
-			})),
+			data.message.content
+				.filter((block) => block.type === "tool-call")
+				.map((call) => ({
+					callId: call.id,
+					name: call.name,
+					arguments: call.arguments,
+					turn: data.turn,
+					step: data.step,
+				})),
 		);
 	ensure(
 		pending.length &&
 			(!waiting.length || pending.length === waiting.length) &&
 			requested.length === calls.length &&
+			resultKinds.length === returned.length &&
 			calls.length === turn.results.length + waiting.length &&
 			events.every((e, i) => e.seq === i),
 		"Invalid checkpoint sequence",
@@ -159,7 +191,9 @@ function restore(
 		const result = turn.results[i];
 		const call = asCall(callId, name, args);
 		ensure(
-			isDeepStrictEqual(requested[i], { call, turn: turnIndex, step }) &&
+			Number.isSafeInteger(turnIndex) &&
+				Number.isSafeInteger(step) &&
+				isDeepStrictEqual(requested[i], event.data) &&
 				isDeepStrictEqual(
 					call,
 					result ? result.call : waiting[i - turn.results.length],
@@ -173,8 +207,9 @@ function restore(
 				saved.sourceEventSeqs?.[0] === event.seq &&
 					saved.data.turn === turnIndex &&
 					saved.data.step === step &&
+					resultKinds[i] === outcomeKind(result) &&
 					message.toolCallId === callId &&
-					describe(message).content === content(result.outcome) &&
+					matchesContent(describe(message).content, result.outcome) &&
 					message.isError ===
 						(result.outcome.kind === "denied" ||
 							result.outcome.kind === "failed"),
@@ -403,6 +438,7 @@ async function advance(
 							version: 1,
 							runId: turn.runId,
 							sessionId,
+							resultKinds: turn.results.map(outcomeKind),
 							events: agent.session.snapshotEvents(),
 						}),
 					),

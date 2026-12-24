@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { createDshEngine } from "../src/dsh.ts";
 import {
 	createHarness,
@@ -72,8 +73,7 @@ function harness(model: Model, engine: Engine = createDshEngine(budget)) {
 			model,
 			verifyResult(result) {
 				const evidence = authorized.find((a) => a.call.id === result.call.id);
-				assert.deepEqual(result, evidence);
-				return true;
+				return isDeepStrictEqual(result, evidence);
 			},
 			store: {
 				load: (id) => (id === saved?.runId ? saved : undefined),
@@ -283,7 +283,9 @@ test("corrupt checkpoints cannot authorize a resume or consume a receipt", async
 });
 
 test("a verified result survives interruption before the next engine turn", async () => {
+	let requests = 0;
 	const h = harness(async function* (turn) {
+		requests++;
 		if (!turn.results.length) yield { kind: "calls", calls: [write] };
 		else yield { kind: "candidate", text: "Saved." };
 	});
@@ -300,7 +302,17 @@ test("a verified result survives interruption before the next engine turn", asyn
 	assert.equal((await stream.next()).value?.kind, "accepted");
 	await stream.return();
 	await h.send({ ...run, kind: "suspend", revision: 3 });
+	h.state().results[0].outcome = { kind: "effect", receipt: { line: 2 } };
+	await assert.rejects(
+		h.send({ ...run, kind: "resume", revision: 4 }),
+		/could not verify/,
+	);
+	assert.equal(requests, 1);
+	assert.equal(h.state().revision, 4);
+	assert.equal(h.state().status, "suspended");
+	h.state().results[0] = result;
 	await h.send({ ...run, kind: "resume", revision: 4 });
+	assert.equal(requests, 2);
 	assert.equal(h.state().candidate, "Saved.");
 	assert.deepEqual(h.state().results, [result]);
 	assert.equal(h.observed.filter((e) => e.kind === "calls").length, 1);
@@ -524,4 +536,79 @@ test("an unusable summary leaves both results in context for a fresh conversatio
 		assert.equal(h.state().candidate, "Read both.");
 		assert.equal(h.observed.filter((e) => e.kind === "calls").length, 2);
 	}
+});
+
+test("a malformed argument in the recorded call cannot resume or accept a result", async () => {
+	const h = harness(async function* () {
+		yield { kind: "calls", calls: [write] };
+	});
+	await h.send(start);
+	const checkpoint = h.state().checkpoint as {
+		events: { data: { arguments: unknown } }[];
+	};
+	const event = checkpoint.events.at(-1);
+	assert.ok(event);
+	event.data.arguments = [event.data.arguments];
+	await assert.rejects(
+		h.submit([{ kind: "effect", receipt: { line: 1 } }]),
+		/Invalid tool arguments/,
+	);
+	assert.equal(h.state().revision, 2);
+	assert.deepEqual(h.state().results, []);
+	await h.send({ ...run, kind: "suspend", revision: 2 });
+	await assert.rejects(
+		h.send({ ...run, kind: "resume", revision: 3 }),
+		/Invalid tool arguments/,
+	);
+	assert.equal(h.state().revision, 3);
+	assert.equal(h.observed.filter((e) => e.kind === "calls").length, 1);
+});
+
+test("object key order is immaterial to receipts and structured values but text is exact", async () => {
+	const before = { text: "Iris", line: 1 };
+	const reordered = { line: 1, text: "Iris" };
+	const changed = { line: 2, text: "Iris" };
+	const h = harness(async function* (turn) {
+		yield {
+			kind: "calls",
+			calls: turn.results.length
+				? [read("verify")]
+				: [write, read("object"), read("text")],
+		};
+	});
+	await h.send(start);
+	await h.submit([
+		{ kind: "effect", receipt: before },
+		{ kind: "value", value: [before] },
+		{ kind: "value", value: JSON.stringify(before) },
+	]);
+	await h.send({ ...run, kind: "suspend", revision: 4 });
+	const resume = { ...run, kind: "resume", revision: 5 } as const;
+	const results = h.state().results;
+	results[0].outcome = { kind: "effect", receipt: reordered };
+	results[1].outcome = { kind: "value", value: [changed] };
+	await assert.rejects(h.send(resume), /Mismatched saved result/);
+	results[1].outcome = { kind: "value", value: [reordered] };
+	results[2].outcome = { kind: "value", value: JSON.stringify(reordered) };
+	await assert.rejects(h.send(resume), /Mismatched saved result/);
+	results[2].outcome = { kind: "value", value: JSON.stringify(before) };
+	assert.equal((await h.send(resume))?.kind, "resumed");
+	assert.deepEqual(h.state().pending, [read("verify")]);
+});
+
+test("an old value cannot become a write receipt with the same model text", async () => {
+	const h = harness(async function* (turn) {
+		if (turn.results.length < 2)
+			yield { kind: "calls", calls: [read(turn.results.length ? "y" : "x")] };
+		else yield { kind: "candidate", text: "Read both" };
+	});
+	await h.send(start);
+	await h.submit([{ kind: "value", value: { line: 1 } }]);
+	h.state().results[0].outcome = { kind: "effect", receipt: { line: 1 } };
+	await assert.rejects(
+		h.submit([{ kind: "value", value: "b" }]),
+		/Mismatched saved result/,
+	);
+	assert.equal(h.state().revision, 4);
+	assert.equal(h.state().candidate, undefined);
 });
