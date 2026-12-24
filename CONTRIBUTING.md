@@ -57,6 +57,16 @@ Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests
 
 Check the independent notebook history as well as the model's answer. Iris and Moss require exactly two attempts and two effects across all restarts. Saved receipts need no service reads. A missing receipt may require one lookup. If there's no proof, keep Iris and ask about Moss. A user decision must survive another restart and stay separate from the receipts. Stop after Iris must leave one line.
 
+## Session changes
+
+Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.
+
+Cover a second process trying to resume the same session, a missing journal, a failed commit and an incompatible checkpoint. Check that a copy can recover while the original remains readable. For host-owned storage, interrupt after the host commits its answer and before the session sees it. Reopen from the original store and verify that the local conversation records the answer once.
+
+The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch, during a reservation and after a write. Advance a copy of the untouched journal with delivery retries. Even a higher revision must preserve evidence for each call in a partial batch. Check that a worker interrupted while releasing an unused reservation can finish the release and ask permission again. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
+
+The installed test also loads a [host](test/session-host.mjs) from a second project with its own copy of the package. Remove its journal after a write, then put back the copy from before dispatch. Both attempts to resume must stop. Restore the original journal and check that the notebook still contains Iris exactly once.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

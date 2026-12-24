@@ -300,6 +300,53 @@ The default engine calls `model(turn, signal)`. Supply an `engine(turn, model, s
 
 Only serializable messages and caller-managed state need to travel between processes. Keep adapters, credentials and permission checks on the side that owns them. The [test host](test/host.mjs) and [worker](test/worker.mjs) use JSON on standard input and output to compare a local conversation with a new process for each command. The same interface works with other transports.
 
+### Save and reopen a conversation
+
+Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Keep the selection explicit when several match.
+
+Each project folder and host has its own records under `~/.theseus/sessions`. The project defaults to the current directory. Pass the same `project`, `host` and optional storage `directory` when listing or opening. Use the resolved module path as the host name. Pick a private local directory outside the source tree. The SQLite files contain readable conversation text and can include sensitive tool results and engine checkpoints.
+
+Pass the session's `store` to the harness and its `store` and `journal` to the recoverable dispatcher from the first call. Keep the session open while the worker is active and close it after all work settles. A second worker can open it once the first closes or exits.
+
+```js
+import { createHarness, protocolVersion } from "@acuo/theseus";
+import { openSession } from "@acuo/theseus/sessions";
+
+async function ask(input, reply, id) {
+  const session = openSession({ id });
+  try {
+    const request = await session.start(input);
+    const history = session.history();
+    const harness = createHarness({
+      store: session.store,
+      verifyResult: () => false,
+      async *model(turn, signal) {
+        const messages = [...history, { role: "user", content: turn.input }];
+        yield { kind: "candidate", text: await reply(messages, signal) };
+      },
+    });
+    const command = { ...request, version: protocolVersion, instructions: "", tools: [] };
+    for await (const event of harness.run(command)) {
+      if (event.kind === "candidate") return { id: session.id, answer: event.text };
+    }
+  } finally {
+    session.close();
+  }
+}
+```
+
+Pass the returned conversation ID on a follow-up. Each `start` creates a new run. `history()` returns the earlier answered questions and replies in order. It leaves out progress, tool records and cancelled requests. `session.lastTurn()` returns a read-only copy of the last locally observed `{ input, status }`, or `undefined` for an empty conversation. It works without opening the host. Use it to identify a saved conversation. Always check the saved run with `await session.current(host)` before acting on it. A cancelled run stays cancelled.
+
+For unfinished work, use `await session.resume({ harness, engine })` with the original engine after the previous worker stops. This checks the checkpoint, suspends interrupted work when necessary and returns a resume request. Send it through the same harness with `version: protocolVersion`. Give the resumed pending calls to the [recoverable dispatcher](#recover-interrupted-work). When the session owns both records, the saved batch and its first journal entry commit together. The dispatcher verifies prior receipts and checks current permission before attempting untouched work. If a journal is missing or a checkpoint fails validation, restore the original records and reconcile any outstanding effects with the host.
+
+A custom host can own the run store, the recovery journal or both. Choose each independently. Pass the same store object to the harness and dispatcher. Give the host the session ID and prior history. Set `host.store` and `host.journal` to the exact objects used by the dispatcher. With the session's store, you can pass just `{ journal }` to `start`. Pass the host to `session.start(input, host)`, `session.current(host)` and `session.resume(host)`. Include the harness and any checkpointed engine on the host. Pass each committed event to `session.observe(event)` before dispatch. If the host keeps its store private, you can still view observed turns and answered questions. Recovery requires access to the original store.
+
+The session tracks progress for each call in the latest batch. A host-owned journal retains its receipts and confirmations. The dispatcher records its reservation before it hands a call to the handler. A worker that stops before dispatch can resume untouched work. A newer journal revision cannot erase an attempt, receipt or confirmation by marking the call ready again. Only the worker that reserved a call can record that it stopped before invoking the handler. Recovery can finish saving that release and check permission again. Restore the original journal if its evidence is missing. Stop any remote worker before resuming and keep grants out of the transcript.
+
+Both storage adapters must check revisions and durably commit each replacement before reporting success. Throw on a failed read. Return `undefined` only when you can confirm there's no record. If the first host save failed before any event and both records are absent, `current(host)` returns `undefined` and `resume(host)` returns the original start request with the same input and run ID. If the host saved the run and only the acknowledgement was lost, recovery continues from that run.
+
+Before rolling back, stop active workers and copy the session directory and host records together. Test reopening the copy with the same project and host. Finish or reconcile pending operations with the original engine before switching versions. Keep the originals until you've verified the restored conversation and receipts.
+
 ### Use the DSH engine
 
 Select the engine when you create the harness. Set the context window and output budget in tokens for your model. The output budget must fit inside the window.

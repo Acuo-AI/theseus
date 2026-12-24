@@ -15,6 +15,7 @@ import {
 	type ToolHandler,
 } from "@acuo/theseus/tools";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
+import { openSession, listSessions } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createDshEngine, type DshOptions } from "@acuo/theseus/dsh";
 import {
@@ -125,5 +126,18 @@ for await (const event of harness.run(command)) {
 			};
 			for await (const reply of harness.run(next)) events.push(reply);
 		}
+	}
+}
+
+export async function reopen(project: string) {
+	const [saved] = listSessions({ project });
+	const session = openSession({ project, id: saved?.id });
+	try {
+		const journal: RecoveryJournal = session.journal;
+		const state: RunState | undefined = await session.current();
+		if (state) return journal.load(state.runId, state.results.length);
+		return session.history();
+	} finally {
+		session.close();
 	}
 }
