@@ -236,8 +236,12 @@ export function recoverySession(
 		);
 	}
 
-	function release(index: number) {
-		return update(index, { kind: "ready", call: record.entries[index].call });
+	function release(index: number, reason?: "authorization") {
+		return update(
+			index,
+			{ kind: "ready", call: record.entries[index].call },
+			reason,
+		);
 	}
 
 	async function remember(
@@ -252,13 +256,21 @@ export function recoverySession(
 		index: number,
 		result: ToolResult,
 	): Promise<Halt | undefined> {
-		try {
-			if (await verify(result)) return;
-		} catch (error) {
-			await remember(index, "error");
-			throw error;
-		}
+		if (await verify(result)) return;
 		return (await remember(index, "unexpected")) ? "unexpected" : "stale";
+	}
+
+	async function failure(
+		index: number,
+		phase: "checking" | "reserved" | "invoked",
+	) {
+		const entry = record.entries[index];
+		if (entry.kind === "started") {
+			if (phase === "reserved") await release(index, "authorization");
+			if (phase === "invoked") await lost(index, "error");
+			return;
+		}
+		await remember(index, entry.kind === "ready" ? "authorization" : "error");
 	}
 
 	function lost(index: number, reason: Failure["reason"]) {
@@ -293,14 +305,7 @@ export function recoverySession(
 			if (status) return status;
 			return recheck(index, result);
 		}
-		let verified: boolean;
-		try {
-			verified = await verify(result);
-		} catch (error) {
-			await lost(index, "error");
-			throw error;
-		}
-		if (!verified)
+		if (!(await verify(result)))
 			return (await lost(index, "unexpected")) ? "unexpected" : "stale";
 		return store(index, result);
 	}
@@ -384,5 +389,5 @@ export function recoverySession(
 	async function verify(result: ToolResult) {
 		return (await options.verifyResult(structuredClone(result))) === true;
 	}
-	return { open, claim, release, lost, remember, accept, evidence, finish };
+	return { open, claim, release, lost, failure, accept, evidence, finish };
 }

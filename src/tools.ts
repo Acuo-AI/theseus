@@ -269,6 +269,7 @@ function dispatcher(
 		if (!event) return finish("invalid");
 		let batch: Batch | undefined;
 		let attempted = false;
+		let phase: "checking" | "reserved" | "invoked" = "checking";
 		try {
 			const { runId, revision, version } = event;
 			const calls =
@@ -311,6 +312,7 @@ function dispatcher(
 			started.set(runId, batch);
 			for (const [offset, call] of calls.entries()) {
 				index = offset;
+				phase = "checking";
 				const tool = state.tools.find((entry) => entry.name === call.name);
 				if (!tool) return finish("invalid");
 				const request = freeze({ runId, call });
@@ -338,13 +340,9 @@ function dispatcher(
 				const execute = handler?.execute;
 				const authorize = handler?.authorize;
 				if (signal.aborted) return finish("cancelled");
-				let grant: AbortSignal | false = false;
-				try {
-					if (handler) grant = await handler.authorize(request, signal);
-				} catch (error) {
-					if (recovery) await recovery.remember(index, "authorization");
-					throw error;
-				}
+				const grant = handler
+					? await handler.authorize(request, signal)
+					: false;
 				if (signal.aborted) return finish("cancelled");
 				stopped = await current();
 				if (stopped) return finish(stopped);
@@ -358,6 +356,7 @@ function dispatcher(
 				let authorized = permitted();
 				if (recovery && authorized && !signal.aborted) {
 					if (!(await recovery.claim(index))) return finish("stale");
+					phase = "reserved";
 					stopped = await current();
 					if (stopped) {
 						await recovery.release(index);
@@ -365,7 +364,10 @@ function dispatcher(
 					}
 					authorized = permitted();
 				}
-				if (signal.aborted) return finish("cancelled");
+				if (signal.aborted) {
+					if (recovery && phase === "reserved") await recovery.release(index);
+					return finish("cancelled");
+				}
 				let result: ToolResult;
 				if (!handler || !grant || !authorized) {
 					result = {
@@ -373,19 +375,10 @@ function dispatcher(
 						outcome: { kind: "denied", reason: "Permission denied" },
 					};
 				} else {
+					const active = AbortSignal.any([signal, grant]);
 					attempted = true;
-					let reply: ToolResult | undefined;
-					try {
-						reply = await invoke(
-							handler,
-							request,
-							AbortSignal.any([signal, grant]),
-							report,
-						);
-					} catch (error) {
-						if (recovery) await recovery.lost(index, "error");
-						throw error;
-					}
+					phase = "invoked";
+					const reply = await invoke(handler, request, active, report);
 					const response = copy(reply);
 					if (!response || !matches(response, request)) {
 						const reason = reply === undefined ? "missing" : "unexpected";
@@ -407,6 +400,8 @@ function dispatcher(
 			}
 			return finish("complete");
 		} catch {
+			if (recovery && batch)
+				await recovery.failure(index, phase).catch(() => undefined);
 			return finish(signal.aborted ? "cancelled" : "error");
 		} finally {
 			if (batch && !attempted) batch.first = undefined;

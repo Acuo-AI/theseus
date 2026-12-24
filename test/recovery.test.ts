@@ -691,3 +691,147 @@ test("a failed permission check retains the failure while leaving the operation 
 	assert.deepEqual(f.attempts, ["A", "B"]);
 	assert.deepEqual(f.lookups, []);
 });
+
+for (const point of ["store", "handlers"] as const) {
+	test(`a throwing ${point} check after reservation leaves Moss eligible for fresh permission`, async () => {
+		const f = await notebook();
+		const { load } = f.options.store;
+		const { handlers } = f.options;
+		let injected = false;
+		function fault() {
+			if (!injected && f.journal.get(0)?.entries[1].kind === "started") {
+				injected = true;
+				throw new Error("private preflight detail");
+			}
+		}
+		if (point === "store")
+			f.options.store.load = (id) => {
+				fault();
+				return load(id);
+			};
+		else
+			f.options.handlers = () => {
+				fault();
+				return handlers();
+			};
+		const stopped = await f.connect().dispatch(f.event);
+		assert.equal(stopped.status, "error");
+		assert.deepEqual(stopped.results, [expected[0]]);
+		assert.deepEqual(f.attempts, ["A"]);
+		assert.ok(injected);
+		const entry = f.journal.get(0)?.entries[1].kind;
+		const resumed = await f.connect().dispatch(await f.restart());
+		assert.deepEqual(
+			{
+				entry,
+				results: resumed.status,
+				lookups: f.lookups,
+				attempts: f.attempts,
+				failures: resumed.failures,
+			},
+			{
+				entry: "ready",
+				results: "complete",
+				lookups: [],
+				attempts: ["A", "B"],
+				failures: [{ index: 1, reason: "authorization" }],
+			},
+		);
+		assert.deepEqual(stopped.failures, resumed.failures);
+		assert.deepEqual(resumed.results, expected);
+		assert.deepEqual(f.grants, ["A", "B", "B"]);
+	});
+}
+test("throwing before a reservation or after a result preserves the real handoff state", async () => {
+	for (const fault of [
+		"before permission",
+		"before reservation",
+		"after saving",
+	]) {
+		const f = await notebook();
+		const { load } = f.options.store;
+		const { handlers } = f.options;
+		let thrown = false;
+		function once() {
+			if (!thrown) {
+				thrown = true;
+				throw new Error("private host details");
+			}
+		}
+		if (fault === "before permission") {
+			f.options.handlers = () => {
+				if (f.journal.get(0)?.entries[0].kind === "stored") once();
+				return handlers();
+			};
+		} else {
+			f.options.store.load = (id) => {
+				const kind = f.journal.get(0)?.entries[1].kind;
+				if (
+					fault === "before reservation"
+						? kind === "ready" && f.grants.includes("B")
+						: kind === "stored"
+				)
+					once();
+				return load(id);
+			};
+		}
+		const interrupted = await f.connect().dispatch(f.event);
+		assert.equal(interrupted.status, "error");
+		const finished = fault === "after saving";
+		assert.deepEqual(
+			interrupted.results,
+			finished ? expected : expected.slice(0, 1),
+		);
+		assert.deepEqual(interrupted.failures, [
+			{ index: 1, reason: finished ? "error" : "authorization" },
+		]);
+		assert.deepEqual(f.attempts, finished ? ["A", "B"] : ["A"]);
+		assert.equal(
+			f.journal.get(0)?.entries[1].kind,
+			finished ? "stored" : "ready",
+		);
+		const resumed = await f.restart();
+		const result = finished
+			? await f.connect().retryDelivery(resumed)
+			: await f.connect().dispatch(resumed);
+		assert.deepEqual(result.results, expected);
+		assert.deepEqual(result.failures, interrupted.failures);
+		assert.deepEqual(f.attempts, ["A", "B"]);
+		assert.deepEqual(f.lookups, []);
+	}
+});
+
+test("a second worker's error cannot release an in-flight reservation", async () => {
+	const f = await notebook();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const execute = f.handler.execute;
+	f.handler.execute = async (req, context) => {
+		if (req.call.id === "B") {
+			entered.resolve();
+			await release.promise;
+		}
+		return execute(req, context);
+	};
+	const active = f.connect().dispatch(f.event);
+	await entered.promise;
+	const { load } = f.options.store;
+	const second = createRecoverableDispatcher({
+		...f.options,
+		trace(e) {
+			if (e.index === 1 && e.kind === "checking")
+				f.options.store.load = () => {
+					throw new Error("unavailable");
+				};
+		},
+	});
+	const stopped = await second.dispatch(f.event);
+	f.options.store.load = load;
+	assert.equal(stopped.status, "error");
+	assert.equal(f.journal.get(0)?.entries[1].kind, "started");
+	assert.equal((await f.connect().dispatch(f.event)).status, "stale");
+	release.resolve();
+	assert.deepEqual((await active).results, expected);
+	assert.deepEqual(f.attempts, ["A", "B"]);
+	assert.deepEqual(f.lookups, []);
+});
