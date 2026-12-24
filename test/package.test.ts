@@ -42,6 +42,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		[
 			".build/index.d.ts",
 			".build/index.js",
+			".build/tools.d.ts",
+			".build/tools.js",
 			"LICENSE",
 			"README.md",
 			"package.json",
@@ -52,6 +54,18 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		.update(readFileSync(archive))
 		.digest("base64");
 	assert.equal(release.integrity, `sha512-${digest}`);
+	const packages = Object.fromEntries(
+		Object.entries(lock.packages).filter(
+			([path, entry]) => path && !(entry as { dev?: boolean }).dev,
+		),
+	);
+	writeFileSync(
+		join(consumer, "package-lock.json"),
+		JSON.stringify({
+			lockfileVersion: lock.lockfileVersion,
+			packages: { "": {}, ...packages },
+		}),
+	);
 	writeFileSync(join(consumer, "package.json"), '{"private":true}');
 	execFileSync(
 		process.execPath,
@@ -78,6 +92,12 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	}
 	assert.equal(entry.version, source.version);
 	assert.equal(entry.license, source.license);
+	assert.deepEqual(manifest.dependencies, source.dependencies);
+	assert.deepEqual(entry.dependencies, source.dependencies);
+	assert.deepEqual(manifest.exports, source.exports);
+	for (const file of source.files) {
+		assert.deepEqual(readFileSync(join(installed, file)), readFileSync(file));
+	}
 	assert.equal(manifest.scripts, undefined);
 	assert.equal(manifest.devDependencies, undefined);
 	assert.equal(manifest.private, undefined);
@@ -98,6 +118,9 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.equal(output.trimEnd(), "red kite");
 	for (const file of [
 		"examples/calculator.mjs",
+		"examples/dispatch.mjs",
+		"test/placement.mjs",
+		"test/tool-host.mjs",
 		"test/worker.mjs",
 		"test/host.mjs",
 	]) {
@@ -110,12 +133,30 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		}).trim(),
 		"12",
 	);
+	assert.equal(
+		execFileSync(process.execPath, ["dispatch.mjs"], {
+			cwd: consumer,
+			encoding: "utf8",
+		}).trim(),
+		"12",
+	);
 	execFileSync(process.execPath, ["host.mjs"], { cwd: consumer });
+	execFileSync(process.execPath, ["placement.mjs"], { cwd: consumer });
 	writeFileSync(
 		join(consumer, "host.mts"),
 		`
 import {createHarness, protocolVersion, type Command, type Event, type RunState} from "@acuo/theseus";
+import {createDispatcher, type DispatchReport, type ToolHandler} from "@acuo/theseus/tools";
 let saved:RunState|undefined;
+const handler: ToolHandler={
+tool:{name:"add",description:"Add two numbers",schema:{type:"object"}},
+authorize:(_request,signal)=>signal,
+execute(request,{signal,progress}){
+signal.throwIfAborted();
+progress();
+return {...request,outcome:{kind:"value",value:12}};
+}};
+const dispatcher=createDispatcher({store:{load:()=>saved},handlers:()=>[handler]});
 const harness=createHarness({
 store:{load:()=>saved,commit(next,expected){
 if((saved?.revision??0)!==expected)return false;
@@ -129,7 +170,15 @@ verifyResult:()=>false
 });
 const command:Command={version:protocolVersion,runId:"run",kind:"start",input:"Ready",instructions:"",tools:[]};
 const events:Event[]=[];
-for await(const event of harness.run(command))events.push(event);
+for await(const event of harness.run(command)){
+events.push(event);
+if(event.kind==="calls"){
+const report:DispatchReport=await dispatcher.dispatch(event);
+if(report.status==="complete"){
+const next:Command={...event,kind:"results",results:report.results};
+}
+}
+}
 `,
 	);
 	execFileSync(
