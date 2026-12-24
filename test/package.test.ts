@@ -38,6 +38,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	const files = [
 		".build/dsh.d.ts",
 		".build/dsh.js",
+		".build/host.d.ts",
+		".build/host.js",
 		".build/index.d.ts",
 		".build/index.js",
 		".build/mcp.d.ts",

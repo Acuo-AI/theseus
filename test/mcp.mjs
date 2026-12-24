@@ -19,6 +19,7 @@ const schema = {
 const handshake = ["initialize", "notifications/initialized"];
 const discovery = [...handshake, "tools/list", "tools/list"];
 const errors = {
+	wait: "needs_approval",
 	invalid: "invalid",
 	cancel: "cancelled",
 	"wrong-color": "missing",
@@ -54,6 +55,7 @@ async function openStudio(mode, grant, permissions) {
 			tool: mode === "unavailable" ? "missing" : "stamp",
 			authorize(request) {
 				permissions.push(request);
+				if (mode === "wait") return;
 				return mode === "deny" ? false : grant.signal;
 			},
 			readResult(reply, request) {
@@ -89,7 +91,7 @@ function checkExchange(mode, { transport, records, decoded }, request) {
 		},
 	);
 	const cancelled = mode === "cancel" || mode === "revoke";
-	const sent = !["invalid", "deny", "changed"].includes(mode);
+	const sent = !["invalid", "deny", "changed", "wait"].includes(mode);
 	assert.deepEqual(
 		requests.map((entry) => entry.method),
 		[

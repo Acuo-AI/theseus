@@ -112,6 +112,45 @@ For each result send the original `runId`, the exact `call` and one `outcome`. U
 
 If a result is missing, keep any available receipts with the caller. Check what happened before returning the batch. Resuming pending calls does not authorize another attempt. Cancellation cannot undo a completed operation.
 
+### Use the same host from a terminal or an app
+
+Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. Everything here runs in memory.
+
+From the standalone preview folder, an app can import its host directly.
+
+```js
+import { createHost } from "./orders.mjs";
+import { runHost } from "@acuo/theseus/host";
+
+const approve = async ({ call }, signal) => {
+  signal.throwIfAborted();
+  return call.name === "hold" && call.arguments.order === 218;
+};
+const host = await createHost({ approve });
+const result = await runHost(host, {
+  kind: "start", runId: "hold", input: "Hold order 218."
+});
+if (result.kind === "candidate") console.log(result.text);
+```
+
+That example approves the scripted hold. In an app, show the proposed operation to the person deciding and return their choice. The host checks its own permission before acting and verifies each reply against the order records. Changing the callback can't grant access the host denied.
+
+A terminal can load the same factory from a path the developer selected. Replace the direct import and factory call with the following.
+
+```js
+import { loadHost } from "@acuo/theseus/host";
+const host = await loadHost("./orders.mjs", { approve });
+```
+
+Only select code you trust. The module and its imports run with the Node process's access to files, environment and connections. The loader resolves the path from the working directory or the supplied `cwd`. Importing Theseus alone doesn't look for or execute a host. A failed load stops there.
+
+Export `createHost({ approve })` and return `{ harness, dispatcher, close }`, directly or through a promise. Both adapters share the host's store and result checks. A session owner can also pass `sessionId` and `history` to the factory. Hosts can expose their `store`, `journal` and `engine` for recovery. Keep credentials and live grants with the host.
+
+* Call `approve(request, signal)` when the host needs a decision. Return `true` to agree, `false` to decline or `undefined` if nobody has decided. Return the host's revocable grant from `authorize` only when permission is still valid.
+* Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
+* A `pending` result includes the original event and the dispatch report. Check `report.status` and retain the host's records. When the old worker has stopped, use `{ kind: "suspend", runId, revision }` and then `{ kind: "resume", runId, revision }` with the new revision and the same durable records. Follow [recovery](#recover-interrupted-work) for missing replies. A cancelled run stays cancelled.
+* The driver awaits the optional `close()` on success, interruption and failure. Use it to disconnect handlers and release connections. Create a fresh host around the same storage for the next request. If the factory itself fails, it owns cleanup of anything it opened.
+
 ### Dispatch a tool
 
 Import `createDispatcher` from `@acuo/theseus/tools`. Give it the same store as the harness and a function that returns the currently available handlers. Pass `dispatcher.discover()` to the start command as `tools`. The model sees only the name, description and JSON Schema. Use schemas from a trusted source. The default is draft 7. Use `$schema` to select 2019-09 or 2020-12.
@@ -135,7 +174,7 @@ for await (const event of harness.run({ ...start, tools: dispatcher.discover() }
 
 See the [calculator handler](examples/dispatch.mjs) for a complete run. Each handler supplies a `tool` description and two functions.
 
-* `authorize({ runId, call }, signal)` returns `false` to deny a request or an `AbortSignal` controlled by the caller to allow it. Abort the grant to revoke access. Keep the handler object stable while it's available. Removing or replacing it during authorization prevents execution.
+* `authorize({ runId, call }, signal)` returns `false` to deny a request, `undefined` to wait for a decision or an `AbortSignal` controlled by the caller to allow it. Abort the grant to revoke access. Keep the handler object stable while it's available. Removing or replacing it during authorization prevents execution.
 * `execute({ runId, call }, { signal, progress })` receives the same frozen request. Check the signal before acting, including after a wait. Return a single matching result. Call `progress()` to report activity. An optional `trace` callback on the dispatcher receives only a zero-based call index and an event kind.
 
 A local calculator can add the numbers directly. To delegate, have `execute` send the request to the application. The application checks its own current permissions, records any change and returns the result. Keep grants, credentials and original receipts there. Return only information the model may see. Use `verifyResult` to check the contents of each receipt, even when its call ID matches.
@@ -144,6 +183,7 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 
 | Other status | What to do |
 | --- | --- |
+| `needs_approval` | Leave the call pending. Preserve earlier results and get the missing decision before continuing. |
 | `invalid` | Check the event, schema and arguments. The batch did not run. |
 | `stale` | Reload the run and check existing receipts. This also covers repeated dispatch of a pending batch on the same dispatcher. |
 | `cancelled` | Keep returned evidence. Check which operations finished before Stop. |

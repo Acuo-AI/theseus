@@ -150,6 +150,8 @@ run(
 for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
+example("orders.mjs", "Order 218 ships on May 12.");
+run("orders-host.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
 run("mcp.mjs", resolve("mcp-server.mjs"));
