@@ -1,14 +1,41 @@
-import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 
-const { request, allowed } = JSON.parse(readFileSync(0, "utf8"));
+const grant = new AbortController();
+if (process.argv[2] !== "allow") grant.abort();
+const incoming = createInterface({ input: process.stdin })[
+	Symbol.asyncIterator
+]();
+async function receive() {
+	const line = await incoming.next();
+	assert.ok(!line.done);
+	return JSON.parse(line.value);
+}
+function reply(value) {
+	process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+const first = await receive();
+assert.equal(first.kind, "request");
+const { request } = first;
 const { call } = request;
 const records = [];
 const lines = [];
+const permissions = [!grant.signal.aborted];
+reply({ permitted: permissions[0] });
+let next = await receive();
+if (next.kind === "revoke") {
+	grant.abort();
+	reply({ permitted: !grant.signal.aborted });
+	next = await receive();
+}
+assert.deepEqual(next, { kind: "execute", request });
 let calculations = 0;
 let attempts = 0;
 function execute() {
-	if (!allowed) return { kind: "denied", reason: "Permission denied" };
+	permissions.push(!grant.signal.aborted);
+	if (!permissions.at(-1))
+		return { kind: "denied", reason: "Permission denied" };
 	const args = call.arguments;
 	if (
 		call.name === "add" &&
@@ -32,6 +59,4 @@ function execute() {
 }
 const result = { ...request, outcome: execute() };
 records.push(structuredClone(result));
-process.stdout.write(
-	JSON.stringify({ records, lines, attempts, calculations, result }),
-);
+reply({ permissions, records, lines, attempts, calculations, result });

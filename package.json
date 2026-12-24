@@ -1,6 +1,6 @@
 {
 	"name": "@acuo/theseus",
-	"version": "0.0.0",
+	"version": "0.1.0-preview.1",
 	"license": "Apache-2.0",
 	"description": "Standalone TypeScript harness for running agents inside an application or on its own.",
 	"private": true,
@@ -42,6 +42,7 @@
 		"typecheck": "tsc --noEmit",
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
+		"preview": "node scripts/preview.ts",
 		"test": "node --test test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts",
 		"example": "node examples/collect.mjs"
 	},

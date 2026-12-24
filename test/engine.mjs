@@ -113,5 +113,6 @@ async function execute(engine, model) {
 }
 const engine = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
 const first = await execute(engine, fromTurn);
+assert.deepEqual(await execute(undefined, fromTurn), first);
 assert.deepEqual(await execute(engine, fromMessages), first);
 assert.deepEqual(await execute(substitute, fromTurn), first);

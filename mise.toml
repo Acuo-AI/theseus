@@ -21,6 +21,10 @@ run = "npm test"
 depends = ["build"]
 run = "npm run --silent archive"
 
+[tasks.preview]
+depends = ["build"]
+run = "npm run --silent preview"
+
 [tasks.example]
 depends = ["build"]
 run = "npm run example"

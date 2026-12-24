@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { createHarness, protocolVersion } from "@acuo/theseus";
 import { connectMcpTool } from "@acuo/theseus/mcp";
@@ -78,7 +79,12 @@ function checkExchange(mode, { transport, records, decoded }, request) {
 		records.find((e) => e.server),
 		{
 			server: { name: "studio", version: "1.0.0" },
-			client: { name: "theseus", version: "0.0.0" },
+			client: {
+				name: "theseus",
+				version: JSON.parse(
+					readFileSync("node_modules/@acuo/theseus/package.json", "utf8"),
+				).version,
+			},
 			protocol: "2025-11-25",
 		},
 	);
@@ -271,6 +277,16 @@ async function exercise(mode) {
 		await deliver(result);
 		assert.deepEqual(saved.results, [result]);
 		assert.equal(saved.candidate, "Stamped.");
+		if (remote)
+			console.log(
+				"MCP",
+				records.filter((e) => e.method === "tools/list").length,
+				"discovery pages",
+				records.filter((e) => e.method === "tools/call").length,
+				"invocation",
+				records.filter((e) => e.stamps).length,
+				"stamp",
+			);
 	} else {
 		assert.deepEqual(report, { status: errors[mode], results: [] });
 		assert.deepEqual(saved.results, []);

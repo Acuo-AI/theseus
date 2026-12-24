@@ -9,5 +9,6 @@
 		"rewriteRelativeImportExtensions": true,
 		"noEmitOnError": true
 	},
-	"include": ["src", "test", "scripts"]
+	"include": ["src", "test", "scripts"],
+	"exclude": ["test/consumer.mts"]
 }
