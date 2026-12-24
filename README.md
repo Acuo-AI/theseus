@@ -117,6 +117,32 @@ Every command, event and saved run carries `version` and `runId`. Choose a fresh
 
 A candidate ends generation. The caller decides what to display and checks claims against the actual results. A model saying it changed something supplies no evidence of a change.
 
+### Check an answer before saving it
+
+Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default engine and DSH. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
+
+Suppose a checklist already gives the departure time. A host can bind that document to the question and recognize the forms of answer it supports.
+
+```js
+const answers = {
+  subjects() {
+    return [{
+      kind: "fact",
+      label: "The train departure",
+      sources: [{ document: "Trip checklist", value: checklist.departure }],
+    }];
+  },
+  claims(text) {
+    const match = /^(?:It leaves at )?(\d{2}:\d{2})\.?$/.exec(text);
+    if (match) return [{ kind: "value", label: "The train departure", value: match[1] }];
+  },
+};
+```
+
+Use trusted document values or point to a verified read with `{ callId, path: ["departure"] }`. Omit the path for a scalar result. Supply all equally authoritative sources. A disagreement produces a conflict and a missing fact stays unknown. A request to change something needs its own subject, such as `{ kind: "action", label: "hold the order", callId }`. Bind that ID to the exact requested operation. Only its verified effect can establish completion. A denial, a known failure and an unconfirmed change are different outcomes. A lost reply stays with recovery until the batch is complete.
+
+The caller owns the interpretation of the request and the draft. Return every requested subject and every claim, including extra assertions of success. Return `undefined` from `claims` for text you cannot fully interpret. An empty subject list leaves this answer unchecked. If the claims match, the original wording survives. Otherwise the optional `correct({ turn, draft, evidence }, signal)` can propose revised text using the same facts. Theseus checks that text again. If correction fails or is absent, it saves an answer built from the supported facts and any remaining uncertainty. The [installed cases](test/answers.mjs) show both paths.
+
 ### Tools and ownership
 
 Supply the tools the model may request, each with a name, description and argument schema. A call has a unique `id`, a `name` and an `arguments` object. If you handle calls manually, validate each argument object against its schema and check current permission at execution time, including after a restart. Only the caller can authorize an operation. It retains the receipts for any effects.
