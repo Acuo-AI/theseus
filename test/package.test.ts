@@ -44,6 +44,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 			".build/dsh.js",
 			".build/index.d.ts",
 			".build/index.js",
+			".build/mcp.d.ts",
+			".build/mcp.js",
 			".build/tools.d.ts",
 			".build/tools.js",
 			"LICENSE",
@@ -57,19 +59,29 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		.update(readFileSync(archive))
 		.digest("base64");
 	assert.equal(release.integrity, `sha512-${digest}`);
+	const devDependencies = {
+		"@types/node": source.devDependencies["@types/node"],
+	};
 	const packages = Object.fromEntries(
 		Object.entries(lock.packages).filter(
-			([path, entry]) => path && !(entry as { dev?: boolean }).dev,
+			([path, entry]) =>
+				path &&
+				(!(entry as { dev?: boolean }).dev ||
+					path === "node_modules/@types/node" ||
+					path === "node_modules/undici-types"),
 		),
 	);
 	writeFileSync(
 		join(consumer, "package-lock.json"),
 		JSON.stringify({
 			lockfileVersion: lock.lockfileVersion,
-			packages: { "": {}, ...packages },
+			packages: { "": { devDependencies }, ...packages },
 		}),
 	);
-	writeFileSync(join(consumer, "package.json"), '{"private":true}');
+	writeFileSync(
+		join(consumer, "package.json"),
+		JSON.stringify({ private: true, devDependencies }),
+	);
 	execFileSync(
 		process.execPath,
 		[
@@ -124,6 +136,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		"examples/dispatch.mjs",
 		"examples/dsh.mjs",
 		"test/engine.mjs",
+		"test/mcp.mjs",
 		"test/placement.mjs",
 		"test/tool-host.mjs",
 		"test/worker.mjs",
@@ -153,6 +166,11 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		"12",
 	);
 	execFileSync(process.execPath, ["engine.mjs"], { cwd: consumer });
+	execFileSync(
+		process.execPath,
+		["mcp.mjs", join(process.cwd(), "test", "mcp-server.mjs")],
+		{ cwd: consumer, stdio: "inherit" },
+	);
 	execFileSync(process.execPath, ["host.mjs"], { cwd: consumer });
 	execFileSync(process.execPath, ["placement.mjs"], { cwd: consumer });
 	writeFileSync(
@@ -160,6 +178,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		`
 import {createHarness, protocolVersion, type Command, type Event, type RunState} from "@acuo/theseus";
 import {createDispatcher, type DispatchReport, type ToolHandler} from "@acuo/theseus/tools";
+import {connectMcpTool, type McpToolOptions} from "@acuo/theseus/mcp";
+import {StdioClientTransport} from "@modelcontextprotocol/client/stdio";
 import {createDshEngine, type DshOptions} from "@acuo/theseus/dsh";
 const options:DshOptions={contextTokens:8192,outputTokens:1024};
 const engine=createDshEngine(options);
@@ -173,6 +193,16 @@ progress();
 return {...request,outcome:{kind:"value",value:12}};
 }};
 const dispatcher=createDispatcher({store:{load:()=>saved},handlers:()=>[handler]});
+async function connect(){
+const transport:McpToolOptions["transport"]=new StdioClientTransport({command:"node"});
+const connection=await connectMcpTool({
+transport,server:"studio",tool:"stamp",authorize:handler.authorize,
+readResult:reply=>({kind:"value",value:reply.content.length})
+});
+if(!connection)return;
+const remote:ToolHandler=connection.handler;
+await connection.close();
+}
 const harness=createHarness({
 engine,
 store:{load:()=>saved,commit(next,expected){
@@ -205,6 +235,8 @@ const next:Command={...event,kind:"results",results:report.results};
 			"--ignoreConfig",
 			"--noEmit",
 			"--strict",
+			"--types",
+			"node",
 			"--target",
 			"ES2024",
 			"--module",

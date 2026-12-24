@@ -27,6 +27,12 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## MCP changes
+
+Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.
+
+Cover an unavailable tool, a changed definition, denied access, tool and protocol errors, a mismatched reply, a disconnect and cancellation. Check that the server exits. Keep the server SDK in development dependencies and update the tested versions in the README when either SDK changes. This test exercises the connection and makes no benchmark claim.
+
 ## Engine changes
 
 Run `mise exec -- node examples/dsh.mjs` after building. The [engine tests](test/dsh.test.ts) check requests, tool order, interruption, error paths and summary behavior against scripted conversations from the [original runtime](THIRD-PARTY-NOTICES.md). The [installed comparison](test/engine.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
