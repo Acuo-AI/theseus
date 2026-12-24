@@ -145,6 +145,12 @@ function binding(
 }
 
 function renewal(plan: Plan, pending: ToolCall[]) {
+	if (
+		!pending.every((call) =>
+			plan.group.some((member) => isDeepStrictEqual(member, call)),
+		)
+	)
+		return;
 	const waiting = (call: ToolCall) =>
 		pending.some((entry) => sameRequest(entry, call));
 	if (!plan.replacements.some(waiting)) return;
@@ -236,49 +242,64 @@ async function selectReads(
 				tool.name === call.name &&
 				turn.tools.some((entry) => isDeepStrictEqual(entry, tool)),
 		);
+	const read = (call: ToolCall) => matches(call, options.reads);
+	const discovery = (call: ToolCall) => matches(call, options.discovery ?? []);
 	const proposed = reply ? checked(turn, reply) : [];
 	const incoming = proposed.filter(
-		(call) => !options.resolved || !matches(call, options.discovery ?? []),
+		(call) => !options.resolved || !discovery(call),
 	);
-	const read = (call: ToolCall) => matches(call, options.reads);
-	const group =
-		plan.group.every(read) && incoming.every(read) ? plan.group : [];
+	const group = plan.group.every(read) ? plan.group : [];
 	if (reply?.kind === "candidate" && !group.length) return reply;
 	const ids = new Set([
 		...incoming.map((call) => call.id),
 		...turn.results.map((result) => result.call.id),
 	]);
-	const requested = group.map(
-		(member) =>
-			incoming.find((call) => sameRequest(call, member)) ??
-			(ids.has(member.id) ? { ...member, id: randomUUID() } : member),
+	const carried = group
+		.filter((member) => !incoming.some((call) => sameRequest(member, call)))
+		.map((member) =>
+			ids.has(member.id) ? { ...member, id: randomUUID() } : member,
+		);
+	const boundary = turn.results.findLastIndex(
+		({ call }) => !read(call) && !discovery(call),
 	);
-	for (const call of incoming)
-		if (!group.some((member) => sameRequest(call, member)))
-			requested.push(call);
+	const requested = [...group];
 	const seen: ToolCall[] = [];
 	const selected: { call: ToolCall; grant?: AbortSignal }[] = [];
 	const observations: ToolResult[] = [];
+	plan.replacements = [];
 	let reuse = true;
-	for (const call of requested) {
+	for (const call of [...carried, ...incoming]) {
 		signal.throwIfAborted();
 		const tool = read(call);
 		if (!tool) {
-			reuse = false;
-			seen.length = 0;
+			if (!discovery(call)) {
+				reuse = false;
+				seen.length = 0;
+			}
 			selected.push({ call });
 			continue;
 		}
 		if (seen.some((entry) => sameRequest(entry, call))) continue;
 		seen.push(call);
+		let position = requested.findIndex((entry) => sameRequest(entry, call));
+		if (position < 0) position = requested.length;
+		requested[position] = call;
 		const result = reuse && observation(turn, options, tool, call);
+		if (
+			result &&
+			incoming.includes(call) &&
+			turn.results.indexOf(result) < boundary
+		) {
+			selected.push({ call });
+			continue;
+		}
 		if (
 			result &&
 			turn.results.includes(result) &&
 			result.outcome.kind !== "value" &&
 			(!incoming.includes(call) || !retryFailure(turn, result))
 		) {
-			observations.push(result);
+			observations[position] = result;
 			continue;
 		}
 		if (result && result.outcome.kind === "value") {
@@ -297,7 +318,7 @@ async function selectReads(
 			}
 			if (grant instanceof AbortSignal && !grant.aborted) {
 				if (!saved) plan.grants.push({ result, grant });
-				observations.push(result);
+				observations[position] = result;
 				selected.push({ call, grant });
 				continue;
 			}
@@ -305,7 +326,7 @@ async function selectReads(
 		selected.push({ call });
 	}
 	signal.throwIfAborted();
-	plan.group = reuse ? seen : [];
+	plan.group = requested;
 	const pending = () =>
 		selected
 			.filter(({ grant }) => !grant || grant.aborted)
@@ -322,7 +343,7 @@ async function selectReads(
 			access: active,
 			retry: pending,
 		};
-		if (!reply || seen.length > group.length) {
+		if (!reply || requested.length > group.length) {
 			plan.repeated = [];
 			plan.redirected = false;
 			return more;
@@ -371,23 +392,34 @@ async function selectReads(
 
 function showPrior(
 	turn: Turn,
-	context: ModelContext,
+	view: Turn,
+	context: ModelContext | undefined,
 	observations: ToolResult[],
 ) {
-	const { messages } = context;
+	const messages = context?.messages ?? [];
 	const ids = new Set(
 		messages.flatMap((message) => message.calls?.map((call) => call.id) ?? []),
 	);
 	for (const [index, result] of observations.entries()) {
 		if (turn.results.includes(result) || result.outcome.kind !== "value")
 			continue;
+		const following = observations
+			.slice(index + 1)
+			.find((entry) => turn.results.includes(entry));
+		const before = view.results.findIndex(
+			(entry) =>
+				entry.runId === turn.runId && entry.call.id === following?.call.id,
+		);
+		view.results.splice(
+			before < 0 ? view.results.length : before,
+			0,
+			structuredClone(result),
+		);
+		if (!context) continue;
 		const call = structuredClone(result.call);
 		while (ids.has(call.id)) call.id = randomUUID();
 		ids.add(call.id);
 		const { value } = result.outcome;
-		const following = observations
-			.slice(index + 1)
-			.find((entry) => turn.results.includes(entry));
 		const position = messages.findIndex((message) =>
 			message.calls?.some((entry) => entry.id === following?.call.id),
 		);
@@ -426,13 +458,7 @@ function modelInput(
 			.filter((result) => member(result) && !observations.includes(result))
 			.map(({ call }) => call.id),
 	);
-	if (messages?.purpose === "compaction")
-		view.results = view.results.filter(({ call }) => !hidden.has(call.id));
-	else
-		view.results = [
-			...view.results.filter((result) => !member(result)),
-			...structuredClone(observations),
-		];
+	view.results = view.results.filter(({ call }) => !hidden.has(call.id));
 	if (messages && hidden.size)
 		messages.messages = messages.messages.filter((message) => {
 			if (message.callId && hidden.has(message.callId)) return false;
@@ -440,8 +466,16 @@ function modelInput(
 			message.calls = message.calls.filter((call) => !hidden.has(call.id));
 			return message.calls.length > 0;
 		});
-	if (messages?.purpose === "conversation")
-		showPrior(turn, messages, observations);
+	if (messages?.purpose !== "compaction") {
+		const included = new Set(view.results.map(({ call }) => call.id));
+		view.results = structuredClone(
+			turn.results.filter(
+				(result) =>
+					included.has(result.call.id) || observations.includes(result),
+			),
+		);
+		showPrior(turn, view, messages, observations);
+	}
 	return { view, messages };
 }
 
@@ -550,12 +584,14 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			for await (const output of outputs) {
 				if (!engine && "truncated" in output && output.truncated)
 					throw new Error("Model response cut short");
-				const renewed =
-					group.length === plan.group.length ? [...rechecking] : [];
+				const renewed: string[] = [];
 				if (output.kind === "calls" && plan.group.length) {
 					const evidence = renewal(plan, output.calls);
-					if (evidence && renewed.includes(evidence)) plan.unconfirmed = true;
-					else if (evidence) renewed.push(evidence);
+					if (evidence) {
+						if (group.length === plan.group.length) renewed.push(...rechecking);
+						if (renewed.includes(evidence)) plan.unconfirmed = true;
+						else renewed.push(evidence);
+					}
 				}
 				if (plan.unconfirmed && output.kind !== "progress") {
 					if (session) session.candidateAccess = undefined;
@@ -603,13 +639,6 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			state.checkpoint,
 			state.pending,
 		);
-		if (
-			group.length &&
-			!state.pending.every((call) =>
-				group.some((member) => isDeepStrictEqual(member, call)),
-			)
-		)
-			throw new Error("Mismatched selection checkpoint");
 		engine?.validate?.(group.length ? { ...state, checkpoint } : state);
 	};
 	return {

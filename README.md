@@ -325,6 +325,8 @@ Have `current` check the independent record, current definition, permission and 
 
 The model can request several observations together or one at a time. Its temporary input includes each current observation with its original run and call IDs. DSH also shows the corresponding calls and values in `context.messages`. If two runs used the same call ID, the earlier pair gets a unique ID in that message list only. The harness saves only actual handoffs and their accepted results.
 
+Discovery can appear before, after or between the readings it helps identify. The model sees the discovery result and the current readings. Theseus keeps the selected calls in proposal order. Other operations can change what a read would return, so an explicit request for the same reading after one of those operations gets a fresh authorization. Refreshing a reading never repeats a write. If the user asked for a write too, report its outcome from the verified results for this run.
+
 The engine saves the ordered group at each handoff and checks it against the saved request and calls when resuming. Use the same selector after a restart. A repeated request for a current observation gives the model another chance to ask for anything missing without executing the repeat. When the model answers or keeps repeating the same request with unchanged evidence, `answer` receives the whole group in request order, including failed or denied reads. Handle those outcomes explicitly.
 
 If a fresh attempt leaves the same facts unverified with no change in the available evidence, Theseus reports that it couldn't verify the current information. It keeps the accepted batch intact and withholds unverified values from the model and answer correction.

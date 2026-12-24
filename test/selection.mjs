@@ -1294,13 +1294,361 @@ async function checkSequence(select, engine, remote) {
 	}
 }
 
+async function checkMixed(select, engine, remote) {
+	const { send, close } = await connect(remote);
+	const room = members.name;
+	const write = append.name;
+	const lookup = search.name;
+	const range = "range";
+	const island = "island";
+	const name = ({ name, arguments: args }) => args.target ?? name;
+	let run = 0;
+	async function exercise(steps, expected = steps, options = {}) {
+		const runId = String(++run);
+		const header = { runId, version: protocolVersion };
+		let id = 0;
+		const serial = () => String(++id);
+		const before = (await send({ kind: "log" })).writes.length;
+		const observe = (target) => ({
+			name: read.name,
+			id: serial(),
+			arguments: id % 2 ? { target, fact: "power" } : { fact: "power", target },
+		});
+		const call = (tool) => {
+			if (tool === room)
+				return { name: room, id: serial(), arguments: { room: "kitchen" } };
+			if (tool === write)
+				return { name: write, id: serial(), arguments: { text: "Iris" } };
+			if (tool === lookup)
+				return {
+					name: lookup,
+					id: serial(),
+					arguments: { query: "Kitchen lighting" },
+				};
+			return observe(tool);
+		};
+		await send({ kind: "configure", values: { range: true, island: false } });
+		const previous = [];
+		for (const target of options.prior ?? []) {
+			const result = await send({
+				kind: "execute",
+				request: { runId: "earlier", call: observe(target) },
+			});
+			previous.push({ tool: read, result });
+		}
+		if (options.expirePrior) await send({ kind: "configure", expire: range });
+		let saved;
+		const store = {
+			load: () => structuredClone(saved),
+			commit(next, revision) {
+				assert.equal(saved?.revision ?? 0, revision);
+				saved = structuredClone(next);
+				return true;
+			},
+		};
+		const denied = [];
+		const authorized = [];
+		const verified = [];
+		let approved = !options.pause;
+		const handlers = [read, members, append, search].map((tool) => ({
+			tool,
+			async authorize({ call }, signal) {
+				if (name(call) === write && !approved) return;
+				authorized.push(call);
+				if (
+					(name(call) !== write || !options.denyWrite) &&
+					(await send({ kind: "permission", target: name(call) }))
+				)
+					return signal;
+				denied.push(call);
+				return false;
+			},
+			async execute(request) {
+				const result = await send({ kind: "execute", request });
+				if (options.expire === name(request.call))
+					await send({
+						kind: "configure",
+						expire: range,
+						values: { range: false },
+					});
+				else if (options.revoke === name(request.call))
+					await send({ kind: "configure", blocked: range });
+				else if (options.change && name(request.call) === write)
+					await send({ kind: "configure", values: { range: false } });
+				return result;
+			},
+		}));
+		const dispatcher = createDispatcher({ store, handlers: () => handlers });
+		const checked = [];
+		const answered = [];
+		const choose = () => ({
+			kind: "reads",
+			reads: [read],
+			discovery: [members],
+			previous,
+			resolved: saved.results.some(
+				({ call, outcome }) => name(call) === room && outcome.kind === "value",
+			),
+			async current(result) {
+				assert.equal(result.call.name, read.name);
+				const valid = await send({ kind: "current", result });
+				if (!valid) return false;
+				checked.push(result);
+				return new AbortController().signal;
+			},
+			answer(results) {
+				answered.push(results);
+				const parts = [describe(results)];
+				const receipts = saved.results.filter(
+					({ call }) => name(call) === write,
+				);
+				if (receipts.some(({ outcome }) => outcome.kind === "denied"))
+					parts.push("Permission to append Iris was denied.");
+				else if (receipts.length) {
+					for (const [index, { outcome }] of receipts.entries()) {
+						assert.equal(outcome.kind, "effect");
+						assert.equal(outcome.receipt.line, before + index + 1);
+					}
+					parts.push(`Added Iris ${receipts.length === 1 ? "once" : "twice"}.`);
+				}
+				for (const { call, outcome } of saved.results)
+					if (name(call) === lookup && outcome.kind === "value")
+						parts.push(outcome.value);
+				return parts.join(" ");
+			},
+		});
+		let step = 0;
+		const adapters = {
+			store,
+			engine,
+			verifyResult(result) {
+				verified.push(result);
+				return result.outcome.kind === "denied"
+					? denied.some((call) => isDeepStrictEqual(call, result.call))
+					: send({ kind: "verify", result });
+			},
+			async *model({ results }, _, context) {
+				const active = saved.results.filter(
+					({ call }, i, list) =>
+						call.name !== read.name ||
+						i ===
+							list.findLastIndex((entry) => name(entry.call) === name(call)),
+				);
+				assert.deepEqual(
+					results.filter((r) => r.runId === runId),
+					active,
+				);
+				for (const result of results)
+					if (result.call.name === read.name && result.outcome.kind === "value")
+						assert.ok(
+							checked.some((value) => isDeepStrictEqual(value, result)),
+						);
+				if (context) {
+					const visible = context.messages.filter(
+						(m) =>
+							m.role === "tool" &&
+							saved.results.some((r) => r.call.id === m.callId),
+					);
+					assert.deepEqual(
+						visible.map((m) => m.callId),
+						active.map((r) => r.call.id),
+					);
+				}
+				const batch = steps[step++];
+				if (batch) yield { kind: "calls", calls: batch.map(call) };
+				else yield { kind: "candidate", text: describe(results.slice(-1)) };
+			},
+		};
+		const issue = async (command) =>
+			(
+				await Array.fromAsync(
+					createHarness(select(adapters, choose)).run({
+						...header,
+						...command,
+					}),
+				)
+			).at(-1);
+		const notes = steps.flat().filter((item) => item === write).length;
+		const input = [
+			notes ? `Append Iris to my notes ${notes === 1 ? "once" : "twice"}.` : "",
+			steps.flat().includes(lookup) ? "Look up kitchen lighting." : "",
+			"Are the kitchen lights on?",
+		]
+			.filter(Boolean)
+			.join(" ");
+		let event = await issue({
+			kind: "start",
+			input,
+			instructions:
+				"The range is in the kitchen. Check which other lights are there.",
+			tools: dispatcher.discover(),
+		});
+		const accepted = [];
+		const batches = [];
+		while (event.kind === "calls") {
+			const calls = event.calls;
+			assert.deepEqual(calls.map(name), expected[batches.length]);
+			batches.push(calls.map(name));
+			let report = await dispatcher.dispatch(event);
+			if (!approved) {
+				assert.equal(report.status, "needs_approval");
+				assert.deepEqual(report.results, []);
+				const paused = await issue({
+					kind: "suspend",
+					revision: event.revision,
+				});
+				event = await issue({ kind: "resume", revision: paused.revision });
+				assert.deepEqual(event.pending, calls);
+				approved = true;
+				report = await dispatcher.dispatch(event);
+			}
+			assert.equal(report.status, "complete");
+			assert.deepEqual(
+				report.results.map((result) => result.call),
+				calls,
+			);
+			const delivery = {
+				kind: "results",
+				revision: event.revision,
+				results: report.results,
+			};
+			if (options.damage && batches.length === 1) {
+				const original = structuredClone(saved);
+				saved.checkpoint.group[0].arguments.target = "desk";
+				await assert.rejects(
+					issue(delivery),
+					/Mismatched selection checkpoint/,
+				);
+				saved = structuredClone(original);
+				saved.pending.find((call) => name(call) === room).arguments.room =
+					"study";
+				await assert.rejects(
+					issue(delivery),
+					/Mismatched selection checkpoint/,
+				);
+				assert.deepEqual(verified, []);
+				saved = original;
+			}
+			accepted.push(...report.results);
+			event = await issue(delivery);
+		}
+		assert.equal(event.kind, "candidate");
+		assert.deepEqual(batches, expected);
+		assert.deepEqual(
+			authorized,
+			accepted.map((entry) => entry.call),
+		);
+		assert.deepEqual(saved.results, accepted);
+		assert.deepEqual(verified, accepted);
+		const log = await send({ kind: "log" });
+		assert.deepEqual(
+			log.writes.slice(before),
+			expected
+				.flat()
+				.filter((item) => item === write && !options.denyWrite)
+				.map(() => "Iris"),
+		);
+		assert.deepEqual(
+			log.records.filter((r) => r.runId === runId),
+			accepted.filter((r) => r.outcome.kind !== "denied"),
+		);
+		assert.deepEqual(
+			log.attempts.filter((r) => r.runId === runId).map((r) => r.call),
+			accepted.filter((r) => r.outcome.kind !== "denied").map((r) => r.call),
+		);
+		assert.equal(answered.length, 1);
+		assert.deepEqual(
+			answered[0].map(({ call }) => name(call)),
+			[range, island],
+		);
+		const state = options.revoke
+			? "denied"
+			: options.expire || options.change
+				? "off"
+				: "on";
+		const answer = [`range is ${state}. island is off.`];
+		if (options.denyWrite) answer.push("Permission to append Iris was denied.");
+		else if (notes === 1) answer.push("Added Iris once.");
+		else if (notes === 2) answer.push("Added Iris twice.");
+		if (steps.flat().includes(lookup)) answer.push("Inline findings");
+		assert.equal(event.text, answer.join(" "));
+		assert.equal(saved.candidate, event.text);
+	}
+	try {
+		const pair = [range, island];
+		const full = [room, ...pair];
+		for (const batch of [
+			[room, range],
+			[range, room],
+		]) {
+			await exercise([batch, [island]]);
+			await exercise([batch, pair], [[room], [island]], {
+				prior: [range],
+				damage: true,
+			});
+		}
+		await exercise([[range, room, ...pair]], [[range, room, island]]);
+		await exercise([[range], [room], pair], [[range], [room], [island]]);
+		await exercise([full], [[room]], { prior: pair });
+		await exercise([full, [island, range]], [full]);
+		await exercise([full], [full, [range]], { expire: island });
+		await exercise([full], [full, [range]], { revoke: island });
+		await exercise(
+			[[range], [room], [island]],
+			[[range], [room], [range], [island]],
+			{ expire: room },
+		);
+		await exercise([[room, range], [island]], [[room], [range], [island]], {
+			prior: [range],
+			revoke: room,
+		});
+		await exercise([[range, write, ...pair]], undefined, { change: true });
+		await exercise([[range], [write], pair], undefined, { change: true });
+		await exercise([[range], [write, ...pair]], undefined, { change: true });
+		await exercise(
+			[[range], [write], [island]],
+			[[range], [write], [range], [island]],
+			{ prior: [range], expirePrior: true, expire: write },
+		);
+		await exercise(
+			[[range, write, island]],
+			[[range, write, island], [range]],
+			{ revoke: write },
+		);
+		await exercise(
+			[[range, room, write, island]],
+			[[range, room, write, island], [range]],
+			{ expire: write },
+		);
+		await exercise([[range, write, island]], undefined, { denyWrite: true });
+		await exercise([[range, lookup, island]]);
+		await exercise(
+			[[range, room], [lookup], [island]],
+			[[range, room], [lookup], [range], [island]],
+			{ expire: lookup },
+		);
+		await exercise([[write, room, ...pair]], undefined, {
+			prior: [range],
+			pause: true,
+			change: true,
+		});
+		await exercise([[range, write, range, write, ...pair]], undefined, {
+			change: true,
+		});
+	} finally {
+		await close();
+	}
+}
+
 if (import.meta.main) {
 	const { selectTools } = await import("@acuo/theseus/selection");
 	const dsh = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
 	for (const engine of [undefined, dsh]) {
 		await checkSelection(selectTools, engine);
-		for (const remote of [false, true])
+		for (const remote of [false, true]) {
+			await checkMixed(selectTools, engine, remote);
 			await checkSequence(selectTools, engine, remote);
+		}
 		for (const mode of [
 			"before-save",
 			"during-correction",

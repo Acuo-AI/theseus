@@ -65,6 +65,8 @@ Compare the model's proposals with the calls the harness saved. Then compare the
 
 Request a group together and one member at a time. Have the model choose the next member from DSH messages alone. Repeat an observation before asking for the next one. For known targets, propose discovery by itself and check that it never reaches the service.
 
+For a partially known group, mix discovery with a reading in both orders. Supply a current reading and check that only discovery and the missing reads run. Put a write between two requests for the same observation, first in one batch and then in separate turns. Check authorization and receipt order, including refusal and a pause for approval. Expiring an earlier value must refresh only that reading and leave the write count unchanged.
+
 Restart the harness before and after accepting the last result. Change a pending or reused target or remove the checkpoint's engine name and verify the run rejects it before another handoff. Expire the first value while the second call runs. Revoke a grant during dispatch, the final store read and answer correction. Verify that only affected calls need fresh authorization, a denial never restores the earlier value and superseded readings stay out of the next model input. Keep a reading stale across attempts and check that the run ends without claiming its value.
 
 ## Check supported answers
