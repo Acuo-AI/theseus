@@ -344,11 +344,129 @@ async function stopAtProgress(factory, timing) {
 	assert.equal(getEventListeners(stop.signal, "abort").length, 0);
 }
 
+async function cancelBeforeAcknowledgement(factory, timing) {
+	const stop = new AbortController();
+	const cancelled = Promise.withResolvers();
+	const events = [];
+	let modelSignal;
+	let abortedAtExit;
+	let acknowledged = false;
+	let staleWrite = false;
+	const host = await factory({
+		approve: permit,
+		async *model(_, signal) {
+			modelSignal = signal;
+			try {
+				if (timing !== "saving answer") stop.abort();
+				if (timing === "progress") yield { kind: "progress", text: "Late" };
+				yield { kind: "candidate", text: "Late" };
+			} finally {
+				abortedAtExit = signal.aborted;
+			}
+		},
+	});
+	const { commit } = host.store;
+	host.store.commit = async (next, previous) => {
+		if (timing === "saving answer" && next.status === "answered") {
+			stop.abort();
+			await cancelled.promise;
+		}
+		const saved = commit(next, previous);
+		if (next.status === "answered" && !saved) staleWrite = true;
+		if (next.status === "cancelled" && saved) {
+			cancelled.resolve();
+			await setImmediate();
+			acknowledged = true;
+		}
+		return saved;
+	};
+	const result = await runHost(host, read, {
+		signal: stop.signal,
+		onEvent(event) {
+			events.push(event.kind);
+		},
+	});
+	assert.equal(result.kind, "cancelled");
+	assert.equal(host.store.load(read.runId).status, "cancelled");
+	assert.deepEqual(events, ["started", "cancelled"]);
+	assert.equal(acknowledged, true);
+	assert.equal(staleWrite, timing === "saving answer");
+	assert.equal(abortedAtExit, true, timing);
+	assert.equal(modelSignal.aborted, true, timing);
+}
+
+async function finishBeforeStop(factory, delay, output) {
+	const stop = new AbortController();
+	const events = [];
+	const activity = [];
+	const host = await factory({
+		approve: permit,
+		async *model() {
+			stop.abort();
+			if (output === "candidate") yield { kind: "candidate", text: "Saved" };
+			else
+				yield {
+					kind: "calls",
+					calls: [{ id: "one", name: "hold", arguments: { order: 218 } }],
+				};
+		},
+	});
+	const { load, commit } = host.store;
+	const { close } = host;
+	let delayed = false;
+	host.store.load = async (runId) => {
+		if (delay === "read" && stop.signal.aborted && !delayed) {
+			delayed = true;
+			await setImmediate();
+		}
+		activity.push("read");
+		return load(runId);
+	};
+	host.store.commit = async (next, previous) => {
+		if (delay === "write" && next.status === "cancelled" && !delayed) {
+			delayed = true;
+			await setImmediate();
+		}
+		activity.push("write");
+		return commit(next, previous);
+	};
+	host.close = () => {
+		activity.push("close");
+		return close();
+	};
+	const result = await runHost(host, hold, {
+		signal: stop.signal,
+		onEvent(event) {
+			events.push(event.kind);
+		},
+	});
+	await setImmediate();
+	assert.ok(delayed);
+	assert.equal(activity.at(-1), "close", delay);
+	assert.equal(host.orders.attempts, 0);
+	const saved = load(hold.runId);
+	if (output === "candidate") {
+		assert.equal(result.kind, "candidate");
+		assert.equal(result.text, "Saved");
+		assert.equal(saved.candidate, "Saved");
+		assert.deepEqual(events, ["started", "candidate"]);
+	} else {
+		assert.equal(result.kind, "cancelled");
+		assert.equal(saved.status, "cancelled");
+		assert.deepEqual(events, ["started", "calls", "cancelled"]);
+	}
+}
+
 for (const factory of [createHost, open]) {
 	for (const step of ["model", "authorize", "execute", "after write"])
 		await stopDuring(factory, step);
 	for (const timing of ["before progress", "during progress"])
 		await stopAtProgress(factory, timing);
+	for (const timing of ["progress", "candidate", "saving answer"])
+		await cancelBeforeAcknowledgement(factory, timing);
+	for (const delay of ["read", "write"])
+		for (const output of ["candidate", "calls"])
+			await finishBeforeStop(factory, delay, output);
 }
 
 for (const engine of [

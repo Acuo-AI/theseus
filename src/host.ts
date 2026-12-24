@@ -138,12 +138,21 @@ async function advance(
 	{ signal, onEvent }: RunOptions,
 ): Promise<Finished | PendingEvent> {
 	let active: Event | undefined;
-	let stopping: { revision: number; result: Promise<Finished> } | undefined;
+	let stopping:
+		| {
+				revision: number;
+				result: Promise<Finished>;
+				settled: Promise<Finished | undefined>;
+		  }
+		| undefined;
 	function stop() {
 		if (!active) return;
 		const result = cancel(harness, active, onEvent);
-		stopping = { revision: active.revision, result };
-		result.catch(() => undefined);
+		stopping = {
+			revision: active.revision,
+			result,
+			settled: result.catch(() => undefined),
+		};
 	}
 	signal?.addEventListener("abort", stop, { once: true });
 	try {
@@ -164,6 +173,7 @@ async function advance(
 		}
 	} finally {
 		signal?.removeEventListener("abort", stop);
+		if (stopping) await stopping.settled;
 	}
 	if (stopping) return stopping.result;
 	throw new Error("The host stopped without a result. Reload the saved run.");

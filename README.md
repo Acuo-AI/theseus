@@ -162,7 +162,7 @@ Export `createHost({ approve })` and return `{ harness, dispatcher, close }`, di
 * Call `approve(request, signal)` when the host needs a decision. Return `true` to agree, `false` to decline or `undefined` if nobody has decided. Return the host's revocable grant from `authorize` only when permission is still valid.
 * Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
 * A `pending` result includes the original event and the dispatch report. Check `report.status` and retain the host's records. When the old worker has stopped, use `{ kind: "suspend", runId, revision }` and then `{ kind: "resume", runId, revision }` with the new revision and the same durable records. Follow [recovery](#recover-interrupted-work) for missing replies. A cancelled run stays cancelled.
-* The driver awaits the optional `close()` on success, interruption and failure. Use it to disconnect handlers and release connections. Create a fresh host around the same storage for the next request. If the factory itself fails, it owns cleanup of anything it opened.
+* If Stop and the answer arrive together, the first successful store commit decides the outcome. The driver waits for outstanding cancellation work before calling the optional `close()` on success, interruption or failure. Use it to disconnect handlers and release connections. Create a fresh host around the same storage for the next request. If the factory itself fails, it owns cleanup of anything it opened.
 
 ### Dispatch a tool
 
