@@ -70,6 +70,19 @@ export function createHost(options) {
 		if (mode === "allowed" && process.env.TEST_LATE) process.emit("SIGINT");
 		return result;
 	};
+	const commit = host.store.commit;
+	host.store.commit = (next, previous) => {
+		if (
+			process.env.TEST_STORE &&
+			(next.status === "cancelled" ||
+				(next.status === "running" && next.revision > 1))
+		) {
+			const journal = host.journal.load(next.runId, 0);
+			log({ type: "stored", kind: journal?.entries[0]?.kind });
+			throw new Error("hidden-commit");
+		}
+		return commit(next, previous);
+	};
 	const close = host.close;
 	host.close = () => {
 		log({

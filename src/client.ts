@@ -70,7 +70,7 @@ export async function perform({
 	approve,
 	signal,
 	onEvent,
-	onFinish,
+	onDispatch,
 	evidence = { results: [], expected: [] },
 	prepare,
 }: RunOptions & {
@@ -103,7 +103,7 @@ export async function perform({
 		delegated = true;
 		return await runHost(host, request, {
 			signal,
-			onFinish,
+			onDispatch,
 			async onEvent(event) {
 				if (event.kind === "candidate") {
 					const answer = resultFor(evidence, event.text);

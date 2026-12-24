@@ -179,6 +179,23 @@ try {
 		assert.equal(lines.filter((r) => r.type === "verified").length, 1);
 		assert.equal(read().at(-1).changes, changes);
 	}
+	for (const late of [false, true]) {
+		const result = invoke(
+			[...host, "--format", "jsonl", "hold"],
+			late ? 130 : 1,
+			"",
+			{
+				TEST_ACCESS: "allowed",
+				TEST_STORE: "yes",
+				TEST_LATE: late ? "yes" : undefined,
+			},
+		);
+		assert.deepEqual(read().at(-2), { type: "stored", kind: "stored" });
+		assert.equal(read().at(-1).changes, 1);
+		const lines = parse(result.stdout);
+		assert.equal(lines.at(-1).effects, 1);
+		assert.equal(lines.filter((r) => r.type === "verified").length, 1);
+	}
 	for (const args of [
 		["--unknown", "hold"],
 		["--format", "xml", "hold"],

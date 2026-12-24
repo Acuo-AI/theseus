@@ -14,7 +14,19 @@ import {
 import type { Event, ToolCall } from "./index.js";
 import type { HostResult } from "./host.js";
 
+import type { DispatchReport, RecoveryReport } from "./tools.js";
+
+function recovered(report: DispatchReport): report is RecoveryReport {
+	return (
+		"assisted" in report &&
+		typeof report.assisted === "boolean" &&
+		"failures" in report &&
+		Array.isArray(report.failures)
+	);
+}
+
 function observe(evidence: Evidence, format: Format) {
+	let pending: HostResult["report"];
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
 	const emit = (item: object) => {
 		if (format === "jsonl") console.log(JSON.stringify(item));
@@ -33,6 +45,9 @@ function observe(evidence: Evidence, format: Format) {
 		batch = undefined;
 	}
 	return {
+		dispatch(report: NonNullable<HostResult["report"]>) {
+			pending = report;
+		},
 		event(event: Event) {
 			switch (event.kind) {
 				case "started":
@@ -43,6 +58,7 @@ function observe(evidence: Evidence, format: Format) {
 					emit({ type: "requested", count: event.calls.length });
 					break;
 				case "accepted":
+					pending = undefined;
 					accept(event.results);
 					break;
 				case "progress": {
@@ -54,11 +70,11 @@ function observe(evidence: Evidence, format: Format) {
 				}
 			}
 		},
-		finish(result: HostResult) {
-			const report = result.report;
+		finish(result?: HostResult, aborted = false) {
+			const report = result?.report ?? pending;
 			if (
 				report &&
-				"assisted" in report &&
+				recovered(report) &&
 				(report.status !== "unexpected" ||
 					report.failures.some(
 						(failure) =>
@@ -68,12 +84,20 @@ function observe(evidence: Evidence, format: Format) {
 				report.results.length
 			)
 				accept(report.results, true);
-			if (result.kind === "candidate") return resultFor(evidence, result.text);
-			if (result.kind === "cancelled" || report?.status === "cancelled")
+			if (result?.kind === "candidate") return resultFor(evidence, result.text);
+			if (
+				aborted ||
+				result?.kind === "cancelled" ||
+				report?.status === "cancelled"
+			)
 				return resultFor(evidence, undefined, "cancelled");
 			if (report?.status === "needs_approval")
 				return resultFor(evidence, undefined, "needs_approval");
-			if (report?.status === "error" || report?.status === "invalid")
+			if (
+				(!result && (!report || report.status === "complete")) ||
+				report?.status === "error" ||
+				report?.status === "invalid"
+			)
 				return resultFor(evidence, undefined, "failed");
 			return resultFor(evidence, undefined, "unresolved");
 		},
@@ -109,11 +133,11 @@ export async function run(args: string[]) {
 			"./client.ts"
 		);
 		const view = observe(evidence, format);
-		let completed: ReturnType<typeof view.finish> | undefined;
+		let completed: HostResult;
 		try {
 			const session = openConversation(options);
 			try {
-				await perform({
+				completed = await perform({
 					options,
 					session,
 					signal,
@@ -121,24 +145,18 @@ export async function run(args: string[]) {
 					context: request.context,
 					approve: () => undefined,
 					evidence,
-					onFinish(result) {
-						completed = view.finish(result);
-					},
+					onDispatch: view.dispatch,
 					onEvent: view.event,
 				});
 			} finally {
 				session.close();
 			}
-			if (!completed) return fail("failed");
-			return finish(completed);
 		} catch (error) {
-			if (signal.aborted) return fail("cancelled");
-			if (completed && completed.outcome !== "answered")
-				return finish(completed);
-			if (error instanceof SetupError)
+			if (!signal.aborted && error instanceof SetupError)
 				return fail("configuration", error.message);
-			return fail("failed");
+			return finish(view.finish(undefined, signal.aborted));
 		}
+		return finish(view.finish(completed));
 	} catch {
 		return fail(signal.aborted ? "cancelled" : "failed");
 	} finally {
