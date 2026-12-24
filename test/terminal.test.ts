@@ -149,3 +149,82 @@ test("extensions use one registration for help, arguments, shortcuts and Stop", 
 	assert.deepEqual(calls, ["blue", "", "stopped"]);
 	shell.close();
 });
+
+test("the selected approval and target stay visible on every page and resize", () => {
+	const menu = {
+		title: [
+			"Hold this order?",
+			...Array.from({ length: 20 }, (_, i) => `Detail ${i}`),
+		].join("\n"),
+		details: ["order 218"],
+		choices: ["Decline", "Allow once"],
+		index: 1,
+	};
+	for (const [columns, height] of [
+		[30, 7],
+		[18, 5],
+		[12, 4],
+		[80, 10],
+	]) {
+		for (const color of [true, false]) {
+			let scroll = -3;
+			const seen = new Set<string>();
+			for (;;) {
+				const view = frame(
+					{
+						menu,
+						footer: "Enter to select. Esc to leave undecided. Ctrl+C to stop.",
+						transcript: [],
+						scroll,
+					},
+					columns,
+					height,
+					color,
+				);
+				const rows = view.rows.map(stripVTControlCharacters);
+				assert.ok(rows.length <= height);
+				assert.equal(rows.filter((row) => row.startsWith("> ")).length, 1);
+				assert.ok(rows.includes("> Allow once"));
+				assert.ok(rows.includes("order 218"));
+				if (columns >= 18) assert.ok(rows.includes("Hold this order?"));
+				for (const line of rows) seen.add(line);
+				if (view.scroll < scroll) break;
+				scroll = view.scroll + view.page;
+			}
+			for (let i = 0; i < 20; i++) assert.ok(seen.has(`Detail ${i}`));
+		}
+	}
+});
+
+test("page keys move picker focus and Enter opens the visible selection", async () => {
+	const { Terminal } = await import("../src/terminal.ts");
+	const output = Object.assign(new PassThrough(), { columns: 30, rows: 7 });
+	let rendered = "";
+	output.on(
+		"data",
+		(data) => (rendered += stripVTControlCharacters(data.toString())),
+	);
+	const shell = new Terminal(
+		{},
+		output as unknown as NodeJS.WriteStream,
+		() => {},
+	);
+	let chosen: number | undefined;
+	shell.present(
+		"Choose",
+		Array.from({ length: 30 }, (_, i) => `Item ${i}`),
+		(index) => {
+			chosen = index;
+		},
+	);
+	shell.key("Pagedown");
+	shell.key("Pagedown");
+	output.columns = 14;
+	output.rows = 5;
+	rendered = "";
+	shell.draw(true);
+	assert.ok(rendered.includes("> Item 6"));
+	shell.key("Enter");
+	assert.equal(chosen, 6);
+	shell.close();
+});

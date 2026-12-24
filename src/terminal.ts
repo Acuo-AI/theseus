@@ -11,7 +11,12 @@ import type { Tool, ToolCall } from "./index.js";
 import type { HostResult } from "./host.js";
 import { observe } from "./run.ts";
 import { exitStatus, messages, publicText, type Evidence } from "./output.ts";
-import { listSessions } from "./sessions.ts";
+import {
+	listSessions,
+	previewSession,
+	type SessionScope,
+	type SessionSummary,
+} from "./sessions.ts";
 import { Editor, readKeys } from "./terminal-editor.ts";
 import { branding, display, type View } from "./terminal-view.ts";
 
@@ -72,10 +77,61 @@ function summary(tool: Tool | undefined, call: ToolCall) {
 			else if (field.const === value) details.push(`${name} ${value}`);
 		}
 	}
-	return publicText([description, ...details].join("\n"));
+	return { description, details: details.map(publicText) };
+}
+
+function picker(scope: SessionScope, matches: SessionSummary[]) {
+	const line = (text: string) => publicText(text).replace(/\s+/g, " ").trim();
+	const labels = matches.map(({ title, lastInput }) =>
+		line(title === lastInput ? title : `${title} / ${lastInput}`),
+	);
+	const cache = new Map<number, string[]>();
+	function preview(index: number) {
+		const saved = cache.get(index);
+		if (saved) return saved;
+		const turns = previewSession(scope, matches[index].id).flatMap(
+			({ input, answer, stopped }) => [
+				publicText(input),
+				answer === undefined
+					? stopped
+						? "Stopped."
+						: "Unfinished request."
+					: publicText(answer),
+			],
+		);
+		cache.set(index, turns);
+		return turns;
+	}
+	function distinguish(indices: number[]) {
+		if (indices.length < 2) return;
+		let groups = Map.groupBy(indices, (index) =>
+			line(matches[index].lastAnswer ?? preview(index).at(-1) ?? ""),
+		);
+		for (let i = 0; groups.size === 1; i++) {
+			if (indices.every((index) => i >= preview(index).length)) return;
+			groups = Map.groupBy(indices, (index) => line(preview(index)[i] ?? ""));
+		}
+		for (const [detail, group] of groups) {
+			if (detail) for (const index of group) labels[index] += ` / ${detail}`;
+			distinguish(group);
+		}
+	}
+	for (const group of Map.groupBy(
+		labels.keys(),
+		(index) => labels[index],
+	).values())
+		distinguish(group);
+	return {
+		labels,
+		preview: (index: number) =>
+			preview(index)
+				.map((message, i) => (i % 2 ? message : `> ${message}`))
+				.join("\n"),
+	};
 }
 
 type Menu = NonNullable<View["menu"]> & {
+	preview?(index: number): string;
 	choose(index: number | undefined, signal: AbortSignal): void | Promise<void>;
 };
 const navigation = "Up/down to choose. Enter to select. Esc to go back.";
@@ -97,6 +153,7 @@ export class Terminal {
 	private pending = false;
 	private active?: AbortController;
 	private scroll = 0;
+	private page = 1;
 
 	constructor(
 		options: ClientOptions,
@@ -113,9 +170,11 @@ export class Terminal {
 		const running = this.active;
 		const footer = this.menu
 			? this.menu.choices.length
-				? running
-					? "Enter to select. Esc to leave undecided. Ctrl+C to stop."
-					: navigation
+				? this.menu.details
+					? "PgUp/PgDn read. Enter selects.\nEsc leaves open. Ctrl+C stops."
+					: this.menu.preview
+						? `Tab to preview. ${navigation}`
+						: navigation
 				: "Up/down to scroll. Esc to go back."
 			: running
 				? running.signal.aborted
@@ -124,7 +183,7 @@ export class Terminal {
 				: this.pending
 					? "Enter to continue. Ctrl+D to leave it saved."
 					: "/help for keys. Ctrl+D to exit.";
-		this.scroll = this.screen.draw(
+		const frame = this.screen.draw(
 			{
 				menu: this.menu,
 				editor: running ? undefined : this.editor,
@@ -138,15 +197,23 @@ export class Terminal {
 			},
 			resize,
 		);
+		this.scroll = frame.scroll;
+		this.page = frame.page;
 	}
 
-	present(title: string, choices: string[], choose: Menu["choose"]) {
+	present(
+		title: string,
+		choices: string[],
+		choose: Menu["choose"],
+		options?: Pick<Menu, "preview" | "details">,
+	) {
 		this.scroll = 0;
 		this.menu = {
 			title: publicText(title),
 			choices: choices.map(publicText),
 			index: 0,
 			choose,
+			...options,
 		};
 		this.draw();
 	}
@@ -187,7 +254,8 @@ export class Terminal {
 				),
 				"Enter  Send. Ctrl+J  Add a line.",
 				"Arrows, Home, End  Move within your message.",
-				"Page Up, Page Down  Read the transcript.",
+				"Page Up, Page Down  Read the transcript or approval details.",
+				"Tab  Preview a conversation before opening it.",
 				"Ctrl+C  Stop work or clear your message.",
 				"Ctrl+D  Exit with any suspended work saved.",
 			].join("\n"),
@@ -231,7 +299,8 @@ export class Terminal {
 	}
 
 	choose(query = "") {
-		const all = listSessions(scope(this.options));
+		const project = scope(this.options);
+		const all = listSessions(project);
 		const search = query.trim().toLowerCase();
 		const exact = all.filter(
 			(item) => item.id === search || item.title.toLowerCase() === search,
@@ -252,27 +321,22 @@ export class Terminal {
 			return;
 		}
 		if (search && matches.length === 1) return this.open(matches[0].id);
-		const line = (text: string) => publicText(text).replace(/\s+/g, " ").trim();
-		const labels = matches.map(({ title, lastInput }) =>
-			line(title === lastInput ? title : `${title} / ${lastInput}`),
-		);
-		const groups = Map.groupBy(labels, (label) => label);
+		const { labels, preview } = picker(project, matches);
 		this.present(
 			"Conversations, newest first",
-			labels.map((label, index) => {
-				const answer = matches[index].lastAnswer;
-				return groups.get(label)?.length === 1 || !answer
-					? label
-					: [label, line(answer)].join(" / ");
-			}),
+			labels,
 			(index) => {
 				if (index !== undefined) this.open(matches[index].id);
 				else if (!this.session) this.exit(0);
 			},
+			{ preview },
 		);
 	}
 
-	private approval(label: string, signal: AbortSignal) {
+	private approval(
+		label: { description: string; details: string[] },
+		signal: AbortSignal,
+	) {
 		return new Promise<boolean | undefined>((resolve) => {
 			const dismiss = () => {
 				if (this.menu?.choose === choose) this.menu = undefined;
@@ -284,7 +348,9 @@ export class Terminal {
 			};
 			if (signal.aborted) return dismiss();
 			signal.addEventListener("abort", dismiss, { once: true });
-			this.present(label, ["Decline", "Allow once"], choose);
+			this.present(label.description, ["Decline", "Allow once"], choose, {
+				details: label.details,
+			});
 		});
 	}
 
@@ -382,21 +448,25 @@ export class Terminal {
 					key === "Enter" && menu.choices.length ? menu.index : undefined;
 				return this.invoke((signal) => menu.choose(selected, signal));
 			}
-			if (key === "Pageup" || key === "Pagedown")
-				this.scroll +=
-					(key === "Pageup" ? -1 : 1) *
-					Math.max(1, Math.floor(this.output.rows / 2));
-			if (!menu.choices.length && (key === "Up" || key === "Down"))
-				this.scroll += key === "Up" ? -1 : 1;
-			else if (key === "Up" || key === "Down") {
-				this.scroll = 0;
-				menu.index = Math.max(
-					0,
-					Math.min(
-						menu.choices.length - 1,
-						menu.index + (key === "Up" ? -1 : 1),
-					),
+			const preview = menu.preview;
+			if (key === "Tab" && preview)
+				return this.invoke(() =>
+					this.present(preview(menu.index), [], () => {
+						this.menu = menu;
+						this.scroll = 0;
+					}),
 				);
+			const page = key === "Pageup" || key === "Pagedown";
+			if (page || key === "Up" || key === "Down") {
+				const delta =
+					(key === "Up" || key === "Pageup" ? -1 : 1) * (page ? this.page : 1);
+				if (!menu.choices.length || (page && menu.details))
+					this.scroll += delta;
+				else
+					menu.index = Math.max(
+						0,
+						Math.min(menu.choices.length - 1, menu.index + delta),
+					);
 			}
 		} else if (key === "Pageup" || key === "Pagedown") {
 			this.scroll = Math.max(

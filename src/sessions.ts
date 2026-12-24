@@ -136,6 +136,31 @@ export function listSessions(options: SessionScope = {}): SessionSummary[] {
 	}
 }
 
+export function previewSession(options: SessionScope, id: string) {
+	const db = new DatabaseSync(join(folder(options), "sessions.sqlite"), {
+		readOnly: true,
+		timeout: 5000,
+	});
+	try {
+		return db
+			.prepare(`
+			SELECT json_extract(state, '$.input') AS input,
+				json_extract(state, '$.status') AS status,
+				CASE WHEN json_extract(state, '$.status') = 'answered'
+					THEN json_extract(state, '$.candidate') END AS answer
+			FROM turns WHERE session=? ORDER BY position
+		`)
+			.all(id)
+			.map(({ input, status, answer }) => ({
+				input: String(input),
+				stopped: status === "cancelled",
+				answer: typeof answer === "string" ? answer : undefined,
+			}));
+	} finally {
+		db.close();
+	}
+}
+
 function finished(turn: Turn) {
 	return turn.status === "answered" || turn.status === "cancelled";
 }

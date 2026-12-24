@@ -7,9 +7,12 @@ import {
 	mkdtempSync,
 	writeFileSync,
 	readFileSync,
+	readdirSync,
+	statSync,
 	realpathSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { listSessions, openSession } from "@acuo/theseus/sessions";
@@ -56,7 +59,8 @@ const emulate = [
 	"process.stdout.columns=80",
 	"process.stdin.setRawMode=raw=>process.stdin.isRaw=raw",
 ].join(";");
-function launch(...args) {
+const launch = (...args) => start("../terminal-host.mjs", ...args);
+function start(modulePath, ...args) {
 	const worker = spawn(
 		process.execPath,
 		[
@@ -65,7 +69,7 @@ function launch(...args) {
 			executable,
 			...args,
 			"--host",
-			"../terminal-host.mjs",
+			modulePath,
 		],
 		options,
 	);
@@ -286,6 +290,46 @@ assert.equal(evidence.entries[0].result.outcome.kind, "effect");
 assert.equal(evidence.turn.status, "cancelled");
 assert.deepEqual(evidence.history, []);
 assert.equal(saved()[0].lastAnswer, undefined);
+const waiting = launch();
+await waiting.see(idle);
+await waiting.see("order 219", "pair\r");
+await waiting.see("Enter to continue.", "\x1b");
+await waiting.leave();
+const pair = launch("resume", "pair");
+await pair.see("> pair / Unfinished request.");
+await pair.see("pair / Stopped.");
+await pair.see("Unfinished request.", "\t");
+await pair.see("> pair / Unfinished request.", "\x1b");
+await pair.see("Enter to continue.", "\r");
+await pair.leave();
+assert.equal(latest().entries[0].kind, "ready");
+
+const matching = launch();
+await matching.see(idle);
+for (const color of ["red", "blue"]) {
+	for (const input of ["same", color, "done"]) {
+		await matching.see(`Received "${input}"`, `${input}\r`);
+		await matching.see(idle);
+	}
+	if (color === "red") await matching.see(idle, "/new\r");
+}
+await matching.see("> same / done / blue", "/sessions\r");
+await matching.see("same / done / red");
+await matching.see('Received "blue"', "\t");
+await matching.see("> same / done / blue", "\x1b");
+await matching.see('Received "red"', "\x1b[B\r");
+await matching.see(idle);
+await matching.leave();
+const same = launch("resume", "same");
+await same.see("> same / done / blue");
+await same.see("same / done / red");
+await same.see("> same / done / red", "\x1b[B");
+await same.see('Received "red"', "\t");
+await same.see("> same / done / red", "\x1b");
+await same.see('Received "red"', "\r");
+await same.see(idle);
+await same.leave();
+
 writeFileSync(join(project, "delay"), "");
 const stopped = launch();
 await stopped.see(idle);
@@ -304,6 +348,98 @@ const reopened = launch("resume", saved()[0].id);
 await reopened.see("Stopped.");
 await reopened.see(idle);
 await reopened.leave();
+
+const orders = "../orders.mjs";
+const orderHome = join(project, ".theseus", "orders");
+function records(name) {
+	const file = join(orderHome, name);
+	if (process.platform !== "win32") {
+		assert.equal(statSync(orderHome).mode & 0o077, 0);
+		assert.equal(statSync(file).mode & 0o077, 0);
+	}
+	const db = new DatabaseSync(file, { readOnly: true });
+	try {
+		const load = (collection) =>
+			db
+				.prepare("SELECT body FROM records WHERE collection=? ORDER BY rowid")
+				.all(collection)
+				.map(({ body }) => JSON.parse(body));
+		return {
+			store: load("store"),
+			journal: load("journal"),
+			receipts: db
+				.prepare("SELECT result FROM receipts ORDER BY rowid")
+				.all()
+				.map(({ result }) => JSON.parse(result)),
+		};
+	} finally {
+		db.close();
+	}
+}
+const order = start(orders);
+await order.see(idle);
+await order.see("Put the order on hold.", "Hold order 218\r");
+await order.see("> Decline");
+await order.see("Enter to continue.", "\x1b");
+const [file] = readdirSync(orderHome);
+const savedOrder = records(file);
+assert.equal(savedOrder.store.length, 1);
+assert.equal(savedOrder.store[0].input, "Hold order 218");
+assert.equal(savedOrder.journal[0].entries[0].kind, "ready");
+assert.deepEqual(savedOrder.receipts, []);
+await order.see("> Decline", "\r");
+await order.see("Enter to continue.", "\x1b");
+await order.leave();
+assert.equal(records(file).store[0].runId, savedOrder.store[0].runId);
+assert.deepEqual(records(file).receipts, []);
+const resumeOrder = start(orders, "resume", "Hold order 218");
+await resumeOrder.see("Enter to continue.");
+await resumeOrder.see("order 218", "\r");
+await resumeOrder.see("> Allow once", "\x1b[B");
+await resumeOrder.see("Order 218 is on hold.", "\r");
+await resumeOrder.see(idle);
+await resumeOrder.see("> Decline", "Hold order 218\r");
+await resumeOrder.see("Enter to continue.", "\x1b");
+await resumeOrder.leave();
+const held = records(file);
+assert.equal(held.store.length, 2);
+assert.deepEqual(held.store[0].results, held.receipts);
+assert.equal(held.receipts.length, 1);
+assert.equal(held.receipts[0].runId, savedOrder.store[0].runId);
+assert.deepEqual(held.receipts[0].outcome.receipt, { order: 218, hold: 1 });
+assert.equal(held.journal[0].entries[0].kind, "stored");
+const again = start(orders, "resume", "Hold order 218");
+await again.see("Order 218 is on hold.");
+await again.see("Enter to continue.");
+await again.see("> Decline", "\r");
+await again.see("Permission was denied.", "\r");
+await again.see(idle);
+await again.leave();
+const after = records(file);
+assert.deepEqual(
+	after.receipts.map((result) => result.outcome.kind),
+	["effect", "denied"],
+);
+assert.deepEqual(after.store[0], held.store[0]);
+assert.deepEqual(after.journal[0], held.journal[0]);
+assert.deepEqual(after.receipts[0], held.receipts[0]);
+const piped = spawnSync(
+	process.execPath,
+	[executable, "run", "--host", orders],
+	{ ...options, input: "Put order 218 on hold" },
+);
+assert.equal(piped.status, 4, piped.stderr);
+const secondFile = readdirSync(orderHome).find((name) => name !== file);
+assert.ok(secondFile);
+assert.deepEqual(records(secondFile).receipts, []);
+const fromPipe = start(orders, "resume", "Put order 218 on hold");
+await fromPipe.see("Enter to continue.");
+await fromPipe.see("> Decline", "\r");
+await fromPipe.see("Order 218 is on hold.", "\x1b[B\r");
+await fromPipe.see(idle);
+await fromPipe.leave();
+assert.equal(records(secondFile).receipts.length, 1);
+assert.deepEqual(records(file), after);
 
 if (process.platform !== "win32")
 	execFileSync("python3", ["terminal.py"], {

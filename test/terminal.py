@@ -9,15 +9,23 @@ import subprocess
 import tempfile
 import termios
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 
-def check(background, color, plain=False):
+@contextmanager
+def terminal(home, host, *args, background="15;0", plain=True):
     master, slave = pty.openpty()
 
-    def resize(columns):
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, columns, 0, 0))
+    def resize(columns, rows):
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
-    def wait_for(marker):
+    def wait_for(marker, keys=b"", size=None):
+        if size:
+            resize(*size)
+            child.send_signal(signal.SIGWINCH)
+        if keys:
+            os.write(master, keys)
         deadline = time.monotonic() + 10
         data = b""
         while marker not in data:
@@ -26,57 +34,118 @@ def check(background, color, plain=False):
             data += os.read(master, 16384)
         return data
 
-    resize(52)
+    resize(52, 16)
     before = termios.tcgetattr(slave)
+    env = dict(os.environ, HOME=home, USERPROFILE=home, TERM="xterm-256color", COLORTERM="truecolor", COLORFGBG=background)
+    env.pop("NO_COLOR", None)
+    env.pop("FORCE_COLOR", None)
+    if plain:
+        env["NO_COLOR"] = "1"
+    with subprocess.Popen(
+        [os.path.abspath("node_modules/.bin/theseus"), *args, "--host", os.path.abspath(host)],
+        cwd=home, stdin=slave, stdout=slave, stderr=slave, env=env
+    ) as child:
+        try:
+            yield wait_for
+            end = wait_for(b"\x1b[?1049l", b"\x04")
+            assert b"\x1b[?2004l\x1b[?25h" in end
+            assert plain or background != "15;0" or b"\x1b[0m" in end
+            assert child.wait(timeout=5) == 0
+            assert termios.tcgetattr(slave) == before
+        finally:
+            if child.poll() is None:
+                child.kill()
+            os.close(master)
+            os.close(slave)
+
+
+def check(background, color, plain=False):
+    with tempfile.TemporaryDirectory() as home, terminal(
+        home, "terminal-host.mjs", background=background, plain=plain
+    ) as wait_for:
+        first = wait_for(b"Ctrl+D to exit.")
+        assert b"_______ _" in first
+        assert (b"\x1b[38;2;255;219;34m" in first) == color
+        assert (b"\x1b[48;2;9;9;9m" in first) == color
+        assert (b"\x1b[38;2;255;255;255m" in first) == color
+        assert (b"\x1b[48;2;255;219;34m" in first) == color
+        assert b"\x1b]" not in first
+        if not color:
+            assert not re.search(rb"\x1b\[[0-9;]*m", first)
+        wait_for("猫".encode(), b"\x1b[200~/sessions\r\n" + "猫".encode() + b"\x1b[201~")
+        narrow = wait_for(b"Ctrl+D to exit.", size=(42, 16))
+        assert b"Theseus" in narrow and b"_______ _" not in narrow
+        assert b"/sessions" in narrow and "猫".encode() in narrow
+        output = wait_for(b"Ctrl+D to exit.", b"\r")
+        assert b"Reading." in output
+        assert output.count('Received "/sessions\\n猫"'.encode()) == 1
+        wait_for(b"Draft in flight.", b"wait\r")
+        stopped = wait_for(b"Ctrl+D to exit.", b"\x03")
+        assert b"Stopped." in stopped and b"Obsolete" not in stopped
+
+
+def approval():
+    screen = {}
+
+    def focus(data, expected=b"> Allow once"):
+        for change in re.finditer(rb"\x1b\[2J|\x1b\[(\d+);1H\x1b\[2K([^\x1b]*)", data):
+            if change[1]:
+                screen[int(change[1])] = change[2]
+            else:
+                screen.clear()
+        assert [row for row in screen.values() if row.startswith(b"> ")] == [expected], screen
+        assert b"Hold this order?" in screen.values() and b"order 218" in screen.values(), screen
+
+    with tempfile.TemporaryDirectory() as home, terminal(home, "terminal-host.mjs") as wait_for:
+        Path(home, "long").touch()
+        wait_for(b"Ctrl+D to exit.")
+        wait_for(b"Ctrl+D to exit", size=(30, 7))
+        focus(wait_for(b"Ctrl+C stops.", b"notebook\r"), b"> Decline")
+        focus(wait_for(b"> Allow once", b"\x1b[B"))
+        focus(wait_for(b"Delivery note 2", b"\x1b[5~\x1b[6~"))
+        focus(wait_for(b"Delivery note 1", b"\x1b[5~"))
+        focus(wait_for(b"> Allow once", size=(18, 5)))
+        focus(wait_for(b"Delivery note 2", b"\x1b[6~"))
+        focus(wait_for(b"Ctrl+C stops.", size=(30, 7)))
+        assert not Path(home, "receipt").exists()
+        wait_for(b"Order held.", b"\r")
+        assert Path(home, "receipt").exists()
+
+
+def picker():
+    with tempfile.TemporaryDirectory() as home, terminal(home, "terminal-host.mjs") as wait_for:
+        wait_for(b"Ctrl+D to exit.")
+        for index in range(8):
+            if index:
+                wait_for(b"Ctrl+D to exit.", b"\x0e")
+            wait_for(b"Ctrl+D to exit.", f"topic {index}\r".encode())
+        wait_for(b"Ctrl+D to exit", size=(30, 7))
+        wait_for(b"> topic 7", b"/sessions\r")
+        wait_for(b"> topic 4", b"\x1b[6~")
+        wait_for(b"> topic 4", size=(18, 5))
+        wait_for(b"> topic 4", b"\t")
+        wait_for(b"> topic 4", b"\x1b")
+        wait_for(b'Received "topic 4"', b"\r")
+
+
+def resume_orders():
     with tempfile.TemporaryDirectory() as home:
-        env = dict(os.environ, HOME=home, TERM="xterm-256color", COLORTERM="truecolor", COLORFGBG=background)
-        env.pop("NO_COLOR", None)
-        env.pop("FORCE_COLOR", None)
-        if plain:
-            env["NO_COLOR"] = "1"
-        with subprocess.Popen(
-            [os.path.abspath("node_modules/.bin/theseus"), "--host", os.path.abspath("terminal-host.mjs")],
-            cwd=home, stdin=slave, stdout=slave, stderr=slave, env=env
-        ) as child:
-            try:
-                first = wait_for(b"Ctrl+D to exit.")
-                assert b"_______ _" in first
-                assert (b"\x1b[38;2;255;219;34m" in first) == color
-                assert (b"\x1b[48;2;9;9;9m" in first) == color
-                assert (b"\x1b[38;2;255;255;255m" in first) == color
-                assert (b"\x1b[48;2;255;219;34m" in first) == color
-                assert b"\x1b]" not in first
-                if not color:
-                    assert not re.search(rb"\x1b\[[0-9;]*m", first)
-                os.write(master, b"\x1b[200~/sessions\r\n" + "猫".encode() + b"\x1b[201~")
-                wait_for("猫".encode())
-                resize(42)
-                child.send_signal(signal.SIGWINCH)
-                narrow = wait_for(b"Ctrl+D to exit.")
-                assert b"Theseus" in narrow and b"_______ _" not in narrow
-                assert b"/sessions" in narrow and "猫".encode() in narrow
-                os.write(master, b"\r")
-                output = wait_for(b"Ctrl+D to exit.")
-                assert b"Reading." in output
-                assert output.count('Received "/sessions\\n猫"'.encode()) == 1
-                os.write(master, b"wait\r")
-                wait_for(b"Draft in flight.")
-                os.write(master, b"\x03")
-                stopped = wait_for(b"Ctrl+D to exit.")
-                assert b"Stopped." in stopped and b"Obsolete" not in stopped
-                os.write(master, b"\x04")
-                end = wait_for(b"\x1b[?1049l")
-                assert b"\x1b[?2004l\x1b[?25h" in end
-                assert not color or b"\x1b[0m" in end
-                assert child.wait(timeout=5) == 0
-                assert termios.tcgetattr(slave) == before
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                os.close(master)
-                os.close(slave)
+        with terminal(home, "orders.mjs") as wait_for:
+            wait_for(b"Ctrl+D to exit.")
+            wait_for(b"> Decline", b"Hold order 218\r")
+            wait_for(b"Enter to continue.", b"\x1b")
+            wait_for(b"> Decline", b"\r")
+            wait_for(b"Enter to continue.", b"\x1b")
+        with terminal(home, "orders.mjs", "resume", "Hold order 218") as wait_for:
+            wait_for(b"Enter to continue.")
+            assert b"order 218" in wait_for(b"> Decline", b"\r")
+            wait_for(b"> Allow once", b"\x1b[B")
+            assert b"Order 218 is on hold." in wait_for(b"Ctrl+D to exit.", b"\r")
 
 
 check("15;0", True)
 check("0;15", False)
 check("15;0", False, True)
+approval()
+picker()
+resume_orders()

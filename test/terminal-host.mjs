@@ -37,7 +37,12 @@ export function createHost({ approve, history, sessionId }) {
 	const handler = {
 		tool: {
 			name: "privateToolName",
-			description: "Hold this order?",
+			description: existsSync("long")
+				? [
+						"Hold this order?",
+						...Array.from({ length: 16 }, (_, i) => `Delivery note ${i + 1}`),
+					].join("\n")
+				: "Hold this order?",
 			schema: {
 				type: "object",
 				properties: {

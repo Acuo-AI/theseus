@@ -29,9 +29,9 @@ The [pipeline test](test/pipeline.mjs) starts the installed command with separat
 
 Add slash commands and keyboard shortcuts together in [the terminal](src/terminal.ts). Each action receives the terminal, its arguments and a signal for Ctrl+C. Use `present` for choices and `show` for a message. This keeps help, keyboard controls and plain rendering in sync.
 
-Run `mise run test`. The [installed terminal checks](test/terminal.mjs) drive the command in a clean home with an offline host, including a slow answer, approval, a stopped write and a follow-up after a restart. On Linux and macOS, Python 3 also drives a [pseudo-terminal](test/terminal.py) using only its standard library. It resizes during a multiline paste and checks the saved terminal mode after Ctrl+C and exit.
+Run `mise run test`. The [installed terminal checks](test/terminal.mjs) drive the command in a clean home with an offline host, including a slow answer, approval, a stopped write and a follow-up after a restart. On Linux and macOS, Python 3 also drives a [pseudo-terminal](test/terminal.py) using only its standard library. It resizes during a multiline paste, pages through long approvals and conversation lists at 30 by 7 and 18 by 5, then checks the saved terminal mode after Ctrl+C and exit.
 
-For a manual check in the installed preview, run `npm exec --offline -- theseus --host ./orders.mjs`. Ask for the ship date, start a new conversation and reopen the first one. Try “Hold order 218” and decline. Repeat at 52 and 51 columns and with `NO_COLOR=1`. Only the wider window should have a five-line mark. The current selection must remain visible in plain text and the shell should retain its original colors on exit.
+For a manual check in the installed preview, run `npm exec --offline -- theseus --host ./orders.mjs`. Ask for the ship date, start a new conversation and reopen the first one. Try “Hold order 218” and press Esc. Continue with Enter. Press Esc and Ctrl+D, reopen with `npm exec --offline -- theseus resume --host ./orders.mjs` and verify the same order needs a decision. Decline the hold. Repeat at 52 and 51 columns and with `NO_COLOR=1`. Only the wider window should have a five-line mark. The current selection must remain visible in plain text and the shell should retain its original colors on exit.
 
 ## Run interface changes
 

@@ -57,7 +57,7 @@ The first command prints `Order 218 ships on May 12.` once on stdout. Progress a
 {"type":"result","outcome":"answered","effects":0,"answer":"Order 218 ships on May 12."}
 ```
 
-The last command needs approval. It exits with status 4 without sending the hold. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Keep stdout free for the command when implementing a host.
+The last command needs approval. It exits with status 4 without sending the hold. To decide later, run `npm exec --offline -- theseus resume --host ./orders.mjs "Put order 218 on hold"` and press Enter. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Keep stdout free for the command when implementing a host.
 
 | Exit | Outcome | Meaning |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ npm exec --offline -- theseus --host ./orders.mjs
 
 Enter sends your message. Ctrl+J adds a line. Use the arrow keys, Home, End, Backspace and Delete to edit. Pasting into a terminal with bracketed paste keeps line breaks and slash commands in your message. Review the text and press Enter to send it. Page Up and Page Down move through the transcript.
 
-While a reply is in progress, Ctrl+C stops the request. If an earlier action succeeded, Theseus reports the confirmed change. Stopping doesn't undo it. For an approval, move between Decline and Allow once with the arrows, then press Enter. Esc leaves the decision open.
+While a reply is in progress, Ctrl+C stops the request. If an earlier action succeeded, Theseus reports the confirmed change. Stopping doesn't undo it. For an approval, use Page Up and Page Down to read the details. The arrows move the selection between Decline and Allow once. Enter confirms the highlighted choice. Esc leaves the decision open.
 
 | Command | Key | Action |
 | --- | --- | --- |
@@ -96,7 +96,7 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 
 Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
 
-Run `theseus resume` to choose a conversation or `theseus resume notebook` to select one by name. If the titles and last messages match, compare the last accepted replies before you choose. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
+Run `theseus resume` to choose a conversation or `theseus resume notebook` to select one by name. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
 
 ## Try the standalone preview
 
@@ -210,7 +210,7 @@ If a result is missing, keep any available receipts with the caller. Check what 
 
 ### Use the same host from a terminal or an app
 
-Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. Everything here runs in memory.
+Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. The example runs in memory when you call it directly. With a CLI session, it keeps each conversation’s order records and receipts in a private SQLite file under `~/.theseus/orders`. This lets you leave a decision open with Esc and continue it after a restart.
 
 From the standalone preview folder, an app can import its host directly.
 
@@ -359,7 +359,7 @@ Only serializable messages and caller-managed state need to travel between proce
 
 ### Save and reopen a conversation
 
-Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Keep the selection explicit when several match.
+Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Use `previewSession(scope, id)` to read the saved requests, accepted replies and any stopped or unfinished work without opening a host. Keep the selection explicit when several match.
 
 Each project folder and host has its own records under `~/.theseus/sessions`. The project defaults to the current directory. Pass the same `project`, `host` and optional storage `directory` when listing or opening. Use the resolved module path as the host name. Pick a private local directory outside the source tree. The SQLite files contain readable conversation text and can include sensitive tool results and engine checkpoints.
 

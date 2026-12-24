@@ -36,7 +36,12 @@ export interface View {
 	editor?: Editor;
 	transcript: string[];
 	footer: string;
-	menu?: { title: string; choices: string[]; index: number };
+	menu?: {
+		title: string;
+		choices: string[];
+		index: number;
+		details?: string[];
+	};
 	scroll: number;
 }
 
@@ -50,38 +55,67 @@ export function frame(
 	const accent = (text: string) => (color ? yellow + text + white : text);
 	const split = (text: string, size = columns) =>
 		wrap(text.replaceAll("\t", " "), size).map((line) => line.text);
+	const { menu, editor } = view;
 	const footer = view.footer
 		? split(view.footer)
 				.slice(0, Math.max(1, Math.floor(height / 3)))
 				.map(accent)
 		: [];
-	const space = Math.max(1, height - footer.length);
 	let rows: string[] = [];
 	let scroll = view.scroll;
 	let row: number | undefined,
 		column = 0;
-	const { menu, editor } = view;
+	let page = Math.max(1, Math.floor(height / 2));
+	function window(lines: string[], capacity: number) {
+		page = Math.max(1, capacity);
+		scroll = Math.max(0, Math.min(scroll, lines.length - capacity));
+		return lines.slice(scroll, scroll + capacity);
+	}
 	if (menu) {
 		const title = split(menu.title).map(accent);
-		let focus = 0;
-		const choices = menu.choices.flatMap((value, i) => {
-			const selected = i === menu.index;
-			const lines = split(value, width);
-			if (i < menu.index) focus += lines.length;
-			return lines.map((line, j) =>
-				selected ? accent((j === 0 ? "> " : "  ") + line) : `  ${line}`,
-			);
-		});
-		const content = title.concat(choices);
-		const target = choices.length ? title.length + focus : 0;
-		const center = Math.max(0, target - Math.floor(space / 2));
-		const start = Math.max(
-			0,
-			Math.min(center + scroll, content.length - space),
+		const choices = menu.choices.map((value, i) =>
+			split(value, width).map((line, j) =>
+				i === menu.index ? accent((j === 0 ? "> " : "  ") + line) : `  ${line}`,
+			),
 		);
-		scroll = start - Math.min(center, Math.max(0, content.length - space));
-		rows = content.slice(start, start + space);
+		if (menu.details) {
+			const details = menu.details.flatMap((value) => split(value)).map(accent);
+			const selected = choices[menu.index];
+			const all = choices.flat();
+			const minimum = Math.min(2, title.length);
+			const pinTargets = height >= minimum + selected.length + details.length;
+			const targets = pinTargets ? details : [];
+			const lines = pinTargets ? title : title.concat(details);
+			const room = height - targets.length;
+			const actions =
+				all.length + Math.min(2, lines.length) <= room ? all : selected;
+			const space = Math.max(0, room - actions.length);
+			footer.splice(Math.max(0, space - Math.min(2, lines.length)));
+			const capacity = space - footer.length;
+			const pinned = capacity > 1 ? lines.splice(0, 1) : [];
+			rows = [
+				...pinned,
+				...window(lines, capacity - pinned.length),
+				...targets,
+				...actions,
+			];
+		} else if (choices.length) {
+			const space = Math.max(1, height - footer.length);
+			const before = title.concat(choices.slice(0, menu.index).flat());
+			const selected = choices[menu.index];
+			const content = before.concat(choices.slice(menu.index).flat());
+			const start = Math.max(
+				0,
+				Math.min(
+					before.length - Math.floor(Math.max(0, space - selected.length) / 2),
+					content.length - space,
+				),
+			);
+			rows = content.slice(start, start + space);
+			scroll = 0;
+		} else rows = window(title, Math.max(1, height - footer.length));
 	} else {
+		const space = Math.max(1, height - footer.length);
 		const input: string[] = [];
 		if (editor) {
 			const { lines, index, offset } = editor.layout(width);
@@ -120,7 +154,7 @@ export function frame(
 	rows.push(...footer);
 	if (color)
 		rows = rows.map((line) => `${black + white}\x1b[2K${line}${reset}`);
-	return { rows: rows.slice(0, height), row, column, scroll };
+	return { rows: rows.slice(0, height), row, column, scroll, page };
 }
 
 export function display(output: NodeJS.WriteStream, color: boolean) {
@@ -128,7 +162,7 @@ export function display(output: NodeJS.WriteStream, color: boolean) {
 	output.write("\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J");
 	return {
 		draw(view: View, resize = false) {
-			const { rows, row, column, scroll } = frame(
+			const { rows, row, column, scroll, page } = frame(
 				view,
 				output.columns || 80,
 				output.rows || 24,
@@ -151,7 +185,7 @@ export function display(output: NodeJS.WriteStream, color: boolean) {
 					next +
 					(row !== undefined && !color ? `${move(row, column)}\x1b[?25h` : ""),
 			);
-			return scroll;
+			return { scroll, page };
 		},
 		close() {
 			output.write(`${color ? reset : ""}\x1b[?2004l\x1b[?25h\x1b[?1049l`);
