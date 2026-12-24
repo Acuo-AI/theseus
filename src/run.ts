@@ -3,6 +3,8 @@ import { text } from "node:stream/consumers";
 import { isDeepStrictEqual } from "node:util";
 import {
 	approvalLabel,
+	unconfirmedText,
+	messages,
 	exitStatus,
 	inputFor,
 	parseRun,
@@ -14,7 +16,7 @@ import {
 } from "./output.ts";
 import type { Event, Tool, ToolCall } from "./index.js";
 import type { Conversation } from "./client.js";
-import type { Host, HostResult } from "./host.js";
+import type { HostResult } from "./host.js";
 import type { DispatchReport, RecoveryReport, ToolRequest } from "./tools.js";
 
 function recovered(report: DispatchReport): report is RecoveryReport {
@@ -31,7 +33,6 @@ export function observe(evidence: Evidence, format?: Format) {
 	let runId: string | undefined;
 	let revision = 0;
 	let resumed = false;
-	let discover: (() => Tool[]) | undefined;
 	let tools: Tool[] | undefined;
 	const labelFor = (call: ToolCall) =>
 		approvalLabel(
@@ -57,9 +58,6 @@ export function observe(evidence: Evidence, format?: Format) {
 		batch = undefined;
 	}
 	return {
-		prepare(host: { dispatcher: Pick<Host["dispatcher"], "discover"> }) {
-			discover = () => host.dispatcher.discover();
-		},
 		approval(request: ToolRequest) {
 			if (
 				request.runId !== runId ||
@@ -77,7 +75,7 @@ export function observe(evidence: Evidence, format?: Format) {
 			if (event.runId !== runId || event.revision < revision) return;
 			revision = event.revision;
 			if (event.kind === "calls" || event.kind === "resumed")
-				tools ??= evidence.tools ?? structuredClone(discover?.() ?? []);
+				tools ??= evidence.tools ?? [];
 			switch (event.kind) {
 				case "started":
 					emit({ type: "started" });
@@ -127,35 +125,64 @@ export function observe(evidence: Evidence, format?: Format) {
 				report.results.length
 			)
 				accept(report.results, true);
+			const unconfirmed = [];
+			if (
+				report &&
+				!recovered(report) &&
+				batch &&
+				Array.isArray(report.results)
+			) {
+				for (const [i, item] of report.results.entries()) {
+					const call = batch.calls[i];
+					if (
+						!call ||
+						item?.runId !== batch.runId ||
+						!isDeepStrictEqual(item.call, call)
+					)
+						break;
+					if (item.outcome?.kind === "effect") {
+						const label = labelFor(call);
+						if (label) unconfirmed.push(label);
+					}
+				}
+			}
 			if (session && runId) {
 				const changes = evidence.results
 					.filter(
 						(item) => item.runId === runId && item.outcome.kind === "effect",
 					)
 					.map(({ call }) => labelFor(call) ?? null);
-				if (approval || resumed || changes.length)
+				if (approval || resumed || changes.length || unconfirmed.length)
 					session.recordActivity(runId, revision, {
 						approval: approval
 							? (labelFor(approval) ?? { description: "", details: [] })
 							: undefined,
 						changes,
+						unconfirmed,
 					});
 			}
+			const warning = unconfirmedText(unconfirmed);
+			const stop = (status: Exclude<Outcome, "answered">) =>
+				resultFor(
+					evidence,
+					undefined,
+					status,
+					warning ? [messages[status], warning].join(" ") : undefined,
+				);
 			if (result?.kind === "candidate") return resultFor(evidence, result.text);
 			if (
 				aborted ||
 				result?.kind === "cancelled" ||
 				report?.status === "cancelled"
 			)
-				return resultFor(evidence, undefined, "cancelled");
-			if (report?.status === "needs_approval")
-				return resultFor(evidence, undefined, "needs_approval");
+				return stop("cancelled");
+			if (report?.status === "needs_approval") return stop("needs_approval");
 			if (report?.status === "error" || report?.status === "invalid")
-				return resultFor(evidence, undefined, "failed");
+				return stop("failed");
 			if (result || (report && report.status !== "complete"))
-				return resultFor(evidence, undefined, "unresolved");
+				return stop("unresolved");
 			if (sawCandidate) return resultFor(evidence);
-			return resultFor(evidence, undefined, "failed");
+			return stop("failed");
 		},
 	};
 }
@@ -202,7 +229,6 @@ export async function run(args: string[]) {
 					context: request.context,
 					approve: () => undefined,
 					evidence,
-					prepare: view.prepare,
 					onDispatch: view.dispatch,
 					onEvent: view.event,
 				});

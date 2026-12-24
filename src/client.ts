@@ -62,6 +62,29 @@ export async function clientHost(
 	return host;
 }
 
+function immutable<T>(value: T): T {
+	if (value && typeof value === "object" && !Object.isFrozen(value)) {
+		Object.freeze(value);
+		for (const child of Object.values(value)) immutable(child);
+	}
+	return value;
+}
+
+function observedHost(host: Host, evidence: Evidence): Host {
+	const { harness, dispatcher } = host;
+	return {
+		harness,
+		dispatcher: {
+			discover() {
+				evidence.tools = immutable(structuredClone(dispatcher.discover()));
+				return evidence.tools;
+			},
+			dispatch: (event, signal) => dispatcher.dispatch(event, signal),
+		},
+		close: () => host.close?.(),
+	};
+}
+
 export async function perform({
 	session,
 	options,
@@ -72,7 +95,6 @@ export async function perform({
 	onEvent,
 	onDispatch,
 	evidence = { results: [], expected: [] },
-	prepare,
 }: RunOptions & {
 	options: ClientOptions;
 	session: Conversation;
@@ -80,14 +102,12 @@ export async function perform({
 	input?: string;
 	context?: string;
 	approve: HostOptions["approve"];
-	prepare?(host: Host): void;
 }) {
 	signal?.throwIfAborted();
 	const host = await clientHost(options, session, approve, context);
 	let delegated = false;
 	try {
 		signal?.throwIfAborted();
-		prepare?.(host);
 		const prompt = input ?? session.lastTurn()?.input;
 		evidence.expected = structuredClone(
 			prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? []),
@@ -99,12 +119,13 @@ export async function perform({
 		if (request.kind === "resume") {
 			const state = await session.current(host);
 			if (state) {
-				evidence.tools = structuredClone(state.tools);
+				evidence.tools = immutable(structuredClone(state.tools));
 				evidence.results.push(...structuredClone(state.results));
 			}
 		}
+		const observed = observedHost(host, evidence);
 		delegated = true;
-		return await runHost(host, request, {
+		return await runHost(observed, request, {
 			signal,
 			onDispatch,
 			async onEvent(event) {

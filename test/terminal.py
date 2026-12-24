@@ -225,6 +225,83 @@ def distinct_actions():
         assert all(call["arguments"]["order"] == 219 for call in receipts)
 
 
+def snapshots():
+    with tempfile.TemporaryDirectory() as home:
+        Path(home, "changed").touch()
+        with terminal(home, "terminal-host.mjs") as wait_for:
+            wait_for(b"Ctrl+D to exit.")
+            result = wait_for(b"Ctrl+D to exit.", b"notebook\r")
+            assert b"Permission was denied." in result, result
+            assert b"Ship this order?" not in result and b"Allow once" not in result
+            assert not Path(home, "receipt").exists()
+    with tempfile.TemporaryDirectory() as home:
+        Path(home, "titled").touch()
+        Path(home, "snapshot").touch()
+        with terminal(home, "terminal-host.mjs") as wait_for:
+            wait_for(b"Ctrl+D to exit.")
+            wait_for(b"Ctrl+D to exit", size=(30, 7))
+            decision = wait_for(b"> Decline", b"notebook\r")
+            assert b"Hold this order?" in decision and b"order 218" in decision, decision
+            assert b"Ship this order?" not in decision
+            pending = wait_for(b"Enter to continue.", b"\x1b")
+            assert b"Hold this order? (order 218)" in pending, pending
+        with terminal(home, "terminal-host.mjs", "resume", "notebook") as wait_for:
+            wait_for(b"Enter to continue.")
+            decision = wait_for(b"> Decline", b"\r")
+            assert b"Hold this order?" in decision and b"order 218" in decision, decision
+            wait_for(b"> Allow once", b"\x1b[B")
+            result = wait_for(b"Ctrl+D to exit.", b"\r")
+            assert b"Order held." in result and b"Ship this order?" not in result
+            assert "“Hold this order?” (order 218)".encode() in result, result
+        assert Path(home, "discoveries").read_text() == "x"
+        receipt = json.loads(Path(home, "receipt").read_text())
+        assert receipt["call"]["name"] == "privateToolName"
+    with tempfile.TemporaryDirectory() as home, terminal(home, "terminal-host.mjs") as wait_for:
+        Path(home, "untitled").touch()
+        wait_for(b"Ctrl+D to exit.")
+        decision = wait_for(b"> Decline", b"notebook\r")
+        assert b"Allow this action?" in decision and b"order 218" in decision, decision
+        wait_for(b"Permission was denied.", b"\r")
+        assert not Path(home, "receipt").exists()
+
+
+def stopped_reports(ordinary):
+    action = "“Hold this order?” (order 219)".encode()
+    label = (b"Unconfirmed " if ordinary else b"Confirmed ") + action
+    picker_line = b"pair / Stopped. / " + label
+    with tempfile.TemporaryDirectory() as home:
+        if ordinary:
+            Path(home, "ordinary").touch()
+        with terminal(home, "terminal-host.mjs") as wait_for:
+            wait_for(b"Ctrl+D to exit.")
+            wait_for(b"Ctrl+D to exit.", size=(80, 24))
+            wait_for(b"order 219", b"pair\r")
+            wait_for(b"order 220", b"\x1b[B\r")
+            stopped = wait_for(b"Ctrl+D to exit.", b"\x03")
+            assert b"Stopped." in stopped and action in stopped, stopped
+            assert (b"One change was confirmed." in stopped) != ordinary
+            assert (b"Unconfirmed " in stopped) == ordinary
+            wait_for(b"Ctrl+D to exit.", b"\x0e")
+            wait_for(b"order 219", b"pair\r")
+            untouched = wait_for(b"Ctrl+D to exit.", b"\x03")
+            assert b"Stopped." in untouched and b"order 219" not in untouched
+            picker = wait_for(b"Tab to preview.", b"/sessions\r")
+            assert b"> pair / Stopped." in picker and picker_line in picker, picker
+            wait_for(b"> " + picker_line, b"\x1b[B")
+            preview = wait_for(b"Up/down to scroll.", b"\t")
+            assert action in preview and (b"Unconfirmed " in preview) == ordinary
+        with terminal(home, "terminal-host.mjs", "resume", "pair") as wait_for:
+            wait_for(b"Tab to preview.")
+            wait_for(b"Tab to preview.", size=(80, 24))
+            wait_for(b"> " + picker_line, b"\x1b[B")
+            opened = wait_for(b"Ctrl+D to exit.", b"\r")
+            assert action in opened and (b"Unconfirmed " in opened) == ordinary
+            follow = wait_for(b"Ctrl+D to exit.", b"follow\r")
+            assert b"First input was absent" in follow
+        receipts = list(Path(home).glob("*.effect"))
+        assert len(receipts) == 1 and receipts[0].name.endswith(".219.effect")
+
+
 def resume_orders():
     with tempfile.TemporaryDirectory() as home:
         with terminal(home, "orders.mjs") as wait_for:
@@ -248,4 +325,7 @@ picker()
 paging()
 unfinished()
 distinct_actions()
+snapshots()
+stopped_reports(True)
+stopped_reports(False)
 resume_orders()

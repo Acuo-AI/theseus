@@ -42,7 +42,11 @@ type Owner = {
 	harness?: Harness;
 };
 export type ApprovalLabel = { description: string; details: string[] };
-type Activity = { approval?: ApprovalLabel; changes: (ApprovalLabel | null)[] };
+type Activity = {
+	approval?: ApprovalLabel;
+	changes: (ApprovalLabel | null)[];
+	unconfirmed?: ApprovalLabel[];
+};
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
 type Turn = Pick<
@@ -76,6 +80,7 @@ function database(path: string) {
 	try {
 		db.exec(`
 			PRAGMA synchronous = FULL;
+			BEGIN IMMEDIATE;
 			CREATE TABLE IF NOT EXISTS turns (
 				position INTEGER PRIMARY KEY,
 				session TEXT NOT NULL,
@@ -90,6 +95,7 @@ function database(path: string) {
 				run TEXT NOT NULL,
 				approval TEXT CHECK(approval IS NULL OR json_valid(approval)),
 				changes TEXT NOT NULL CHECK(json_valid(changes)),
+				unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed)),
 				PRIMARY KEY (session, run),
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
@@ -112,8 +118,20 @@ function database(path: string) {
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 		`);
+		if (
+			!db
+				.prepare(
+					"SELECT 1 FROM pragma_table_info('activity') WHERE name='unconfirmed'",
+				)
+				.get()
+		)
+			db.exec(
+				"ALTER TABLE activity ADD COLUMN unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed))",
+			);
+		db.exec("COMMIT");
 		return db;
 	} catch (error) {
+		if (db.isTransaction) db.exec("ROLLBACK");
 		db.close();
 		throw error;
 	}
@@ -155,8 +173,8 @@ function transcript(db: DatabaseSync, id: string) {
 			)
 			.get()
 	) {
-		for (const { run, approval, changes } of db
-			.prepare("SELECT run,approval,changes FROM activity WHERE session=?")
+		for (const { run, approval, changes, unconfirmed } of db
+			.prepare("SELECT * FROM activity WHERE session=?")
 			.all(id)) {
 			const request =
 				typeof approval === "string" ? JSON.parse(approval) : undefined;
@@ -164,6 +182,8 @@ function transcript(db: DatabaseSync, id: string) {
 				String(changes),
 			);
 			notes.set(String(run), {
+				unconfirmed:
+					typeof unconfirmed === "string" ? JSON.parse(unconfirmed) : [],
 				approval:
 					request?.label ??
 					(request
@@ -195,6 +215,7 @@ function transcript(db: DatabaseSync, id: string) {
 						? activity?.approval
 						: undefined,
 				changes: activity?.changes ?? [],
+				unconfirmed: activity?.unconfirmed ?? [],
 			};
 		});
 }
@@ -595,15 +616,16 @@ export function openSession(options: SessionOptions = {}) {
 	function recordActivity(
 		runId: string,
 		revision: number,
-		{ approval, changes }: Activity,
+		{ approval, changes, unconfirmed = [] }: Activity,
 	) {
 		save(() => {
 			const turn = last()?.state;
 			if (turn?.runId !== runId || turn.revision !== revision) return;
 			db.prepare(`
-				INSERT INTO activity(session,run,approval,changes) VALUES (?,?,?,?)
+				INSERT INTO activity(session,run,approval,changes,unconfirmed) VALUES (?,?,?,?,?)
 				ON CONFLICT(session,run) DO UPDATE SET
 					approval=excluded.approval,
+					unconfirmed=excluded.unconfirmed,
 					changes=CASE WHEN json_array_length(excluded.changes) > json_array_length(activity.changes)
 						OR (json_type(activity.changes,'$[0]')='text' AND json_array_length(excluded.changes)=json_array_length(activity.changes))
 						THEN excluded.changes ELSE activity.changes END
@@ -614,6 +636,7 @@ export function openSession(options: SessionOptions = {}) {
 					? null
 					: JSON.stringify({ label: approval }),
 				JSON.stringify(changes),
+				JSON.stringify(unconfirmed),
 			);
 		});
 	}

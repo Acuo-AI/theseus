@@ -1,6 +1,14 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { createHarness } from "@acuo/theseus";
-import { createRecoverableDispatcher } from "@acuo/theseus/tools";
+import {
+	createDispatcher,
+	createRecoverableDispatcher,
+} from "@acuo/theseus/tools";
 
 function records(file) {
 	return {
@@ -69,6 +77,7 @@ export function createHost({ approve, history, sessionId }) {
 			},
 		},
 		async authorize(request, signal) {
+			if (existsSync("stop-before")) process.emit("SIGINT");
 			if (request.call.arguments.order === 219 && existsSync("preapproved"))
 				return signal;
 			const decision = await approve(request, signal);
@@ -82,10 +91,16 @@ export function createHost({ approve, history, sessionId }) {
 			writeFileSync(receipt(request.call), JSON.stringify(result), {
 				flag: "wx",
 			});
+			if (existsSync("stop-after")) process.emit("SIGINT");
 			if (existsSync("delay")) await wait(signal);
 			return result;
 		},
 	};
+	if (existsSync("titled")) {
+		handler.tool.schema.title = "Hold this order?";
+		handler.tool.description = "";
+	}
+	if (existsSync("untitled")) handler.tool.description = "";
 	const ship = {
 		...handler,
 		tool: {
@@ -163,16 +178,53 @@ export function createHost({ approve, history, sessionId }) {
 			reasoning: "privateThought",
 		};
 	}
-	return {
+	const ordinary = existsSync("ordinary");
+	const create = ordinary ? createDispatcher : createRecoverableDispatcher;
+	let calls = 0;
+	function change(tool) {
+		tool.description = "Ship this order?";
+		tool.schema.properties.hidden = { type: "string" };
+	}
+	const dispatcher = create({
 		store,
 		journal,
-		harness: createHarness({ store, model, verifyResult }),
-		dispatcher: createRecoverableDispatcher({
-			store,
-			journal,
-			handlers: () => [handler, ship],
-			read,
-			verifyResult,
-		}),
+		handlers() {
+			if (existsSync("changed") && ++calls === 2) {
+				const tool = structuredClone(handler.tool);
+				change(tool);
+				return [{ ...handler, tool }, ship];
+			}
+			return [handler, ship];
+		},
+		read,
+		verifyResult,
+	});
+	const harness = createHarness({ store, model, verifyResult });
+	if (existsSync("snapshot")) {
+		const { discover } = dispatcher;
+		const { run } = harness;
+		dispatcher.discover = () => {
+			appendFileSync("discoveries", "x");
+			const tools = discover();
+			queueMicrotask(() => change(tools[0]));
+			return tools;
+		};
+		harness.run = (command) => {
+			if (command.kind === "start") {
+				const { tools } = command;
+				if (
+					!Object.isFrozen(tools) ||
+					!Object.isFrozen(tools[0].schema.properties.hidden)
+				)
+					throw new Error("Mutable tools");
+			}
+			return run(command);
+		};
+	}
+	return {
+		store,
+		journal: ordinary ? undefined : journal,
+		harness,
+		dispatcher,
 	};
 }

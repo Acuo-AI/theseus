@@ -143,7 +143,8 @@ function schemaLookup(root: Schema) {
 	return { resolve, matches };
 }
 
-export function approvalFields(schema: Schema, args: Schema) {
+export function approvalFields(tool: Tool, args: Schema) {
+	const { schema } = tool;
 	const { resolve, matches } = schemaLookup(schema);
 	return (name: string) => {
 		if (sensitive(name)) return;
@@ -158,7 +159,11 @@ export function approvalFields(schema: Schema, args: Schema) {
 				return false;
 			}
 			active.add(node);
-			const metadata = [node.title, node.description, node.format]
+			const metadata = [
+				node === schema && node.title === tool.name ? undefined : node.title,
+				node.description,
+				node.format,
+			]
 				.filter((value) => typeof value === "string")
 				.join(" ");
 			if (node.writeOnly || sensitive(metadata)) {

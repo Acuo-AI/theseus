@@ -9,7 +9,14 @@ import {
 } from "./client.ts";
 import type { HostResult } from "./host.js";
 import { observe } from "./run.ts";
-import { exitStatus, messages, publicText, type Evidence } from "./output.ts";
+import {
+	exitStatus,
+	messages,
+	publicText,
+	actionText,
+	unconfirmedText,
+	type Evidence,
+} from "./output.ts";
 import {
 	listSessions,
 	previewSession,
@@ -71,12 +78,9 @@ function outcomeText(turn: PublicTurn, compact = false) {
 				: "Needs approval",
 		);
 	if (turn.changes.length) {
-		const changes = turn.changes.flatMap((change) => {
-			if (!change) return [];
-			const action = publicText(change.description).replace(/\s+/g, " ").trim();
-			const target = publicText(change.details.join(", "));
-			return [target ? `“${action}” (${target})` : `“${action}”`];
-		});
+		const changes = turn.changes.flatMap((change) =>
+			change ? [actionText(change)] : [],
+		);
 		const count =
 			turn.changes.length === 1
 				? "One change was confirmed."
@@ -85,9 +89,11 @@ function outcomeText(turn: PublicTurn, compact = false) {
 			lines.push(`Confirmed ${changes.join(", ")}`);
 		else lines.push(count, ...changes);
 	}
+	if (turn.unconfirmed.length) lines.push(unconfirmedText(turn.unconfirmed));
 	if (turn.approval !== undefined && !compact) {
 		lines.push("Approval is still needed.");
 		if (action) lines.push(details ? `${action} (${details})` : action);
+		else if (details) lines.push(details);
 	}
 	return lines.join(compact ? " / " : "\n");
 }
@@ -349,9 +355,14 @@ export class Terminal {
 			};
 			if (signal.aborted) return dismiss();
 			signal.addEventListener("abort", dismiss, { once: true });
-			this.present(label.description, ["Decline", "Allow once"], choose, {
-				details: label.details,
-			});
+			this.present(
+				label.description || "Allow this action?",
+				["Decline", "Allow once"],
+				choose,
+				{
+					details: label.details,
+				},
+			);
 		});
 	}
 
@@ -377,7 +388,6 @@ export class Terminal {
 				session,
 				input,
 				signal,
-				prepare: view.prepare,
 				approve: (request, access) => {
 					if (signal.aborted || controller !== this.active) return;
 					const label = view.approval(request);

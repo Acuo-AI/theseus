@@ -170,8 +170,7 @@ test("approval targets use declared public scalar fields and suppress credential
 		],
 	};
 	assert.deepEqual(approvalLabel(tool, call), expected);
-	const view = observe({ results: [], expected: [] });
-	view.prepare({ dispatcher: { discover: () => [tool] } });
+	const view = observe({ results: [], expected: [], tools: [tool] });
 	const runId = "current";
 	view.event({ kind: "calls", version: 1, runId, revision: 2, calls: [call] });
 	assert.deepEqual(view.approval({ runId, call }), expected);
@@ -418,11 +417,9 @@ test("later tool changes cannot relabel an earlier request or expose its protect
 		const evidence: Evidence = {
 			results: [],
 			expected: [],
-			tools: resumed ? [tool] : undefined,
+			tools: [tool],
 		};
 		const view = observe(evidence);
-		let current = resumed ? replacement : tool;
-		view.prepare({ dispatcher: { discover: () => [current] } });
 		if (resumed)
 			view.event({
 				kind: "resumed",
@@ -443,7 +440,7 @@ test("later tool changes cannot relabel an earlier request or expose its protect
 			description: tool.description,
 			details: ["order 219"],
 		});
-		current = replacement;
+		evidence.tools = [replacement];
 		const result = {
 			runId,
 			call: first,
@@ -468,5 +465,78 @@ test("later tool changes cannot relabel an earlier request or expose its protect
 			description: tool.description,
 			details: ["order 220"],
 		});
+	}
+});
+
+test("a title or public description can identify the action without a tool selector", () => {
+	const name = "privateHandler";
+	const call = {
+		name,
+		id: "privateCall",
+		arguments: { order: 218, hidden: "privateGrant" },
+	};
+	const schema = {
+		properties: { order: { type: "integer" }, hidden: { writeOnly: true } },
+	};
+	for (const [description, title, summary, expected] of [
+		["Hold this order?", "Order", "Other", "Hold this order?"],
+		["", "\x1b[33mHold this order?\x1b[0m", "Other", "Hold this order?"],
+		[" \n ", name, "Hold this order?", "Hold this order?"],
+		[name, "", "", ""],
+	]) {
+		assert.deepEqual(
+			approvalLabel(
+				{
+					name,
+					description,
+					schema: { ...schema, title, description: summary },
+				},
+				call,
+			),
+			{ description: expected, details: ["order 218"] },
+		);
+	}
+});
+
+test("only matching ordinary results can describe unverified attempts after Stop", () => {
+	const runId = "current";
+	const name = "privateHandler";
+	const tool = {
+		name,
+		description: "Hold this order?",
+		schema: { properties: { order: { type: "integer" } } },
+	};
+	const call = { name, id: "first", arguments: { order: 219 } };
+	const effect = {
+		runId,
+		call,
+		outcome: { kind: "effect" as const, receipt: { key: "privateReceipt" } },
+	};
+	for (const item of [
+		effect,
+		{ ...effect, runId: "other" },
+		{ ...effect, call: { ...call, id: "old" } },
+		{ ...effect, call: { ...call, arguments: { order: 220 } } },
+	]) {
+		const evidence: Evidence = { tools: [tool], results: [], expected: [] };
+		const view = observe(evidence);
+		view.event({
+			kind: "calls",
+			runId,
+			version: 1,
+			revision: 2,
+			calls: [call],
+		});
+		view.dispatch({ status: "cancelled", results: [item] });
+		view.event({ kind: "cancelled", runId, version: 1, revision: 3 });
+		const result = view.finish(undefined, true);
+		assert.equal(result.effects, 0);
+		assert.equal(result.outcome, "cancelled");
+		assert.equal(
+			result.message?.includes("Unconfirmed “Hold this order?” (order 219)"),
+			item === effect,
+		);
+		assert.doesNotMatch(JSON.stringify(result), /private|receipt|220/);
+		assert.deepEqual(evidence.results, []);
 	}
 });

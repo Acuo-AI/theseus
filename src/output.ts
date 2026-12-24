@@ -47,11 +47,15 @@ export function approvalLabel(
 	call: ToolCall,
 ): ApprovalLabel | undefined {
 	if (!tool) return;
-	const description = publicText(tool.description).trim();
-	if (!description) return;
+	const description =
+		[tool.description, tool.schema.title, tool.schema.description]
+			.map((value) =>
+				typeof value === "string" ? publicText(value).trim() : "",
+			)
+			.find((value) => value && value !== tool.name) ?? "";
 	const details: string[] = [];
 	try {
-		const field = approvalFields(tool.schema, call.arguments);
+		const field = approvalFields(tool, call.arguments);
 		for (const [name, value] of Object.entries(call.arguments)) {
 			if (
 				typeof value !== "string" &&
@@ -80,6 +84,19 @@ export function approvalLabel(
 		return { description, details: [] };
 	}
 	return { description, details };
+}
+
+export function actionText(change: ApprovalLabel) {
+	const action = publicText(change.description).replace(/\s+/g, " ").trim();
+	const target = publicText(change.details.join(", "));
+	if (!action) return target || "Action";
+	return target ? `“${action}” (${target})` : `“${action}”`;
+}
+
+export function unconfirmedText(attempts: ApprovalLabel[]) {
+	return attempts.length
+		? `Unconfirmed ${attempts.map(actionText).join(", ")}`
+		: "";
 }
 
 export function parseRun(args: string[]): {

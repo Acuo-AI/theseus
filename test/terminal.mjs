@@ -524,6 +524,7 @@ try {
 			JSON.stringify(["hidden privateGrant"]),
 			savedHold,
 		);
+	activity.exec("ALTER TABLE activity DROP COLUMN unconfirmed");
 } finally {
 	activity.close();
 }
@@ -548,6 +549,159 @@ for (const [id, description] of [
 	});
 	assert.deepEqual(turn.changes, [{ description, details: ["order 219"] }]);
 	assert.ok(!existsSync(join(scripts, `${id}.220.effect`)));
+}
+
+function profile(...flags) {
+	const home = mkdtempSync(resolve("decisions "));
+	for (const flag of flags) writeFileSync(join(home, flag), "");
+	const location = {
+		...options,
+		cwd: home,
+		env: { ...env, HOME: home, USERPROFILE: home },
+	};
+	const selection = {
+		host,
+		project: home,
+		directory: join(home, ".theseus", "sessions"),
+	};
+	function last() {
+		const [{ id }] = listSessions(selection);
+		const turns = previewSession(selection, id);
+		const [folder] = readdirSync(selection.directory);
+		const db = new DatabaseSync(
+			join(selection.directory, folder, "sessions.sqlite"),
+			{ readOnly: true },
+		);
+		try {
+			const rows = db
+				.prepare(
+					"SELECT approval,changes,unconfirmed FROM activity WHERE session=?",
+				)
+				.all(id);
+			assert.doesNotMatch(
+				JSON.stringify({ turns, rows }),
+				/Ship this order|private|786501|receipt|hidden|memo/i,
+			);
+		} finally {
+			db.close();
+		}
+		const current = openSession({ ...selection, id });
+		try {
+			assert.deepEqual(current.transcript(), turns);
+			return { id, turn: turns[0], history: current.history() };
+		} finally {
+			current.close();
+		}
+	}
+	return { home, location, last };
+}
+const holdLabel = (order) => ({
+	description: "Hold this order?",
+	details: [`order ${order}`],
+});
+for (const ordinary of [true, false]) {
+	const flags = ordinary ? ["ordinary"] : [];
+	for (const when of ["stop-before", "stop-after"]) {
+		const attempted = when === "stop-after";
+		const confirmed = attempted && !ordinary;
+		const pending = attempted && ordinary;
+		const { home, location, last } = profile(
+			...flags,
+			"titled",
+			"snapshot",
+			"preapproved",
+			when,
+		);
+		for (const format of ["text", "json", "jsonl"]) {
+			const result = spawnSync(
+				process.execPath,
+				[executable, "run", "--host", host, "--format", format],
+				{ ...location, input: "pair" },
+			);
+			assert.ifError(result.error);
+			assert.equal(result.status, 130, result.stderr + result.stdout);
+			assert.doesNotMatch(
+				result.stderr + result.stdout,
+				/private|786501|receipt|hidden|memo|Ship this order|Order held/i,
+			);
+			assert.equal(
+				(result.stderr + result.stdout).includes("Unconfirmed"),
+				pending,
+			);
+			if (format === "text") {
+				assert.equal(result.stdout, "");
+				assert.match(result.stderr, /Stopped/);
+			} else {
+				const records = result.stdout
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+				const final = records.at(-1);
+				assert.equal(final.outcome, "cancelled");
+				assert.equal(final.effects, Number(confirmed));
+				assert.equal(
+					records.filter((item) => item.type === "verified").length,
+					Number(confirmed && format === "jsonl"),
+				);
+				assert.equal(final.message.includes("order 219"), pending);
+			}
+			const { id, turn, history } = last();
+			assert.ok(turn.stopped);
+			assert.deepEqual(history, []);
+			assert.equal(turn.approval, undefined);
+			assert.deepEqual(turn.changes, confirmed ? [holdLabel(219)] : []);
+			assert.deepEqual(turn.unconfirmed, pending ? [holdLabel(219)] : []);
+			assert.equal(existsSync(join(home, `${id}.219.effect`)), attempted);
+			assert.ok(!existsSync(join(home, `${id}.220.effect`)));
+		}
+		assert.equal(readFileSync(join(home, "discoveries"), "utf8"), "xxx");
+		const reopened = startIn(location, host, "resume", last().id);
+		await reopened.see("Stopped.");
+		if (attempted)
+			await reopened.see(
+				confirmed ? "One change was confirmed." : "Unconfirmed",
+			);
+		await reopened.see(idle);
+		const screen = await reopened.leave();
+		assert.equal(screen.includes("order 219"), attempted);
+		assert.equal(screen.includes("One change was confirmed."), confirmed);
+	}
+	const { home, location, last } = profile(
+		...flags,
+		"delay",
+		"titled",
+		"snapshot",
+	);
+	const attempt = startIn(location, host);
+	await attempt.see(idle);
+	await attempt.see("Hold this order?", "notebook\r");
+	await attempt.see("order 218");
+	await attempt.see("> Decline");
+	attempt.send("\x1b[B\r");
+	const receipt = join(home, "late-effect");
+	for (let i = 0; i < 500 && !existsSync(receipt); i++) await delay(10);
+	assert.ok(existsSync(receipt));
+	await attempt.see("Stopped.", "\x03");
+	await attempt.see(ordinary ? "Unconfirmed" : "One change was confirmed.");
+	await attempt.see("order 218");
+	await attempt.see(idle);
+	await attempt.see('Received "next"', "next\r");
+	await attempt.see(idle);
+	const final = await attempt.leave();
+	assert.doesNotMatch(final, /Ship this order|Order held/);
+	const { id, turn, history } = last();
+	assert.deepEqual(turn.changes, ordinary ? [] : [holdLabel(218)]);
+	assert.deepEqual(turn.unconfirmed, ordinary ? [holdLabel(218)] : []);
+	assert.deepEqual(
+		history.map((item) => item.content),
+		["next", 'Received "next"'],
+	);
+	const restore = startIn(location, host, "resume", id);
+	await restore.see(ordinary ? "Unconfirmed" : "One change was confirmed.");
+	await restore.see("order 218");
+	await restore.see('Received "next"');
+	await restore.see(idle);
+	await restore.leave();
 }
 
 writeFileSync(join(project, "delay"), "");
