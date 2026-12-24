@@ -52,7 +52,7 @@ export interface RecoveryOptions extends DispatchOptions {
 export type Confirmation = ToolRequest & { occurred: boolean };
 export interface Reconciliation {
 	selected: ReadonlySet<string>;
-	waiting?: ToolRequest;
+	waiting?: ToolRequest | ToolRequest[];
 	retry?: ToolRequest;
 }
 export interface RecoveryReport extends DispatchReport {
@@ -203,6 +203,11 @@ export function recoverySession(
 	let guard: JournalGuard | undefined;
 	const { journal } = options;
 	const reconcile = mode === "reconcile";
+	const outstanding = scope?.waiting ? [scope.waiting].flat() : [];
+
+	function wasWaiting(request: ToolRequest) {
+		return outstanding.some((prior) => isDeepStrictEqual(prior, request));
+	}
 
 	async function save(next: RecoveryRecord) {
 		const previous = next.revision;
@@ -264,13 +269,12 @@ export function recoverySession(
 		if (saved === undefined) {
 			if (reconcile) {
 				guard?.(journal, offset);
-				const prior = scope?.waiting;
-				if (
-					prior?.runId === runId &&
-					scope?.selected.has(prior.call.id) &&
-					state.pending.some((call) => isDeepStrictEqual(prior.call, call))
-				)
-					unresolved = prior;
+				unresolved = outstanding.find(
+					(prior) =>
+						prior.runId === runId &&
+						scope?.selected.has(prior.call.id) &&
+						state.pending.some((call) => isDeepStrictEqual(prior.call, call)),
+				);
 				return "missing";
 			}
 			if (mode !== "dispatch") return "stale";
@@ -323,13 +327,15 @@ export function recoverySession(
 		}
 		if (scope?.retry) {
 			const { call } = scope.retry;
+			const waiting = wasWaiting(scope.retry);
 			if (scope.retry.runId !== runId || !scope.selected.has(call.id))
 				return "stale";
 			for (;;) {
 				if (
 					!record.entries.some(
 						(entry) =>
-							entry.kind !== "ready" && isDeepStrictEqual(entry.call, call),
+							(waiting || entry.kind !== "ready") &&
+							isDeepStrictEqual(entry.call, call),
 					)
 				)
 					return "stale";
@@ -361,13 +367,17 @@ export function recoverySession(
 		);
 	}
 
-	function release(index: number, reason?: "authorization") {
-		guard?.(journal, record.offset, record, { index, reason });
-		return update(
-			index,
-			{ kind: "ready", call: record.entries[index].call },
-			reason,
-		);
+	async function release(index: number, reason?: "authorization") {
+		const entry = record.entries[index];
+		for (;;) {
+			guard?.(journal, record.offset, record, { index, reason });
+			if (await update(index, { kind: "ready", call: entry.call }, reason))
+				return true;
+			if (!(await advanced())) return false;
+			const current = record.entries[index];
+			if (current.kind === "ready") return true;
+			if (!isDeepStrictEqual(current, entry)) return false;
+		}
 	}
 
 	async function remember(
@@ -410,7 +420,7 @@ export function recoverySession(
 	async function store(
 		index: number,
 		result: ToolResult,
-	): Promise<Halt | undefined> {
+	): Promise<Halt | ToolResult> {
 		const entry = record.entries[index];
 		const saved = { kind: "stored" as const, call: entry.call, result };
 		while (
@@ -422,9 +432,21 @@ export function recoverySession(
 		) {
 			if (entry.kind === "ready" || !(await advanced())) return "stale";
 			const current = record.entries[index];
-			if (isDeepStrictEqual(current, saved)) return;
-			if (!isDeepStrictEqual(current, entry)) return "stale";
+			if (isDeepStrictEqual(current, saved)) return result;
+			if (isDeepStrictEqual(current, entry)) continue;
+			if (current.kind === "ready" || current.kind === "confirmed")
+				return "stale";
+			if (current.kind === "stored") {
+				if (
+					current.result.outcome.kind !== "effect" ||
+					result.outcome.kind !== "effect"
+				)
+					return "stale";
+				if (await verify(current.result)) return current.result;
+				if (!(await verify(result))) return "stale";
+			}
 		}
+		return result;
 	}
 
 	async function accept(
@@ -432,14 +454,12 @@ export function recoverySession(
 		result: ToolResult,
 		attempted: boolean,
 	): Promise<Halt | undefined> {
-		if (!attempted) {
-			const status = await store(index, result);
-			if (status) return status;
-			return recheck(index, result);
-		}
-		if (!(await verify(result)))
+		if (attempted && !(await verify(result)))
 			return (await lost(index, "unexpected")) ? "unexpected" : "stale";
-		return store(index, result);
+		const stored = await store(index, result);
+		if (typeof stored === "string") return stored;
+		if (stored !== result) return "stale";
+		if (!attempted) return recheck(index, result);
 	}
 
 	async function evidence(
@@ -481,8 +501,7 @@ export function recoverySession(
 		)
 			return "stale";
 		const waiting =
-			(entry.kind === "waiting" ||
-				isDeepStrictEqual(scope?.waiting, request)) &&
+			(entry.kind === "waiting" || wasWaiting(request)) &&
 			mode !== "retry" &&
 			!retry;
 		if (
@@ -538,7 +557,7 @@ export function recoverySession(
 					? "unexpected"
 					: "stale";
 			}
-			return (await store(index, result)) ?? result;
+			return await store(index, result);
 		} catch (error) {
 			if (!reconcile && !waiting) await lost(index, "error");
 			throw error;

@@ -633,6 +633,8 @@ async function waitingRetry() {
 async function localSupersession(stage) {
 	const store = assignments();
 	const journal = records((s) => [s.runId, s.offset]);
+	const grants = [];
+	const reservation = stage === "reservation" || stage === "release";
 	const writes = [];
 	const receipts = [];
 	const entered = Promise.withResolvers();
@@ -642,9 +644,24 @@ async function localSupersession(stage) {
 		entered.resolve(signal);
 		await release.promise;
 	};
+	if (reservation) {
+		const commit = journal.commit;
+		journal.commit = async (next, previous) => {
+			const saved = commit(next, previous);
+			if (
+				saved &&
+				next.runId === "notes" &&
+				previous === 1 &&
+				next.entries[0].kind === "started"
+			)
+				await pause(grants[0].signal);
+			return saved;
+		};
+	}
 	const handler = {
 		tool: notebook.tools[0],
 		async authorize({ runId }, signal) {
+			grants.push({ runId, signal });
 			if (runId === "notes" && stage === "permission") await pause(signal);
 			signal.throwIfAborted();
 			return new AbortController().signal;
@@ -665,7 +682,7 @@ async function localSupersession(stage) {
 	const options = {
 		assignmentId: "book",
 		store,
-		applies: () => false,
+		applies: () => reservation,
 		verifyResult: (r) => receipts.some((item) => isDeepStrictEqual(item, r)),
 		recovery: { journal, handlers: () => [handler], read: () => undefined },
 		async *model(turn) {
@@ -682,7 +699,30 @@ async function localSupersession(stage) {
 	const owner = stage === "permission" ? createAssignment(options) : original;
 	const running = owner.dispatcher.dispatch(calls);
 	const signal = await entered.promise;
-	const corrected = await send(owner, replace(calls, "Append Fern instead."));
+	let corrected = await send(owner, replace(calls, "Append Fern instead."));
+	if (reservation) {
+		assert.equal(corrected.kind, "unresolved");
+		assert.deepEqual(corrected.request, { runId: "notes", call: lines[0] });
+		const retry = {
+			...position(corrected),
+			kind: "retryReceipt",
+			request: corrected.request,
+		};
+		if (stage === "release") {
+			corrected = await send(owner, retry);
+			assert.equal(corrected.kind, "unresolved");
+		}
+		release.resolve();
+		assert.equal((await running).status, "cancelled");
+		assert.equal(journal.load("notes", 0).entries[0].kind, "ready");
+		assert.deepEqual(writes, []);
+		corrected = await send(
+			owner,
+			stage === "release" ? { ...position(corrected), kind: "resume" } : retry,
+		);
+		assert.equal(journal.load("notes", 0).userRetries, 1);
+	}
+	assert.equal(corrected.kind, "calls");
 	const report = await owner.dispatcher.dispatch(corrected);
 	assert.equal(report.status, "complete");
 	assert.equal(
@@ -697,6 +737,10 @@ async function localSupersession(stage) {
 	);
 	release.resolve();
 	const stopped = await running;
+	assert.deepEqual(
+		grants.map((grant) => grant.runId),
+		["notes", "replacement"],
+	);
 	assert.deepEqual(writes, stage === "after" ? ["Iris", "Fern"] : ["Fern"]);
 	assert.equal(signal.aborted, true);
 	assert.equal(stopped.status, "cancelled");
@@ -727,6 +771,7 @@ async function correctedNotebook(stage, split = false) {
 			if (line === 2 && stage === "delay") {
 				entered.resolve();
 				await release.promise;
+				if (host.lost) return;
 			}
 			if (line === 2 && stage === "lost") return;
 			return result;
@@ -742,7 +787,10 @@ async function correctedNotebook(stage, split = false) {
 				host.failIris = false;
 				throw new Error("Unavailable verifier");
 			}
-			return ledger.some((item) => isDeepStrictEqual(item, result));
+			return (
+				ledger.some((item) => isDeepStrictEqual(item, result)) ||
+				isDeepStrictEqual(host.alternate, result)
+			);
 		},
 		recovery: {
 			journal,
@@ -822,6 +870,7 @@ async function correctedNotebook(stage, split = false) {
 		assert.deepEqual(batch().entries.at(-1).result, ledger[1]);
 		assert.equal((await owner.retryDelivery(event.runId)).text, event.text);
 		assert.equal(store.load("book").unresolved, undefined);
+		assert.equal(store.load("book").deferred, undefined);
 	}
 	return {
 		options,
@@ -899,14 +948,97 @@ async function interruptedLookup() {
 	assert.deepEqual(f.lookups, ["2"]);
 }
 
+function renewed(result) {
+	return {
+		...result,
+		outcome: {
+			kind: "effect",
+			receipt: { ...result.outcome.receipt, proof: "renewed" },
+		},
+	};
+}
+
+async function competingReceipts(stage) {
+	const f = await correctedNotebook("delay");
+	const prior = f.ledger[1];
+	const fresh = renewed(prior);
+	f.host.lost = stage === "missing";
+	if (stage === "lookup-first") {
+		f.ledger[1] = fresh;
+		f.host.alternate = prior;
+	}
+	f.options.recovery.lookup = async ({ call }) => {
+		f.lookups.push(call.id);
+		if (stage !== "lookup-first") {
+			f.release.resolve();
+			assert.equal((await f.running).status, "stale");
+		}
+		if (stage === "missing") return prior;
+		if (stage === "both") f.host.alternate = fresh;
+		else f.ledger[1] = fresh;
+		return fresh;
+	};
+	const corrected = await f.correct();
+	if (stage === "lookup-first") {
+		f.release.resolve();
+		assert.equal((await f.running).status, "stale");
+	}
+	await f.finished(corrected);
+	assert.deepEqual(f.lookups, ["2"]);
+	assert.deepEqual(f.reads, ["2"]);
+	assert.equal(f.batch().userRetries, 0);
+	assert.deepEqual(
+		f.batch().failures,
+		stage === "missing" ? [{ index: 1, reason: "missing" }] : [],
+	);
+}
+
+async function displacedWait(retry, split) {
+	const f = await correctedNotebook("lost", split);
+	const moss = await f.correct();
+	f.waiting(moss);
+	const iris = f.ledger[0];
+	f.ledger[0] = renewed(iris);
+	const paused = await f.resume();
+	assert.equal(paused.kind, "unresolved");
+	assert.deepEqual(paused.request, { runId: "notes", call: lines[0] });
+	assert.deepEqual(paused.evidence, []);
+	await assert.rejects(f.retry(), /outstanding/);
+	const stream = createAssignment(f.options).run({
+		...position(paused),
+		kind: "resume",
+	});
+	assert.equal((await stream.next()).value.kind, "resumed");
+	await stream.return();
+	await f.suspend();
+	assert.deepEqual(f.store.load("book").deferred, [moss.request]);
+	if (retry) {
+		f.options.recovery.read = ({ call }) =>
+			call.id === "1" ? f.ledger[0] : f.host.saved;
+		f.waiting(
+			await send(createAssignment(f.options), {
+				...position(f.current()),
+				kind: "retryReceipt",
+				request: paused.request,
+			}),
+		);
+	} else {
+		f.ledger[0] = iris;
+		f.waiting(await f.resume());
+	}
+	assert.deepEqual(f.lookups, ["2"]);
+	assert.equal(f.journal.load("notes", 0).userRetries, retry ? 1 : 0);
+	if (split) assert.equal(f.batch().userRetries, 0);
+	f.host.saved = f.ledger[1];
+	await f.finished(await f.resume());
+	assert.deepEqual(f.lookups, ["2"]);
+}
+
 async function renewedReceipt(stage, source, split = false) {
 	const f = await correctedNotebook(stage, split);
 	const original = structuredClone(f.current());
 	const prior = f.ledger[1];
-	const fresh = {
-		...prior,
-		outcome: { kind: "effect", receipt: { line: 2, proof: "renewed" } },
-	};
+	const fresh = renewed(prior);
 	f.ledger[1] = fresh;
 	f.waiting(await f.correct());
 	assert.deepEqual(f.reads, []);
@@ -933,6 +1065,12 @@ if (!process.argv[2]) {
 	await receiptContention(0, true);
 	await receiptContention(3, true);
 	await interruptedLookup();
+	for (const stage of ["missing", "expired", "both", "lookup-first"])
+		await competingReceipts(stage);
+	for (const split of [false, true]) {
+		await displacedWait(false, split);
+		await displacedWait(true, split);
+	}
 	for (const stage of ["stored", "accepted"]) {
 		await renewedReceipt(stage, "read");
 		await renewedReceipt(stage, "lookup");
@@ -942,7 +1080,13 @@ if (!process.argv[2]) {
 	await evidenceFilter("accepted");
 	await evidenceFilter("journal");
 	await waitingRetry();
-	for (const stage of ["permission", "before", "after"])
+	for (const stage of [
+		"permission",
+		"reservation",
+		"release",
+		"before",
+		"after",
+	])
 		await localSupersession(stage);
 	for (const first of ["original", "replacement"]) {
 		await race(first);

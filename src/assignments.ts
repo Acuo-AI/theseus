@@ -26,6 +26,7 @@ export type AssignmentState = {
 	current: RunState;
 	previous: RunState[];
 	unresolved?: ToolRequest;
+	deferred?: ToolRequest[];
 };
 export interface AssignmentStore {
 	load(assignmentId: string): Awaitable<AssignmentState | undefined>;
@@ -69,12 +70,20 @@ function position({ version, runId, revision }: RunState): Position {
 	return { version, runId, revision };
 }
 
+function outstanding(record: AssignmentState) {
+	return record.unresolved === undefined
+		? []
+		: [record.unresolved, ...(record.deferred ?? [])];
+}
+
 function checkRecord(record: AssignmentState, id: string) {
 	if (
 		record.assignmentId !== id ||
 		!Number.isSafeInteger(record.revision) ||
 		record.revision < 1 ||
-		!Array.isArray(record.previous)
+		!Array.isArray(record.previous) ||
+		(record.deferred !== undefined &&
+			(!record.unresolved || !Array.isArray(record.deferred)))
 	)
 		throw new Error("Invalid assignment record");
 	const ids = new Set<string>();
@@ -89,8 +98,7 @@ function checkRecord(record: AssignmentState, id: string) {
 			throw new Error("Invalid assignment attempt");
 		ids.add(run.runId);
 	}
-	const request = record.unresolved;
-	if (request !== undefined) {
+	for (const request of outstanding(record)) {
 		const prior = record.previous.find((run) => run.runId === request.runId);
 		if (
 			(record.current.status !== "suspended" &&
@@ -251,10 +259,10 @@ export function createAssignment(options: AssignmentOptions) {
 	async function collect(
 		saved: AssignmentState,
 		signal: AbortSignal,
-		waiting?: ToolRequest,
 		retry?: ToolRequest,
 	) {
 		const evidence: ToolResult[] = [];
+		const waiting = outstanding(saved);
 		const relevant = async (request: ToolRequest) =>
 			(await applies(structuredClone(request), saved.current.input)) === true;
 		async function reconcile(previous: RunState, selected: Set<string>) {
@@ -332,8 +340,10 @@ export function createAssignment(options: AssignmentOptions) {
 			}
 			if (!pending.length) continue;
 			if (!recovery) {
-				if (waiting?.runId === runId && (await relevant(waiting)))
-					return { evidence, request: waiting };
+				for (const request of waiting) {
+					if (request.runId === runId && (await relevant(request)))
+						return { evidence, request };
+				}
 				continue;
 			}
 			const selected = new Set<string>();
@@ -405,6 +415,7 @@ export function createAssignment(options: AssignmentOptions) {
 		let evidence: ToolResult[] = [];
 		let modelRevision: number;
 		let unresolved = original?.unresolved;
+		let deferred = original?.deferred;
 		const controller = new AbortController();
 		const worker = createHarness({
 			...adapters,
@@ -435,7 +446,7 @@ export function createAssignment(options: AssignmentOptions) {
 							!previous && saved ? [...history, saved.current] : history,
 						...(unresolved &&
 						(next.status === "suspended" || next.status === "running")
-							? { unresolved }
+							? { unresolved, ...(deferred?.length ? { deferred } : {}) }
 							: {}),
 					};
 					if ((await store.commit(structuredClone(state), revision)) !== true)
@@ -483,12 +494,18 @@ export function createAssignment(options: AssignmentOptions) {
 				const checked = await collect(
 					saved,
 					controller.signal,
-					original?.unresolved,
 					command.kind === "retryReceipt" ? command.request : undefined,
 				);
 				evidence = checked.evidence;
+				unresolved = checked.request;
 				if (checked.request) {
-					unresolved = checked.request;
+					deferred = outstanding(saved).filter(
+						(request) =>
+							!isDeepStrictEqual(request, checked.request) &&
+							!evidence.some(({ runId, call }) =>
+								isDeepStrictEqual(request, { runId, call }),
+							),
+					);
 					for await (const paused of worker.run({
 						...position(saved.current),
 						kind: "suspend",
