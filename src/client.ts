@@ -208,22 +208,13 @@ function toolGuard(options: ClientOptions) {
 
 function labelsFor(choices: ToolChoice[], options: ClientOptions) {
 	const { inspect } = toolGuard(options);
-	function safe(value?: string) {
-		if (!value) return;
-		try {
-			const title = toolTitle(value);
-			inspect([value, title]);
-			return title;
-		} catch {
-			return;
-		}
-	}
 	return choices.map((choice, index) => {
+		const description = toolTitle(choice.description, inspect);
 		const title =
-			safe(choice.title) ??
-			safe(choice.description) ??
+			toolTitle(choice.title, inspect) ??
+			description ??
 			`Tool ${index + 1} (name hidden)`;
-		return { ...choice, title };
+		return { ...choice, title, description };
 	});
 }
 
@@ -323,6 +314,11 @@ export async function perform({
 		throw new SetupError(
 			"Restore the original model settings before continuing.",
 		);
+	let labels: ReturnType<typeof toolGuard> | undefined;
+	evidence.inspect = (value) => {
+		labels ??= toolGuard(selected);
+		labels.inspect(value);
+	};
 	let active: Selection | undefined;
 	let check: ((value: unknown) => void) | undefined;
 	let preflight: Preflight | undefined;

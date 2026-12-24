@@ -214,6 +214,48 @@ await recover.see(idle);
 await recover.leave();
 assert.equal(services().length, 3);
 assert.equal(latest().turn.changes.length, 1);
+
+policy("ask");
+write("unsafe-description");
+pipe(4, "needs_approval");
+const protectedHold = latest();
+const safeLabel = { description: "Hold this order?", details: ["order 218"] };
+assert.deepEqual(protectedHold.turn.approval, safeLabel);
+assert.equal(services().length, 3);
+const confirm = terminal("resume", protectedHold.last.id);
+await confirm.see("Hold this order? (order 218)");
+await confirm.see("Enter to continue.");
+await confirm.see("Put order 218 on hold?", "\r");
+await confirm.see("> Allow once", "\x1b[B");
+await confirm.see("Order 218 is on hold.", "\r");
+await confirm.see("One change was confirmed.");
+await confirm.see(idle);
+await confirm.leave();
+assert.equal(services().length, 4);
+assert.deepEqual(latest().turn.changes, [safeLabel]);
+const confirmed = terminal("resume", protectedHold.last.id);
+await confirmed.see("One change was confirmed.");
+await confirmed.see("Hold this order?");
+await confirmed.see(idle);
+await confirmed.leave();
+
+policy("allowed");
+write("ordinary");
+write("stop-after");
+const stopped = pipe(130, "cancelled");
+assert.match(
+	stopped.at(-1).message,
+	/Unconfirmed .*Hold this order\?.*order 218/,
+);
+const unconfirmed = latest();
+assert.deepEqual(unconfirmed.turn.changes, []);
+assert.deepEqual(unconfirmed.turn.unconfirmed, [safeLabel]);
+assert.equal(services().length, 5);
+const attempted = terminal("resume", unconfirmed.last.id);
+await attempted.see("Unconfirmed");
+await attempted.see("order 218");
+await attempted.see(idle);
+await attempted.leave();
 console.log(
 	"Tool visibility, scoped approvals, withdrawal and independent order evidence passed.",
 );

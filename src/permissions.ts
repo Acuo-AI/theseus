@@ -70,6 +70,10 @@ export function createToolAccess({ store, journal, ...policy }: Options) {
 
 export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 	const adapters = new WeakMap<ManagedTool, ReturnType<typeof bind>>();
+	const owners = new Map<
+		string,
+		Pick<ManagedTool, "read" | "lookup" | "verifyResult">
+	>();
 	const denials = new WeakMap<
 		ToolRequest,
 		NonNullable<ManagedTool["onDenied"]>
@@ -78,6 +82,10 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 	function find(name: string) {
 		const matches = tools().filter(({ handler }) => handler.tool.name === name);
 		if (matches.length === 1) return matches[0];
+	}
+
+	function owner(request: ToolRequest) {
+		return owners.get(settings.requestKey(request)) ?? find(request.call.name);
 	}
 
 	function onDenied(request: ToolRequest) {
@@ -114,6 +122,11 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 			onDenied: notify,
 		} = tool;
 		const { authorize, execute } = handler;
+		const receipts = Object.freeze({
+			read: read.bind(tool),
+			lookup: lookup?.bind(tool),
+			verifyResult: verifyResult.bind(tool),
+		});
 		const current = () =>
 			tool.handler === handler &&
 			handler.authorize === authorize &&
@@ -183,7 +196,9 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 					await onDenied(request);
 					return denied(request);
 				}
-				return handler.execute(request, {
+				const key = settings.requestKey(request);
+				if (!owners.has(key)) owners.set(key, receipts);
+				return execute.call(handler, request, {
 					...context,
 					permitted: valid,
 					async recheck() {
@@ -210,16 +225,16 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 	}
 
 	const read: RecoveryOptions["read"] = async (request, signal) => {
-		const receipt = await find(request.call.name)?.read(request, signal);
+		const receipt = await owner(request)?.read(request, signal);
 		return receipt ?? (settings.denied(request) ? denied(request) : undefined);
 	};
 	const lookup: RecoveryOptions["lookup"] = (request, signal) =>
-		find(request.call.name)?.lookup?.(request, signal);
+		owner(request)?.lookup?.(request, signal);
 	const verifyResult: RecoveryOptions["verifyResult"] = (result) =>
 		(result.outcome.kind === "denied" &&
 			settings.denied(result) &&
 			isDeepStrictEqual(result, denied(result))) ||
-		(find(result.call.name)?.verifyResult(result) ?? false);
+		(owner(result)?.verifyResult(result) ?? false);
 
 	return {
 		handlers,

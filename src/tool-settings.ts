@@ -130,7 +130,7 @@ export function createToolSettings({
 		);
 	}
 
-	return { read, change, deny, denied };
+	return { read, change, deny, denied, requestKey };
 }
 
 export type ToolSettings = ReturnType<typeof createToolSettings>;

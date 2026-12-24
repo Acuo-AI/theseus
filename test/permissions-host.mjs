@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { createDispatcher } from "@acuo/theseus/tools";
 import { createHost as orders } from "./orders.mjs";
 
 const record = (event) => appendFileSync("log", `${JSON.stringify(event)}\n`);
@@ -35,14 +36,25 @@ if (import.meta.main) {
 }
 
 export function createHost(options) {
+	let policy;
 	const host = orders({
 		...options,
 		holdAccess: access,
 		manageTools(tools) {
+			if (existsSync("unsafe-description")) {
+				const hold = tools()[1];
+				hold.handler.tool.description = "Hold using private-fixture";
+				hold.handler.tool.schema = {
+					...hold.handler.tool.schema,
+					title: "Hold this order?",
+				};
+				hold.describe = () => "Put order 218 on hold?";
+			}
 			if (existsSync("unsafe-review")) {
 				tools()[1].describe = () => "Put order 218 on hold?\nprivate-fixture";
 			}
-			return options.manageTools(tools);
+			policy = options.manageTools(tools);
+			return policy;
 		},
 	});
 	if (existsSync("labels")) {
@@ -55,7 +67,12 @@ export function createHost(options) {
 			}));
 		};
 	}
-	const { dispatcher, journal } = host;
+	const { journal } = host;
+	if (existsSync("ordinary")) {
+		host.dispatcher = createDispatcher({ store: host.store, ...policy });
+		delete host.journal;
+	}
+	const { dispatcher } = host;
 	const discover = dispatcher.discover;
 	dispatcher.discover = () => {
 		const tools = discover();

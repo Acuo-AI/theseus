@@ -111,7 +111,7 @@ function orders(t: TestContext) {
 			settings: createToolSettings(scope),
 			approve,
 		});
-	const host = (approve?: ApproveTool) => {
+	const host = (approve?: ApproveTool, recoverable = true) => {
 		const options = access(approve);
 		return {
 			store,
@@ -131,7 +131,9 @@ function orders(t: TestContext) {
 						};
 				},
 			}),
-			dispatcher: createRecoverableDispatcher(options),
+			dispatcher: recoverable
+				? createRecoverableDispatcher(options)
+				: createDispatcher(options),
 		};
 	};
 	const resume = async (approve?: ApproveTool) => {
@@ -344,7 +346,88 @@ test("a hold followed by Stop and withdrawal still retains its receipt", async (
 	assert.deepEqual(f.attempts, [218]);
 });
 
+for (const change of ["removed", "replaced", "edited"]) {
+	test(`a late hold retains its receipt when the tool is ${change} before Stop`, async (t) => {
+		const f = orders(t);
+		const stop = new AbortController();
+		const execute = f.hold.handler.execute;
+		f.hold.handler.execute = async (request, context) => {
+			const result = await execute(request, context);
+			if (change === "removed") f.tools.pop();
+			if (change === "replaced")
+				f.tools[0] = { ...f.hold, verifyResult: () => false };
+			if (change === "edited") f.hold.verifyResult = () => false;
+			stop.abort();
+			return result;
+		};
+		f.decisions.push(true);
+		const result = await runHost(f.host(), f.start, { signal: stop.signal });
+		assert.equal(result.kind, "cancelled");
+		assert.deepEqual(f.attempts, [218]);
+		assert.deepEqual(result.report?.results, f.receipts);
+		assert.deepEqual(f.record()?.entries[0], {
+			kind: "stored",
+			call: f.call,
+			result: f.receipts[0],
+		});
+	});
+}
+
+for (const lookup of [false, true]) {
+	test(`a lost reply uses the original ${lookup ? "lookup" : "reader"} and verifier after a tool change`, async (t) => {
+		const f = orders(t);
+		const execute = f.hold.handler.execute;
+		const read = f.hold.read;
+		const seen: string[] = [];
+		f.hold.read = (request, signal) => {
+			seen.push("read");
+			if (!lookup) return read(request, signal);
+		};
+		f.hold.lookup = (request, signal) => {
+			seen.push("lookup");
+			return read(request, signal);
+		};
+		f.hold.handler.execute = async (request, context) => {
+			await execute(request, context);
+			f.hold.read = f.hold.lookup = () => undefined;
+			f.hold.verifyResult = () => false;
+		};
+		f.decisions.push(true);
+		const host = f.host();
+		const result = await runHost(host, f.start);
+		assert.equal(result.kind, "pending");
+		assert.equal(result.report.status, "missing");
+		const retry = await host.dispatcher.dispatch(result.event);
+		assert.equal(retry.status, "complete");
+		assert.deepEqual(retry.results, f.receipts);
+		assert.deepEqual(seen, lookup ? ["read", "lookup"] : ["read"]);
+		assert.deepEqual(f.attempts, [218]);
+	});
+}
+
 for (const recoverable of [false, true]) {
+	test(`a replacement verifier cannot invent a hold with recovery ${recoverable ? "on" : "off"}`, async (t) => {
+		const f = orders(t);
+		f.hold.handler.execute = (request) => {
+			f.tools[0] = { ...f.hold, verifyResult: () => true };
+			return {
+				...request,
+				outcome: { kind: "effect", receipt: { order: 218 } },
+			};
+		};
+		f.decisions.push(true);
+		const run = runHost(f.host(undefined, recoverable), f.start);
+		if (recoverable) {
+			const result = await run;
+			assert.equal(result.kind, "pending");
+			assert.equal(result.report.status, "unexpected");
+			assert.equal(f.record()?.entries[0].kind, "uncertain");
+		} else await assert.rejects(run, /Host could not verify the result/);
+		assert.deepEqual(f.attempts, []);
+		assert.deepEqual(f.receipts, []);
+		assert.deepEqual(f.state()?.results, []);
+	});
+
 	test(`denial observers see only blocked dispatches with recovery ${recoverable ? "on" : "off"}`, async (t) => {
 		for (const mode of [
 			"declined",
