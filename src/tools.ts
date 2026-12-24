@@ -63,6 +63,7 @@ export type DispatchTrace = {
 export interface DispatchOptions {
 	store: Pick<Store, "load">;
 	handlers(): readonly ToolHandler[];
+	onDenied?(request: ToolRequest): Awaitable<void>;
 	trace?(event: DispatchTrace): void;
 }
 
@@ -226,7 +227,7 @@ function interrupted(
 }
 
 function dispatcher(
-	{ store, handlers, trace }: DispatchOptions,
+	{ store, handlers, trace, onDenied }: DispatchOptions,
 	recovery?: ReturnType<typeof recoverySession>,
 ) {
 	type Batch = { revision: number; first?: string };
@@ -372,6 +373,7 @@ function dispatcher(
 				}
 				let result: ToolResult;
 				if (!handler || !grant || !authorized) {
+					if (onDenied) await onDenied(request);
 					result = {
 						...request,
 						outcome: { kind: "denied", reason: "Permission denied" },
