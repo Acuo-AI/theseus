@@ -1,0 +1,549 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { createHarness, protocolVersion } from "@acuo/theseus";
+import { createDshEngine } from "@acuo/theseus/dsh";
+import { createDispatcher } from "@acuo/theseus/tools";
+import { isDeepStrictEqual } from "node:util";
+import { service } from "./selection-host.mjs";
+
+const tool = (name, description, ...fields) => ({
+	name,
+	description,
+	schema: {
+		type: "object",
+		properties: Object.fromEntries(
+			fields.map((field) => [field, { type: "string" }]),
+		),
+		required: fields,
+		additionalProperties: false,
+	},
+});
+const read = tool(
+	"observe",
+	"Read one fact about one light.",
+	"target",
+	"fact",
+);
+const members = tool("members", "List lights in one room.", "room");
+const search = tool("search", "Look up a topic now.", "query");
+const research = tool(
+	"research",
+	"Submit the complete task for background research.",
+	"task",
+);
+const append = tool("append", "Append a note.", "text");
+const task =
+	"Compare Hubble and Webb for dusty star-forming regions in the background. Under 450 words, citing NASA and ESA. No file.";
+
+function describe(results) {
+	return results
+		.filter(({ call }) => call.name === read.name)
+		.map(({ call, outcome }) => {
+			const state =
+				outcome.kind === "value"
+					? outcome.value
+						? "on"
+						: "off"
+					: outcome.kind;
+			return `${call.arguments.target} is ${state}.`;
+		})
+		.join(" ");
+}
+
+async function connect(remote) {
+	const handle = service();
+	if (!remote)
+		return {
+			send: async (message) =>
+				structuredClone(handle(structuredClone(message))),
+			close() {},
+		};
+	const child = fork(new URL("./selection-host.mjs", import.meta.url));
+	const exit = once(child, "exit");
+	return {
+		async send(message) {
+			const response = once(child, "message");
+			child.send(message);
+			return (await response)[0];
+		},
+		async close() {
+			child.disconnect();
+			assert.equal((await exit)[0], 0);
+		},
+	};
+}
+
+export async function replay(engine, remote, select) {
+	const { send, close } = await connect(remote);
+	const history = [];
+	const sequences = [];
+	const hostCalls = [];
+	const returned = [];
+	const proposals = [];
+	const accepted = [];
+	let serial = 0;
+	const operation = ({ name, arguments: args }) => ({ name, arguments: args });
+	async function ask(input, settings = {}) {
+		await send({ kind: "configure", ...settings });
+		const runId = String(++serial);
+		const priorMembers = history.findLast(
+			({ result }) =>
+				result.call.name === members.name && result.outcome.kind === "value",
+		);
+		const known = priorMembers?.result.outcome.value;
+		const firstProposal = proposals.length;
+		let saved;
+		const store = {
+			load: () => saved,
+			commit(next, previous) {
+				assert.equal(saved?.revision ?? 0, previous);
+				saved = next;
+				return true;
+			},
+		};
+		const available = [
+			members,
+			append,
+			read,
+			search,
+			...(settings.unavailable ? [] : [research]),
+		];
+		if (remote) available.reverse();
+		const grants = new Map();
+		const handlers = available.map((tool) => ({
+			tool,
+			async authorize(request) {
+				const grant = new AbortController();
+				const allowed = await send({ kind: "permission" });
+				if (settings.revoke) {
+					await send({ kind: "configure", access: false });
+					grant.abort();
+				}
+				grants.set(request.call.id, allowed && !grant.signal.aborted);
+				return allowed ? grant.signal : false;
+			},
+			async execute(request, { signal }) {
+				signal.throwIfAborted();
+				hostCalls.push(request);
+				const result = await send({ kind: "execute", request });
+				returned.push(result);
+				return result;
+			},
+		}));
+		const dispatcher = createDispatcher({ store, handlers: () => handlers });
+		const handed = [];
+		let id = 0;
+		let repeated = false;
+		async function* model({ input, tools, results, instructions }) {
+			function call(description, args) {
+				const name = tools.find(
+					(tool) => tool.description === description,
+				).name;
+				return { id: `call-${++id}`, name, arguments: args };
+			}
+			const discover = () => call(members.description, { room: "kitchen" });
+			function observe(target, reordered = false) {
+				return call(
+					read.description,
+					reordered ? { fact: "power", target } : { target, fact: "power" },
+				);
+			}
+			const askFor = (...calls) => {
+				proposals.push(...calls);
+				return { kind: "calls", calls };
+			};
+			const answer = (text) => ({ kind: "candidate", text });
+			const latest = results.at(-1);
+			if (input.includes("in the background")) {
+				yield latest
+					? answer("Inline report.")
+					: askFor(call(search.description, { query: input }));
+			} else if (input.includes("twice")) {
+				const write = () => call(append.description, { text: "Iris" });
+				yield latest ? answer("Added twice.") : askFor(write(), write());
+			} else if (input.includes("lights")) {
+				if (!input.includes("kitchen"))
+					yield answer("The kitchen or the study?");
+				else if (instructions.startsWith("Kitchen lights ") && !repeated) {
+					const targets = JSON.parse(
+						instructions.slice("Kitchen lights ".length),
+					);
+					if (latest) repeated = true;
+					yield askFor(discover(), ...targets.map((target) => observe(target)));
+				} else if (!latest) yield askFor(discover());
+				else if (latest.call.name === members.name) {
+					const targets = latest.outcome.value;
+					yield askFor(
+						...targets.map((target) => observe(target)),
+						observe(targets[0], true),
+					);
+				} else yield answer(describe(results));
+			} else {
+				const target = input.includes("island") ? "island" : "range";
+				if (!latest)
+					yield askFor(discover(), observe(target), observe(target, true));
+				else if (!repeated && latest.outcome.kind !== "denied") {
+					repeated = true;
+					yield askFor(observe(target, true));
+				} else yield answer(describe([latest]));
+			}
+		}
+		const choose = ({ input }) =>
+			input.includes("in the background")
+				? { kind: "background", tool: research, argument: "task" }
+				: {
+						kind: "reads",
+						reads: [read],
+						discovery: [members],
+						resolved: Boolean(known) || !input.includes("lights"),
+						previous: history,
+						refresh: settings.refresh,
+						async current(result) {
+							if (!(await send({ kind: "current", result }))) return false;
+							return new AbortController().signal;
+						},
+						answer: describe,
+					};
+		const adapters = {
+			store,
+			engine,
+			model,
+			verifyResult(result) {
+				if (result.outcome.kind === "denied")
+					return grants.get(result.call.id) === false;
+				return send({ kind: "verify", result });
+			},
+		};
+		const harness = createHarness(select ? select(adapters, choose) : adapters);
+		let command = {
+			version: protocolVersion,
+			kind: "start",
+			runId,
+			input,
+			instructions:
+				known && input.includes("kitchen")
+					? `Kitchen lights ${JSON.stringify(known)}`
+					: "The kitchen and study have lights.",
+			tools: dispatcher.discover(),
+		};
+		const start = hostCalls.length;
+		for (;;) {
+			const events = await Array.fromAsync(harness.run(command));
+			for (const event of events)
+				if (event.kind === "accepted") accepted.push(...event.results);
+			const event = events.at(-1);
+			if (event.kind === "candidate") {
+				assert.deepEqual(
+					saved.results.map(({ call }) => call),
+					handed,
+				);
+				assert.deepEqual(
+					accepted.filter((r) => r.runId === runId),
+					saved.results,
+				);
+				for (const result of saved.results)
+					history.push({
+						result,
+						tool: available.find((tool) => tool.name === result.call.name),
+					});
+				const attempted = hostCalls.slice(start);
+				const offered = proposals.slice(firstProposal);
+				for (const call of handed) {
+					if (call.name !== research.name)
+						assert.ok(
+							offered.some((original) => isDeepStrictEqual(original, call)),
+						);
+				}
+				sequences.push({
+					handoff: handed.map(operation),
+					attempts: attempted.map(({ call }) => operation(call)),
+					answer: event.text,
+				});
+				return event.text;
+			}
+			assert.equal(event.kind, "calls");
+			handed.push(...event.calls);
+			const { status, results } = await dispatcher.dispatch(event);
+			assert.equal(status, "complete");
+			assert.deepEqual(
+				results.map(({ call }) => call),
+				event.calls,
+			);
+			command = {
+				kind: "results",
+				version: event.version,
+				runId,
+				revision: event.revision,
+				results,
+			};
+		}
+	}
+	try {
+		assert.equal(await ask("Is the range light on?"), "range is on.");
+		assert.equal(await ask("And the range light?"), "range is on.");
+		assert.equal(await ask("Is the island light on?"), "island is off.");
+		assert.equal(
+			await ask("Refresh the range light.", {
+				refresh: true,
+				values: { range: false },
+			}),
+			"range is off.",
+		);
+		assert.equal(
+			await ask("Is the range light on?", {
+				expire: "range",
+				values: { range: true },
+			}),
+			"range is on.",
+		);
+		assert.equal(
+			await ask("Is the range light on?", { access: false }),
+			"range is denied.",
+		);
+		assert.equal(
+			await ask("Is the range light on?", { revoke: true, expire: "range" }),
+			"range is denied.",
+		);
+		assert.equal(
+			await ask("Is the range light on?", { fail: true }),
+			"range is on.",
+		);
+		assert.equal(await ask("Are the lights on?"), "The kitchen or the study?");
+		history.length = 0;
+		const kitchen = await ask("Are the kitchen lights on?");
+		assert.equal(
+			kitchen,
+			select
+				? "range is on. island is off."
+				: "range is on. island is off. range is on.",
+		);
+		const mixed = await ask("Are the kitchen lights on?", {
+			expire: "island",
+			values: { island: true },
+		});
+		assert.equal(
+			mixed,
+			select
+				? "range is on. island is on."
+				: "range is on. island is on. range is on. island is on.",
+		);
+		for (const settings of [
+			{},
+			{ declined: true },
+			{ access: false },
+			{ unavailable: true },
+		]) {
+			const text = await ask(task, settings);
+			if (select)
+				assert.equal(
+					text,
+					Object.keys(settings).length
+						? "I couldn’t start background research."
+						: "I submitted the request for background research.",
+				);
+			else assert.equal(text, "Inline report.");
+		}
+		const beforeNotes = await send({ kind: "log" });
+		assert.deepEqual(beforeNotes.writes, []);
+		assert.deepEqual(beforeNotes.assignments, select ? [task] : []);
+		assert.equal(await ask("Append Iris twice."), "Added twice.");
+		const log = await send({ kind: "log" });
+		assert.deepEqual(log.writes, ["Iris", "Iris"]);
+		assert.deepEqual(log.attempts, hostCalls);
+		assert.deepEqual(log.records, returned);
+		assert.deepEqual(
+			accepted.filter((result) => result.outcome.kind !== "denied"),
+			returned,
+		);
+		assert.equal(
+			log.attempts.filter(
+				({ call }) =>
+					call.arguments.target === "desk" || call.arguments.target === "shelf",
+			).length,
+			0,
+		);
+		return { sequences, proposals };
+	} finally {
+		await close();
+	}
+}
+
+function checkCalls({ sequences, proposals }, selected) {
+	const observe = (target) => ({
+		name: "observe",
+		arguments: { target, fact: "power" },
+	});
+	const membership = { name: "members", arguments: { room: "kitchen" } };
+	const range = observe("range");
+	const island = observe("island");
+	const assignment = { name: "research", arguments: { task } };
+	const inline = { name: "search", arguments: { query: task } };
+	const note = { name: "append", arguments: { text: "Iris" } };
+	const noisy = (read) => [membership, read, read, read];
+	const direct = (read) => (selected ? [read] : noisy(read));
+	const denied = selected ? [range] : [membership, range, range];
+	const taskCall = selected ? assignment : inline;
+	const expected = [
+		direct(range),
+		selected ? [] : noisy(range),
+		direct(island),
+		direct(range),
+		direct(range),
+		denied,
+		denied,
+		selected ? [range, range] : noisy(range),
+		[],
+		selected ? [membership, range, island] : [membership, range, island, range],
+		selected
+			? [island]
+			: [membership, range, island, membership, range, island],
+		[taskCall],
+		[taskCall],
+		[taskCall],
+		selected ? [] : [inline],
+		[note, note],
+	];
+	assert.deepEqual(
+		sequences.map(({ handoff }) => handoff),
+		expected,
+	);
+	assert.deepEqual(
+		sequences.map(({ attempts }) => attempts),
+		expected.map((batch, i) => ([5, 6, 13].includes(i) ? [] : batch)),
+	);
+	assert.deepEqual(
+		proposals
+			.slice(0, 4)
+			.map(({ name, arguments: args }) => ({ name, arguments: args })),
+		noisy(range),
+	);
+	assert.equal(new Set(proposals.slice(0, 4).map(({ id }) => id)).size, 4);
+	assert.notDeepEqual(
+		Object.keys(proposals[1].arguments),
+		Object.keys(proposals[2].arguments),
+	);
+}
+
+async function checkSelection(select, engine) {
+	const observation = {
+		id: "first",
+		name: read.name,
+		arguments: { target: "counter", fact: "power" },
+	};
+	const repeat = { ...observation, id: "second" };
+	const result = {
+		runId: "previous",
+		call: observation,
+		outcome: { kind: "value", value: true },
+	};
+	const value = { tool: read, result };
+	const grant = new AbortController();
+	const write = { id: "write", name: append.name, arguments: { text: "Iris" } };
+	async function propose(calls, overrides = {}) {
+		let state;
+		const adapters = {
+			engine,
+			store: {
+				load: () => state,
+				commit(next) {
+					state = next;
+					return true;
+				},
+			},
+			verifyResult: () => false,
+			async *model() {
+				yield { kind: "calls", calls };
+			},
+		};
+		const harness = createHarness(
+			select(adapters, () => ({
+				kind: "reads",
+				reads: [read],
+				discovery: [members],
+				resolved: true,
+				previous: [value],
+				current: () => grant.signal,
+				answer: describe,
+				...overrides,
+			})),
+		);
+		const events = await Array.fromAsync(
+			harness.run({
+				version: protocolVersion,
+				kind: "start",
+				runId: "followup",
+				input: "Check the counter.",
+				instructions: "",
+				tools: [read, members, append],
+			}),
+		);
+		assert.deepEqual(state.results, []);
+		return events.at(-1);
+	}
+	await assert.rejects(propose([repeat, repeat]));
+	await assert.rejects(
+		propose([
+			write,
+			repeat,
+			{ id: "malformed", name: members.name, arguments: { room: 1 } },
+		]),
+	);
+	const different = {
+		...repeat,
+		arguments: { target: "counter", fact: "brightness" },
+	};
+	assert.deepEqual((await propose([different])).calls, [different]);
+	const changed = { ...read, description: "A replacement sensor." };
+	assert.deepEqual(
+		(await propose([repeat], { previous: [{ tool: changed, result }] })).calls,
+		[repeat],
+	);
+	for (const kind of ["denied", "failed", "effect"]) {
+		const outcome =
+			kind === "effect"
+				? { kind, receipt: { position: 1 } }
+				: { kind, reason: "Unavailable" };
+		const previous = [value, { tool: read, result: { ...result, outcome } }];
+		assert.deepEqual((await propose([repeat], { previous })).calls, [repeat]);
+	}
+	assert.deepEqual(
+		(await propose([observation, write, repeat], { previous: [] })).calls,
+		[observation, write, repeat],
+	);
+	assert.deepEqual(
+		(await propose([observation, repeat], { reads: [] })).calls,
+		[observation, repeat],
+	);
+	const revoked = await propose([repeat], {
+		answer(_, signal) {
+			grant.abort();
+			signal.throwIfAborted();
+		},
+	});
+	assert.deepEqual(revoked.calls, [repeat]);
+}
+
+if (import.meta.main) {
+	const { selectTools } = await import("@acuo/theseus/selection");
+	const dsh = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
+	for (const engine of [undefined, dsh])
+		await checkSelection(selectTools, engine);
+	for (const select of [undefined, selectTools]) {
+		const result = await replay(undefined, false, select);
+		checkCalls(result, Boolean(select));
+		for (const [engine, remote] of [
+			[undefined, true],
+			[dsh, false],
+			[dsh, true],
+		])
+			assert.deepEqual(await replay(engine, remote, select), result);
+		console.log(
+			select ? "With selection" : "Without selection",
+			result.proposals.length,
+			"tool calls proposed",
+			result.sequences.flatMap(({ attempts }) => attempts).length,
+			"attempts",
+		);
+	}
+}

@@ -151,6 +151,41 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 
 For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. If you suspend during authorization, wait for the dispatcher to settle. Pass the new `resumed` event for fresh authorization only after checking the pending calls haven't run.
 
+### Choose which tools to run
+
+Wrap the harness adapters in `selectTools` to resolve repeated reads before the default engine or DSH saves calls. Keep passing `dispatcher.discover()` as the start command's tools. The host chooses a policy for the current request. Return `undefined` for ordinary dispatch.
+
+```js
+import { createHarness } from "@acuo/theseus";
+import { selectTools } from "@acuo/theseus/selection";
+
+const harness = createHarness(selectTools(adapters, request => {
+  const task = tasks.get(request.runId);
+  if (task.backgroundResearch) {
+    return { kind: "background", tool: research.tool, argument: "task" };
+  }
+  if (!task.checkState) return;
+  return {
+    kind: "reads",
+    reads: [reader.tool],
+    discovery: [directory.tool],
+    resolved: task.targetsKnown,
+    previous: task.observations,
+    refresh: task.refresh,
+    current: (result, signal) => task.checkAccessAndFreshness(result, signal),
+    answer: (results, signal) => task.describe(results, signal),
+  };
+}));
+```
+
+Use the complete tool definitions from the host. Include a tool in `reads` only when matching proposals for this question describe one observation. Leave it out when the user asks for separate samples. Mark `resolved` when the targets are known and the proposed direct reads make the listed discovery calls unnecessary. Ask for clarification if more than one target fits. The model still chooses the arguments. Theseus validates the full proposal, keeps the first equivalent read and preserves separate operations in order.
+
+For a follow-up, supply earlier verified `{ tool, result }` pairs in `previous`, oldest first. Keep them scoped to this conversation. A refresh ignores earlier runs. Matching checks the tool definition and all arguments, including the target and requested facts. Object key order and call IDs can differ. Only a matching value can be reused. A later failure or denial takes precedence over an earlier value.
+
+Have `current` check the independent record, current definition, permission and freshness for this request. Return `false` to request a fresh read or a live `AbortSignal` to allow reuse. Abort the signal if access or freshness changes. When all proposed reads are covered, `answer` gets the verified observations in request order. When coverage is partial, dispatch only the missing calls. The model can propose the full set again to combine the new observations with earlier ones. Only dispatched calls receive new results.
+
+Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
+
 ### Recover interrupted work
 
 Use `createRecoverableDispatcher` from the first handoff if a worker might exit between a write and its reply. Keep the run, recovery journal and host receipts across restarts. The [example](examples/recovery.mjs) uses maps to show the handoff in one process. The [restart test](test/restart.mjs) replaces the process and reloads the records from disk.

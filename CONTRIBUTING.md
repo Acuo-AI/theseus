@@ -29,6 +29,12 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## Tool selection
+
+Run `mise run test` to replay [the installed selection cases](test/selection.mjs) with and without selection. Both engines use the same local and separate-process [service](test/selection-host.mjs). The service records attempts, assignments and writes independently. Reversing tool order and reordering argument keys must preserve the result.
+
+Compare the model's proposals with the calls the harness saved. Then compare the calls with service attempts and the ordered results accepted by the harness. A denial is an accepted result with no execution. A failed sensor read needs a new observation. Check that a repeated question can use a current value, a changed or expired value requires a read and a revoked grant cannot supply an answer. A background handoff needs the full assignment and a verified receipt. An inline search supplies neither.
+
 ## Recovery changes
 
 Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests cover permission changes, stale evidence, Stop and concurrent delivery. `mise run test` also runs [the restart cases](test/restart.mjs) through the installed package with the DSH engine. The fixture uses one writer per file and exits at specific handoffs. Production journal implementations need atomic durable writes. The real process exits cover a local handler and a separate host.
