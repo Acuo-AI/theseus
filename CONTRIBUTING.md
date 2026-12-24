@@ -47,6 +47,14 @@ Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio
 
 Cover an unavailable tool, a changed definition, denied access, tool and protocol errors, a mismatched reply, a disconnect and cancellation. Check that the server exits. Keep the server SDK in development dependencies and update the tested versions in the README when either SDK changes. This test exercises the connection and makes no benchmark claim.
 
+## Trace a read
+
+Run `mise run test` to replay two light questions against the installed package. To compare revisions, run `mise run preview` on each revision, copy the same [read fixture](test/reads.mjs) into each printed directory, then run `npm ci --ignore-scripts` and `node reads.mjs` there. Compare matching engine and model rows. The remote model is a scripted child process. No network or devices are involved.
+
+Each row reports the requests in order, reads per question and four simulated times in milliseconds. From a start of zero these are the last necessary tool reply, acceptance after verification, time from that reply to the first complete answer and total time. A model request costs 7, a read costs 11 and verification costs 2. Progress chunks add no requests. The test independently adds 50 to a read, verification, model response or pause in consumption. A pause delays the answer without using more model requests. These values test the accounting. They do not estimate real model latency.
+
+Selection chooses a read. A missing fact can require another lookup. Summary requests compact the context and an explicit correction checks a contradictory draft with the same evidence. The service records requests separately from the consumer. Compare those counts and the answer checks before attributing a change to the engine.
+
 ## Engine changes
 
 Run `mise exec -- node examples/dsh.mjs` after building. The [engine tests](test/dsh.test.ts) check requests, tool order, interruption, error paths and summary behavior against scripted conversations from the [original runtime](THIRD-PARTY-NOTICES.md). The [installed comparison](test/engine.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
