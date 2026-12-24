@@ -130,7 +130,7 @@ function compatible(record: RecoveryRecord, state: RunState, matches: Check) {
 
 export function recoverySession(
 	options: RecoveryOptions,
-	mode: "dispatch" | "retry" | Confirmation,
+	mode: "dispatch" | "retry" | "reconcile" | Confirmation,
 	copy: Copy,
 	matches: Check,
 ) {
@@ -138,6 +138,7 @@ export function recoverySession(
 	let runRevision: number;
 	let unresolved: ToolRequest | undefined;
 	const { journal } = options;
+	const reconcile = mode === "reconcile";
 
 	async function save(next: RecoveryRecord) {
 		const previous = next.revision;
@@ -171,6 +172,7 @@ export function recoverySession(
 		const stopped = await current();
 		if (stopped) return stopped;
 		if (saved === undefined) {
+			if (reconcile) return "missing";
 			if (mode !== "dispatch") return "stale";
 			if (
 				!(await save({
@@ -317,7 +319,8 @@ export function recoverySession(
 		current: Status,
 	): Promise<ToolResult | Halt | undefined> {
 		const entry = record.entries[index];
-		if (entry.kind === "ready") return mode === "retry" ? "missing" : undefined;
+		if (entry.kind === "ready")
+			return mode === "dispatch" ? undefined : "missing";
 		if (entry.kind === "stored")
 			return (await recheck(index, entry.result)) ?? entry.result;
 		if (entry.kind === "confirmed") {
@@ -330,14 +333,18 @@ export function recoverySession(
 			};
 			return (await recheck(index, result)) ?? result;
 		}
-		if (entry.kind === "started" && entry.runRevision === runRevision)
+		if (
+			!reconcile &&
+			entry.kind === "started" &&
+			entry.runRevision === runRevision
+		)
 			return "stale";
 		const waiting = entry.kind === "waiting" && mode !== "retry";
-		if (waiting && entry.runRevision === runRevision) {
+		if (!reconcile && waiting && entry.runRevision === runRevision) {
 			unresolved = request;
 			return "missing";
 		}
-		if (!waiting && !(await claim(index))) return "stale";
+		if (!reconcile && !waiting && !(await claim(index))) return "stale";
 		try {
 			const before = await current();
 			if (before) return before;
@@ -349,6 +356,7 @@ export function recoverySession(
 			}
 			if (receipt === undefined) {
 				if (
+					!reconcile &&
 					!(await update(
 						index,
 						{ kind: "waiting", call: entry.call, runRevision },
@@ -361,13 +369,13 @@ export function recoverySession(
 			}
 			const result = copy(receipt);
 			if (!result || !matches(result, request) || !(await verify(result))) {
-				return waiting || (await lost(index, "unexpected"))
+				return reconcile || waiting || (await lost(index, "unexpected"))
 					? "unexpected"
 					: "stale";
 			}
 			return (await store(index, result)) ?? result;
 		} catch (error) {
-			if (!waiting) await lost(index, "error");
+			if (!reconcile && !waiting) await lost(index, "error");
 			throw error;
 		}
 	}

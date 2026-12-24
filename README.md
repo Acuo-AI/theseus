@@ -104,6 +104,42 @@ Every command, event and saved run carries `version` and `runId`. Choose a fresh
 
 A candidate ends generation. The caller decides what to display and checks claims against the actual results. A model saying it changed something supplies no evidence of a change.
 
+### Correct an assignment or start another
+
+Use `createAssignment` when a user can change a request while a worker is busy. Give each assignment its own ID. Start each attempt with a fresh run ID across the store and journal. The host decides whether a follow-up replaces the current request or starts separate work.
+
+```js
+import { createAssignment } from "@acuo/theseus/assignments";
+
+const options = { store, model, verifyResult, applies, recovery };
+const guide = createAssignment({ ...options, assignmentId: "guide" });
+const extra = createAssignment({ ...options, assignmentId: "second-guide" });
+const start = {
+  version: 1, runId: "beginners", kind: "start",
+  input: "Write a 200-word hiking guide for beginners.",
+  instructions: "Use verified trail facts.", tools,
+};
+const original = guide.run(start);
+await original.next();
+const { runId, revision } = (await store.load("guide")).current;
+```
+
+| User intent | Operation |
+| --- | --- |
+| Change the audience and keep the topic and length | Iterate `guide.run({ version: 1, runId, revision, kind: "correct", nextRunId: "experienced", input: "Write it for experienced hikers instead." })`. |
+| Keep both guides | Iterate `extra.run({ ...start, runId: "another", input: "Also write a 200-word hiking guide for experienced hikers." })`. |
+| Retrieve the corrected answer after a lost reply | Call `await guide.retryDelivery("experienced")`. It reads the saved answer without running the model or tools. |
+
+The assignment store loads by assignment ID. Its `commit(state, previousRevision)` must atomically compare the **assignment** revision and save the entire record, including `current` and `previous`. Zero means create. Each attempt remains a protocol 1 run with its own revision for run commands. A correction saves the previous attempt and the new input together before generation. It keeps the request and appends the correction with precedence over earlier wording. The new attempt starts with a fresh engine session.
+
+Check `await guide.isCurrent(event)` before showing progress, asking permission or delivering a result. An older worker can return `superseded`. Discard that answer and retain its receipts. A delivery retry returns `saved` with the original answer and position, `superseded` for an older attempt or `undefined` while there's no answer. The host owns actual delivery. Use the assignment ID, run ID and answer revision to recognize a repeated delivery.
+
+Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks the evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt.
+
+For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Its `reconcile` path checks previously attempted operations without executing untouched calls or counting a user retry. A changed operation needs its own grant. If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. Save a late receipt under **the original operation**. Resume the suspended replacement to check it again. A user confirmation remains a user-supplied value and cannot establish a line number.
+
+Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
+
 ### Tools and ownership
 
 Supply the tools the model may request, each with a name, description and argument schema. A call has a unique `id`, a `name` and an `arguments` object. If you handle calls manually, validate each argument object against its schema and check current permission at execution time, including after a restart. Only the caller can authorize an operation. It retains the receipts for any effects.

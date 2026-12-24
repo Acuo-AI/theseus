@@ -1,0 +1,604 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { protocolVersion as version } from "@acuo/theseus";
+import { createAssignment } from "@acuo/theseus/assignments";
+import { createDshEngine } from "@acuo/theseus/dsh";
+import { load, save } from "./recovery-host.mjs";
+
+const guide = {
+	version,
+	runId: "beginners",
+	kind: "start",
+	input: "Write a 200-word hiking guide for beginners.",
+	instructions: "Use verified trail facts.",
+	tools: [{ name: "trail", description: "Check the trail", schema: {} }],
+};
+const correction = "Write it for experienced hikers instead.";
+const extra = "Also write a guide for experienced hikers.";
+const fact = {
+	runId: guide.runId,
+	call: { id: "map", name: "trail", arguments: {} },
+	outcome: { kind: "value", value: "The ridge trail is 7 km." },
+};
+const draft = "The beginners' guide";
+const answer = "The experienced hikers' guide";
+const dsh = () => createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
+const position = ({ runId, revision }) => ({ version, runId, revision });
+const send = async (owner, command) =>
+	(await Array.fromAsync(owner.run(command))).at(-1);
+const replace = (state, input = correction) => ({
+	...position(state),
+	kind: "correct",
+	input,
+	nextRunId: "replacement",
+});
+
+function records(key) {
+	const data = new Map();
+	return {
+		load: (...args) => structuredClone(data.get(JSON.stringify(args))),
+		commit(next, previous) {
+			const id = JSON.stringify(key(next));
+			if ((data.get(id)?.revision ?? 0) !== previous) return false;
+			data.set(id, structuredClone(next));
+			return true;
+		},
+	};
+}
+const assignments = () => records((s) => [s.assignmentId]);
+
+async function competingCommits() {
+	const store = assignments();
+	const commit = store.commit;
+	const ready = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const answers = [];
+	store.commit = async (next, previous) => {
+		if (next.current.candidate === draft) {
+			ready.resolve();
+			await release.promise;
+		}
+		const won = commit(next, previous);
+		if (won && next.current.candidate) answers.push(next.current.candidate);
+		return won;
+	};
+	const options = {
+		assignmentId: "hike",
+		store,
+		verifyResult: () => false,
+		applies: () => false,
+		async *model(turn) {
+			yield {
+				kind: "candidate",
+				text: turn.runId === guide.runId ? draft : answer,
+			};
+		},
+	};
+	const first = send(createAssignment(options), guide);
+	await ready.promise;
+	const owner = createAssignment(options);
+	const command = replace(store.load("hike").current);
+	const corrected = await send(owner, command);
+	assert.equal(corrected.text, answer);
+	release.resolve();
+	assert.equal((await first).kind, "superseded");
+	assert.equal((await send(owner, command)).kind, "superseded");
+	assert.deepEqual(answers, [answer]);
+	assert.equal(await owner.isCurrent(corrected), true);
+	await assert.rejects(
+		send(owner, { ...replace(corrected), nextRunId: guide.runId }),
+	);
+	await assert.rejects(
+		send(owner, { ...replace(corrected), assignmentId: "other" }),
+	);
+}
+
+async function evidenceFilter() {
+	const store = assignments();
+	const irrelevant = { ...fact, call: { ...fact.call, id: "gear" } };
+	const expired = { ...fact, call: { ...fact.call, id: "forecast" } };
+	const results = [fact, irrelevant, expired];
+	const options = {
+		store,
+		assignmentId: "hike",
+		verifyResult: (result) =>
+			!store.load("hike").previous.length || result.call.id !== "forecast",
+		applies: ({ call }) => call.id !== "gear",
+		async *model(turn) {
+			if (turn.runId === guide.runId) {
+				yield { kind: "calls", calls: results.map((r) => r.call) };
+				return;
+			}
+			assert.deepEqual(turn.evidence, [fact]);
+			yield { kind: "candidate", text: answer };
+		},
+	};
+	const owner = createAssignment(options);
+	const initial = await send(owner, guide);
+	const original = owner.run({
+		...position(initial),
+		kind: "results",
+		results,
+	});
+	const accepted = (await original.next()).value;
+	assert.equal(accepted.kind, "accepted");
+	const corrected = await send(owner, replace(accepted));
+	assert.equal(corrected.text, answer);
+	assert.equal((await original.next()).value.kind, "superseded");
+	assert.deepEqual(store.load("hike").previous[0].results, results);
+}
+
+async function race(first, engine) {
+	const store = assignments();
+	const current = () => store.load("hike").current;
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const replacement = Promise.withResolvers();
+	const finish = Promise.withResolvers();
+	const requests = [];
+	const options = {
+		assignmentId: "hike",
+		store,
+		engine,
+		verifyResult: (result) => isDeepStrictEqual(result, fact),
+		applies: ({ call }) => call.id === "map",
+		async *model(turn, _, context) {
+			requests.push(turn.runId);
+			if (turn.runId === guide.runId) {
+				if (!turn.results.length) {
+					yield { kind: "calls", calls: [fact.call] };
+					return;
+				}
+				entered.resolve();
+				await release.promise;
+				yield { kind: "candidate", text: draft };
+				return;
+			}
+			assert.equal(turn.runId, "replacement");
+			assert.ok(turn.input.endsWith(correction));
+			assert.match(turn.input, /200-word hiking guide/);
+			assert.equal(turn.instructions, guide.instructions);
+			assert.deepEqual(turn.results, []);
+			assert.deepEqual(turn.evidence, [fact]);
+			if (context) {
+				const messages = JSON.stringify(context.messages);
+				assert.ok(messages.includes(correction));
+				assert.ok(messages.includes(fact.outcome.value));
+				assert.ok(!messages.includes(draft));
+			}
+			replacement.resolve();
+			await finish.promise;
+			yield { kind: "candidate", text: answer };
+		},
+	};
+	const original = createAssignment(options);
+	const worker = createAssignment(options);
+	const calls = await send(original, guide);
+	assert.equal(calls.kind, "calls");
+	const results = { ...position(calls), kind: "results", results: [fact] };
+	await assert.rejects(
+		send(original, { ...results, results: [{ ...fact, runId: "elsewhere" }] }),
+	);
+	const late = send(original, results);
+	await entered.promise;
+	const before = current();
+	assert.ok(!engine || before.checkpoint);
+	const second = send(worker, replace(before));
+	await replacement.promise;
+	assert.equal(current().runId, "replacement");
+	assert.equal(current().checkpoint, undefined);
+	assert.deepEqual(store.load("hike").previous, [before]);
+	assert.equal(await worker.isCurrent(calls), false);
+	const completeOld = async () => {
+		release.resolve();
+		assert.equal((await late).kind, "superseded");
+		assert.equal((await send(worker, results)).kind, "superseded");
+		assert.equal((await worker.retryDelivery(guide.runId)).kind, "superseded");
+	};
+	const completeNew = async () => {
+		finish.resolve();
+		const result = await second;
+		assert.equal(result.kind, "candidate");
+		assert.equal(result.text, answer);
+		assert.equal(await worker.isCurrent(result), true);
+		assert.equal(
+			await worker.isCurrent({ ...result, assignmentId: "other" }),
+			false,
+		);
+		assert.equal(await worker.isCurrent({ ...result, text: draft }), false);
+	};
+	if (first === "original") {
+		await completeOld();
+		assert.equal(current().candidate, undefined);
+		await completeNew();
+	} else {
+		await completeNew();
+		const saved = current();
+		await completeOld();
+		assert.deepEqual(current(), saved);
+	}
+	await assert.rejects(
+		send(worker, { ...position(current()), kind: "cancel", revision: 1 }),
+	);
+	await assert.rejects(
+		send(worker, { ...position(current()), kind: "results", results: [fact] }),
+	);
+	const retry = await worker.retryDelivery("replacement");
+	assert.equal(retry.kind, "saved");
+	assert.equal(retry.text, answer);
+	assert.equal(current().candidate, answer);
+	assert.deepEqual(requests, [guide.runId, guide.runId, "replacement"]);
+	console.log(first, "first,", engine ? "DSH" : "direct", "one current answer");
+}
+
+async function independent(cancel) {
+	const store = assignments();
+	const paused = Promise.withResolvers();
+	const resume = Promise.withResolvers();
+	const options = {
+		store,
+		verifyResult: (result) => isDeepStrictEqual(result, fact),
+		applies: () => true,
+		async *model(turn) {
+			if (turn.runId === guide.runId) {
+				if (!turn.results.length) {
+					yield { kind: "calls", calls: [fact.call] };
+					return;
+				}
+				paused.resolve();
+				await resume.promise;
+				yield { kind: "candidate", text: draft };
+				return;
+			}
+			assert.equal(turn.input, extra);
+			assert.deepEqual(turn.evidence, []);
+			yield { kind: "candidate", text: answer };
+		},
+	};
+	const one = createAssignment({ ...options, assignmentId: "one" });
+	const two = createAssignment({ ...options, assignmentId: "two" });
+	const calls = await send(one, guide);
+	const pending = send(one, {
+		...position(calls),
+		kind: "results",
+		results: [fact],
+	});
+	await paused.promise;
+	const before = store.load("one");
+	const other = await send(two, { ...guide, runId: "separate", input: extra });
+	assert.equal(other.text, answer);
+	assert.deepEqual(store.load("one"), before);
+	assert.equal(await one.isCurrent(other), false);
+	await assert.rejects(one.retryDelivery(other.runId));
+	const saved = store.load("two");
+	if (cancel) await send(one, { ...position(before.current), kind: "cancel" });
+	resume.resolve();
+	await pending;
+	assert.deepEqual(store.load("one").current.results, [fact]);
+	assert.equal(store.load("one").current.candidate, cancel ? undefined : draft);
+	assert.equal((await two.retryDelivery(other.runId)).text, answer);
+	assert.deepEqual(store.load("two"), saved);
+}
+
+const notebook = {
+	version,
+	runId: "notes",
+	kind: "start",
+	input: "Append Iris and Moss and confirm both.",
+	instructions: "",
+	tools: [
+		{
+			name: "append",
+			description: "Append a line",
+			schema: { type: "object" },
+		},
+	],
+};
+const lines = ["Iris", "Moss"].map((text, index) => ({
+	id: String(index + 1),
+	name: "append",
+	arguments: { text },
+}));
+const lineNumbers = "Give me the line number for each instead.";
+
+async function notebookRace(stage) {
+	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
+	const current = () => store.load("book").current;
+	const service = [];
+	const receipts = [];
+	const attempts = [];
+	const grants = [];
+	const start = Promise.withResolvers();
+	const proceed = Promise.withResolvers();
+	const pendingGrant = stage === "grant";
+	const changedCall = { ...lines[0], arguments: { text: "Fern" } };
+	const handler = {
+		tool: notebook.tools[0],
+		async authorize(request) {
+			grants.push(request);
+			if (pendingGrant && request.runId === "notes") {
+				start.resolve();
+				await proceed.promise;
+			}
+			return new AbortController().signal;
+		},
+		async execute(request) {
+			attempts.push(request.call);
+			const line = service.push(request.call.arguments.text);
+			const result = {
+				...request,
+				outcome: { kind: "effect", receipt: { line } },
+			};
+			if (line === 2) {
+				start.resolve();
+				await proceed.promise;
+				if (stage === "missing" || stage === "read") return;
+			}
+			receipts.push(result);
+			return result;
+		},
+	};
+	let models = 0;
+	const options = {
+		assignmentId: "book",
+		store,
+		engine: dsh(),
+		verifyResult: (r) => receipts.some((item) => isDeepStrictEqual(item, r)),
+		applies: () => true,
+		recovery: {
+			journal,
+			handlers: () => [handler],
+			async read(request) {
+				if (stage === "overlap") {
+					proceed.resolve();
+					await running;
+				}
+				return receipts.find(
+					(r) =>
+						r.runId === request.runId &&
+						isDeepStrictEqual(r.call, request.call),
+				);
+			},
+		},
+		async *model(turn) {
+			models++;
+			if (turn.runId === "notes") {
+				yield { kind: "calls", calls: lines };
+				return;
+			}
+			if (pendingGrant) {
+				assert.deepEqual(turn.evidence, []);
+				yield { kind: "calls", calls: [changedCall] };
+				return;
+			}
+			assert.ok(turn.input.endsWith(lineNumbers));
+			assert.deepEqual(turn.evidence, receipts);
+			assert.equal(turn.evidence.length, 2);
+			yield {
+				kind: "candidate",
+				text: turn.evidence
+					.map(
+						(r) => `${r.call.arguments.text} on line ${r.outcome.receipt.line}`,
+					)
+					.join(", "),
+			};
+		},
+	};
+	const original = createAssignment(options);
+	const calls = await send(original, notebook);
+	const running = original.dispatcher.dispatch(calls);
+	await start.promise;
+	const next = createAssignment(options);
+	const correction = replace(
+		current(),
+		pendingGrant ? "Append Fern instead." : lineNumbers,
+	);
+	const result = await send(next, correction);
+	if (stage === "overlap") {
+		assert.equal(result.kind, "candidate");
+		assert.equal(result.text, "Iris on line 1, Moss on line 2");
+		assert.equal((await running).status, "stale");
+		assert.deepEqual(attempts, lines);
+		assert.deepEqual(service, ["Iris", "Moss"]);
+		assert.equal(journal.load("notes", 0).userRetries, 0);
+		return;
+	}
+	if (pendingGrant) {
+		assert.equal(result.kind, "calls");
+		assert.equal((await next.dispatcher.dispatch(result)).status, "complete");
+		proceed.resolve();
+		assert.equal((await running).status, "stale");
+		assert.deepEqual(
+			grants.map((r) => r.runId),
+			["notes", "replacement"],
+		);
+		assert.deepEqual(attempts, [changedCall]);
+		assert.deepEqual(service, ["Fern"]);
+		return;
+	}
+	assert.equal(result.kind, "unresolved");
+	assert.deepEqual(result.request, { runId: "notes", call: lines[1] });
+	assert.deepEqual(result.evidence, [receipts[0]]);
+	assert.equal(current().status, "suspended");
+	assert.equal(current().candidate, undefined);
+	assert.equal(models, 1);
+	proceed.resolve();
+	assert.equal((await running).status, "stale");
+	assert.equal((await original.dispatcher.dispatch(calls)).status, "stale");
+	if (stage === "read") {
+		const misdirected = createAssignment({
+			...options,
+			recovery: { ...options.recovery, read: () => receipts[0] },
+		});
+		await assert.rejects(
+			send(misdirected, { ...position(current()), kind: "resume" }),
+			/verify/,
+		);
+		assert.equal(models, 1);
+		assert.equal(current().candidate, undefined);
+		await send(next, { ...position(current()), kind: "suspend" });
+		receipts.push({
+			runId: "notes",
+			call: lines[1],
+			outcome: {
+				kind: "effect",
+				receipt: { line: service.indexOf("Moss") + 1 },
+			},
+		});
+	}
+	const resumed = createAssignment(options);
+	const final = await send(resumed, { ...position(current()), kind: "resume" });
+	if (stage === "missing") {
+		assert.equal(final.kind, "unresolved");
+		assert.deepEqual(final.evidence, [receipts[0]]);
+		assert.deepEqual(final.request, { runId: "notes", call: lines[1] });
+		assert.equal(models, 1);
+		assert.equal(current().candidate, undefined);
+	} else {
+		assert.equal(final.kind, "candidate");
+		assert.equal(final.text, "Iris on line 1, Moss on line 2");
+		assert.equal((await resumed.retryDelivery("replacement")).text, final.text);
+		assert.equal(models, 2);
+		assert.deepEqual(
+			journal.load("notes", 0).entries.map((e) => e.result),
+			receipts,
+		);
+	}
+	assert.deepEqual(attempts, lines);
+	assert.deepEqual(service, ["Iris", "Moss"]);
+	assert.deepEqual(
+		grants.map((r) => r.runId),
+		["notes", "notes"],
+	);
+	console.log(
+		stage,
+		"Moss receipt,",
+		attempts.length,
+		"attempts,",
+		service.length,
+		"lines",
+	);
+}
+
+if (!process.argv[2]) {
+	await competingCommits();
+	await evidenceFilter();
+	for (const first of ["original", "replacement"]) {
+		await race(first);
+		await race(first, dsh());
+	}
+	await independent(false);
+	await independent(true);
+	for (const stage of ["grant", "late", "read", "missing", "overlap"])
+		await notebookRace(stage);
+}
+
+const interrupted = 27;
+async function restart(stage) {
+	const store = {
+		load: () => load("assignment.json"),
+		commit(next, previous) {
+			if ((store.load()?.revision ?? 0) !== previous) return false;
+			save("assignment.json", next);
+			if (next.current.status === "answered") process.exit(interrupted);
+			return true;
+		},
+	};
+	const entered = Promise.withResolvers();
+	const hold = Promise.withResolvers();
+	const owner = createAssignment({
+		assignmentId: "hike",
+		store,
+		engine: dsh(),
+		applies: () => true,
+		verifyResult: (r) => isDeepStrictEqual(r, fact),
+		async *model(turn) {
+			save("requests.json", [...(load("requests.json") ?? []), turn.runId]);
+			if (turn.runId === guide.runId) {
+				if (!turn.results.length) {
+					yield { kind: "calls", calls: [fact.call] };
+					return;
+				}
+				entered.resolve();
+				await hold.promise;
+				yield { kind: "candidate", text: draft };
+				return;
+			}
+			assert.equal(stage, "answer");
+			assert.ok(turn.input.endsWith(correction));
+			assert.deepEqual(turn.evidence, [fact]);
+			yield { kind: "candidate", text: answer };
+		},
+	});
+	if (stage === "correction") {
+		const initial = await send(owner, guide);
+		void send(owner, {
+			...position(initial),
+			kind: "results",
+			results: [fact],
+		});
+		await entered.promise;
+		const stream = owner.run(replace(store.load().current));
+		const first = await stream.next();
+		assert.equal(first.value.kind, "started");
+		process.exit(interrupted);
+	}
+	const saved = store.load();
+	assert.deepEqual(saved.previous[0].results, [fact]);
+	assert.ok(saved.previous[0].checkpoint);
+	assert.ok(saved.current.input.endsWith(correction));
+	if (stage === "answer") {
+		const suspended = await send(owner, {
+			...position(saved.current),
+			kind: "suspend",
+		});
+		const paused = store.load();
+		save("assignment.json", {
+			...paused,
+			current: { ...paused.current, checkpoint: saved.previous[0].checkpoint },
+		});
+		const resume = { ...position(suspended), kind: "resume" };
+		await assert.rejects(send(owner, resume), /checkpoint/);
+		save("assignment.json", paused);
+		await send(owner, resume);
+		assert.fail("Expected interruption before delivery");
+	}
+	const savedAnswer = await owner.retryDelivery("replacement");
+	assert.equal(savedAnswer.kind, "saved");
+	assert.equal(savedAnswer.text, answer);
+	assert.equal((await owner.retryDelivery(guide.runId)).kind, "superseded");
+	assert.deepEqual(store.load(), saved);
+	assert.deepEqual(load("requests.json"), [
+		guide.runId,
+		guide.runId,
+		"replacement",
+	]);
+}
+if (process.argv[2]) await restart(process.argv[2]);
+else {
+	const cwd = mkdtempSync(join(tmpdir(), "corrected guide "));
+	try {
+		for (const stage of ["correction", "answer", "delivery"]) {
+			const child = spawnSync(process.execPath, [process.argv[1], stage], {
+				cwd,
+				encoding: "utf8",
+			});
+			assert.ifError(child.error);
+			assert.equal(
+				child.status,
+				stage === "delivery" ? 0 : interrupted,
+				child.stderr,
+			);
+		}
+		console.log(
+			"Corrected guide restored twice, one replacement model request",
+		);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}

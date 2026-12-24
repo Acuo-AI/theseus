@@ -417,7 +417,7 @@ export function createDispatcher(options: DispatchOptions) {
 export function createRecoverableDispatcher(options: RecoveryOptions) {
 	async function run(
 		event: PendingEvent,
-		mode: "dispatch" | "retry" | Confirmation,
+		mode: "dispatch" | "retry" | "reconcile" | Confirmation,
 		signal?: AbortSignal,
 	): Promise<RecoveryReport> {
 		const recovery = recoverySession(options, mode, copy, matches);
@@ -430,6 +430,8 @@ export function createRecoverableDispatcher(options: RecoveryOptions) {
 			run(event, "dispatch", signal),
 		retryDelivery: (event: PendingEvent, signal?: AbortSignal) =>
 			run(event, "retry", signal),
+		reconcile: (event: PendingEvent, signal?: AbortSignal) =>
+			run(event, "reconcile", signal),
 		async confirm(
 			event: PendingEvent,
 			confirmation: Confirmation,

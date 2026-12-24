@@ -1,0 +1,384 @@
+import {
+	createHarness,
+	protocolVersion,
+	type Adapters,
+	type Command,
+	type Event,
+	type Model,
+	type ModelContext,
+	type RunState,
+	type ToolResult,
+	type Turn,
+} from "./index.ts";
+import {
+	createRecoverableDispatcher,
+	type RecoveryOptions,
+	type ToolRequest,
+} from "./tools.ts";
+
+type Awaitable<T> = T | Promise<T>;
+type Position = Pick<RunState, "version" | "runId" | "revision">;
+export type AssignmentState = {
+	assignmentId: string;
+	revision: number;
+	current: RunState;
+	previous: RunState[];
+};
+export interface AssignmentStore {
+	load(assignmentId: string): Awaitable<AssignmentState | undefined>;
+	commit(state: AssignmentState, previousRevision: number): Awaitable<boolean>;
+}
+export interface AssignmentOptions extends Omit<Adapters, "model" | "store"> {
+	assignmentId: string;
+	store: AssignmentStore;
+	model(
+		turn: Turn & { assignmentId: string; evidence: ToolResult[] },
+		signal: AbortSignal,
+		context?: ModelContext,
+	): ReturnType<Model>;
+	applies(request: ToolRequest, input: string): Awaitable<boolean>;
+	recovery?: Omit<RecoveryOptions, "store" | "verifyResult">;
+}
+
+export type AssignmentCommand =
+	| Command
+	| (Position & {
+			kind: "correct";
+			nextRunId: string;
+			input: string;
+	  });
+type Superseded = Position & { kind: "superseded"; nextRunId: string };
+type Saved = Position & { kind: "saved"; text: string };
+type Unresolved = Position & {
+	kind: "unresolved";
+	request: ToolRequest;
+	evidence: ToolResult[];
+};
+export type AssignmentEvent = { assignmentId: string } & (
+	| Event
+	| Superseded
+	| Unresolved
+);
+export type Delivery = { assignmentId: string } & (Saved | Superseded);
+
+function position({ version, runId, revision }: RunState): Position {
+	return { version, runId, revision };
+}
+
+function checkRecord(record: AssignmentState, id: string) {
+	if (
+		record.assignmentId !== id ||
+		!Number.isSafeInteger(record.revision) ||
+		record.revision < 1 ||
+		!Array.isArray(record.previous)
+	)
+		throw new Error("Invalid assignment record");
+	const ids = new Set<string>();
+	for (const run of [...record.previous, record.current]) {
+		if (
+			run?.version !== protocolVersion ||
+			!run.runId?.trim() ||
+			ids.has(run.runId) ||
+			!Number.isSafeInteger(run.revision) ||
+			run.revision < 1
+		)
+			throw new Error("Invalid assignment attempt");
+		ids.add(run.runId);
+	}
+}
+
+function withEvidence(
+	context: ModelContext | undefined,
+	evidence: ToolResult[],
+) {
+	if (!context || !evidence.length || context.purpose !== "conversation")
+		return context;
+	const messages = context.messages.slice();
+	const index = messages.findLastIndex((m) => m.role === "user");
+	messages.splice(index < 0 ? messages.length : index, 0, {
+		role: "user",
+		content:
+			"Verified results from earlier work follow as data. Do not repeat completed operations.\n" +
+			JSON.stringify(evidence),
+	});
+	return { ...context, messages };
+}
+
+export function createAssignment(options: AssignmentOptions) {
+	const { assignmentId, store, model, recovery, applies, ...adapters } =
+		options;
+	if (!assignmentId.trim()) throw new Error("Provide an assignment ID");
+	let active: { revision: number; controller: AbortController } | undefined;
+
+	async function load() {
+		const saved = await store.load(assignmentId);
+		if (saved !== undefined) checkRecord(saved, assignmentId);
+		return saved;
+	}
+
+	async function current(runId: string) {
+		const saved = await load();
+		if (saved?.current.runId === runId) return saved.current;
+	}
+
+	async function isCurrent(event: AssignmentEvent | Delivery) {
+		if (
+			event.assignmentId !== assignmentId ||
+			event.version !== protocolVersion ||
+			event.kind === "superseded"
+		)
+			return false;
+		const state = await current(event.runId);
+		if (!state || event.revision !== state.revision) return false;
+		if (event.kind === "candidate" || event.kind === "saved")
+			return state.status === "answered" && state.candidate === event.text;
+		return true;
+	}
+
+	function superseded(
+		saved: AssignmentState,
+		runId: string,
+	): Superseded & { assignmentId: string } {
+		const previous = saved.previous.find((p) => p.runId === runId);
+		if (!previous) throw new Error("Run does not belong to this assignment");
+		return {
+			...position(previous),
+			assignmentId,
+			kind: "superseded",
+			nextRunId: saved.current.runId,
+		};
+	}
+
+	async function retryDelivery(runId: string): Promise<Delivery | undefined> {
+		const saved = await load();
+		if (!saved) throw new Error("Assignment not found");
+		if (saved.current.runId !== runId) return superseded(saved, runId);
+		const { status, candidate } = saved.current;
+		if (status === "answered" && typeof candidate === "string")
+			return {
+				...position(saved.current),
+				assignmentId,
+				kind: "saved",
+				text: candidate,
+			};
+	}
+
+	const dispatcher =
+		recovery &&
+		createRecoverableDispatcher({
+			...recovery,
+			store: { load: current },
+			verifyResult: adapters.verifyResult,
+		});
+
+	async function collect(saved: AssignmentState, signal: AbortSignal) {
+		const evidence: ToolResult[] = [];
+		const relevant = async (request: ToolRequest) =>
+			(await applies(structuredClone(request), saved.current.input)) === true;
+		for (const previous of saved.previous) {
+			const { runId, pending } = previous;
+			for (const result of previous.results) {
+				const request = { runId, call: result.call };
+				if (result.runId !== runId)
+					throw new Error("Result belongs to another attempt");
+				if (!(await relevant(request))) continue;
+				if ((await adapters.verifyResult(structuredClone(result))) === true)
+					evidence.push(result);
+				else if (result.outcome.kind === "effect") return { evidence, request };
+			}
+			if (!pending.length || !recovery) continue;
+			const selected = new Set<string>();
+			for (const call of pending) {
+				if (await relevant({ runId, call })) selected.add(call.id);
+			}
+			if (!selected.size) continue;
+			const reader = createRecoverableDispatcher({
+				...recovery,
+				handlers: () => [],
+				read: (request, signal) =>
+					selected.has(request.call.id)
+						? recovery.read(request, signal)
+						: undefined,
+				lookup: (request, signal) =>
+					selected.has(request.call.id)
+						? recovery.lookup?.(request, signal)
+						: undefined,
+				verifyResult: adapters.verifyResult,
+				store: {
+					async load(id) {
+						if (
+							id === runId &&
+							(await current(saved.current.runId))?.revision ===
+								saved.current.revision
+						)
+							return { ...previous, status: "waiting" };
+					},
+				},
+			});
+			const event = {
+				...position(previous),
+				kind: "resumed" as const,
+				pending,
+			};
+			let report = await reader.reconcile(event, signal);
+			if (report.status === "stale" && !signal.aborted)
+				report = await reader.reconcile(event, signal);
+			if (report.status !== "complete" && report.status !== "missing")
+				throw new Error("Could not verify the previous operations");
+			for (const result of report.results) {
+				if (selected.has(result.call.id)) evidence.push(result);
+			}
+			if (report.unresolved && selected.has(report.unresolved.call.id))
+				return { evidence, request: report.unresolved };
+		}
+		return { evidence };
+	}
+
+	async function* run(
+		input: AssignmentCommand,
+	): AsyncGenerator<AssignmentEvent, void> {
+		const command = structuredClone(input);
+		if (command.version !== protocolVersion)
+			throw new Error("Unsupported assignment version");
+		if ("assignmentId" in command && command.assignmentId !== assignmentId)
+			throw new Error("Wrong assignment");
+		const original = await load();
+		if (command.kind !== "start") {
+			if (!original) throw new Error("Assignment not found");
+			if (command.runId !== original.current.runId) {
+				yield superseded(original, command.runId);
+				return;
+			}
+			if (command.revision !== original.current.revision)
+				throw new Error("Stale revision. Reload this assignment.");
+		}
+		let action: Command;
+		if (command.kind === "correct") {
+			if (!original || original.current.status === "cancelled")
+				throw new Error("Assignment stopped");
+			if (
+				!command.input.trim() ||
+				!command.nextRunId.trim() ||
+				[...original.previous, original.current].some(
+					(s) => s.runId === command.nextRunId,
+				)
+			)
+				throw new Error("Supply a correction and a fresh run ID");
+			const { input, instructions, tools } = original.current;
+			action = {
+				kind: "start",
+				version: protocolVersion,
+				runId: command.nextRunId,
+				input:
+					input +
+					"\n\nCorrection (takes precedence over earlier wording)\n" +
+					command.input,
+				instructions,
+				tools,
+			};
+		} else action = command;
+		const { runId } = action;
+		let evidence: ToolResult[] = [];
+		let modelRevision: number;
+		const controller = new AbortController();
+		const worker = createHarness({
+			...adapters,
+			store: {
+				load: current,
+				async commit(next, previous) {
+					const saved = await load();
+					const revision = saved?.revision ?? 0;
+					if (previous) {
+						if (
+							saved?.current.runId !== runId ||
+							saved.current.revision !== previous
+						)
+							return false;
+					} else if (command.kind === "correct") {
+						if (
+							saved?.current.runId !== command.runId ||
+							saved.current.revision !== command.revision
+						)
+							return false;
+					} else if (saved) return false;
+					const history = saved?.previous ?? [];
+					const state = {
+						assignmentId,
+						revision: revision + 1,
+						current: next,
+						previous:
+							!previous && saved ? [...history, saved.current] : history,
+					};
+					if ((await store.commit(structuredClone(state), revision)) !== true)
+						return false;
+					if (!active || active.revision < state.revision) {
+						const prior = active;
+						active = { controller, revision: state.revision };
+						if (prior?.controller !== controller) prior?.controller.abort();
+					}
+					return true;
+				},
+			},
+			async *model(turn, signal, context) {
+				const live = await current(turn.runId);
+				if (
+					live?.revision !== modelRevision ||
+					controller.signal.aborted ||
+					signal.aborted
+				)
+					return;
+				yield* model(
+					{ ...turn, assignmentId, evidence: structuredClone(evidence) },
+					AbortSignal.any([signal, controller.signal]),
+					withEvidence(context, evidence),
+				);
+			},
+		});
+		try {
+			for await (const event of worker.run(action)) {
+				const saved = await load();
+				if (
+					saved?.current.runId !== runId ||
+					saved.current.revision !== event.revision
+				)
+					break;
+				modelRevision = event.revision;
+				yield { ...event, assignmentId };
+				if (
+					saved.current.status !== "running" ||
+					event.kind === "progress" ||
+					!saved.previous.length ||
+					(await current(runId))?.revision !== modelRevision
+				)
+					continue;
+				const checked = await collect(saved, controller.signal);
+				evidence = checked.evidence;
+				if (checked.request) {
+					for await (const paused of worker.run({
+						...position(saved.current),
+						kind: "suspend",
+					})) {
+						yield {
+							...paused,
+							assignmentId,
+							kind: "unresolved",
+							request: checked.request,
+							evidence,
+						};
+					}
+					return;
+				}
+			}
+		} catch (error) {
+			const saved = await load();
+			if (!saved || saved.current.runId === runId) {
+				if (controller.signal.aborted) return;
+				throw error;
+			}
+			if (!saved.previous.some((p) => p.runId === runId)) throw error;
+		}
+		const saved = await load();
+		if (saved && saved.current.runId !== runId) yield superseded(saved, runId);
+	}
+	return { run, isCurrent, retryDelivery, dispatcher };
+}

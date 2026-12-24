@@ -84,6 +84,7 @@ export function preparePreview(directory: string) {
 		"examples/dsh.mjs",
 		"examples/recovery.mjs",
 		"test/consumer.mts",
+		"test/assignments.mjs",
 		"test/engine.mjs",
 		"test/host.mjs",
 		"test/interrupt.mjs",

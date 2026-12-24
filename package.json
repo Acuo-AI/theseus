@@ -14,6 +14,10 @@
 			"types": "./.build/tools.d.ts",
 			"import": "./.build/tools.js"
 		},
+		"./assignments": {
+			"types": "./.build/assignments.d.ts",
+			"import": "./.build/assignments.js"
+		},
 		"./mcp": {
 			"types": "./.build/mcp.d.ts",
 			"import": "./.build/mcp.js"
@@ -26,6 +30,8 @@
 	"files": [
 		".build/index.js",
 		".build/index.d.ts",
+		".build/assignments.js",
+		".build/assignments.d.ts",
 		".build/tools.js",
 		".build/tools.d.ts",
 		".build/recovery.js",

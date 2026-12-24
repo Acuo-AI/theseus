@@ -36,6 +36,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.notEqual(original.version, upgrade.version);
 	assert.notEqual(original.integrity, upgrade.integrity);
 	const files = [
+		".build/assignments.d.ts",
+		".build/assignments.js",
 		".build/dsh.d.ts",
 		".build/dsh.js",
 		".build/index.d.ts",
