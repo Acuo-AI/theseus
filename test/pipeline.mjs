@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { listSessions, openSession } from "@acuo/theseus/sessions";
+import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { text } from "node:stream/consumers";
@@ -122,6 +124,26 @@ try {
 		assert.equal(read().at(-1).attempts, last.effects);
 		assert.equal(read().at(-1).changes, last.effects);
 		assert.equal(last.answer, access === "allowed" ? "Done." : undefined);
+		const scope = {
+			directory: join(home, ".theseus", "sessions"),
+			host: realpathSync("./pipeline-host.mjs"),
+		};
+		const [latest] = listSessions(scope);
+		const saved = openSession({ ...scope, id: latest.id });
+		try {
+			const messages = saved.history();
+			if (access === "ask") assert.deepEqual(messages, []);
+			else {
+				assert.deepEqual(messages, [
+					{ role: "user", content: "hold" },
+					{ role: "assistant", content: last.answer ?? last.message },
+				]);
+				if (access !== "allowed")
+					assert.ok(!JSON.stringify(messages).includes("Done."));
+			}
+		} finally {
+			saved.close();
+		}
 	}
 	for (const [flag, code, effects] of [
 		["TEST_LOST", 6, 0],
@@ -142,6 +164,21 @@ try {
 	assert.equal(read().at(-1).changes, 2);
 	assert.equal(records.at(-1).effects, 1);
 	assert.equal(records.filter((r) => r.type === "verified").length, 1);
+	for (const [flag, code, changes] of [
+		["TEST_LATE", 130, 1],
+		["TEST_PAIR", 6, 2],
+		["TEST_NORMAL", 1, 1],
+	]) {
+		const output = invoke([...host, "--format", "jsonl", "hold"], code, "", {
+			TEST_ACCESS: "allowed",
+			TEST_CLOSE: "yes",
+			[flag]: "yes",
+		});
+		const lines = parse(output.stdout);
+		assert.equal(lines.at(-1).effects, 1);
+		assert.equal(lines.filter((r) => r.type === "verified").length, 1);
+		assert.equal(read().at(-1).changes, changes);
+	}
 	for (const args of [
 		["--unknown", "hold"],
 		["--format", "xml", "hold"],

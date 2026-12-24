@@ -78,6 +78,7 @@ export function createHost(options) {
 			changes: host.orders.changes,
 		});
 		close();
+		if (process.env.TEST_CLOSE) throw new Error("hidden-close");
 	};
 	return host;
 }

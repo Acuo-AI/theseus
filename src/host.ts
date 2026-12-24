@@ -53,6 +53,7 @@ export type HostRequest = { runId: string } & (
 export interface RunOptions {
 	signal?: AbortSignal;
 	onEvent?(event: Event): void | Promise<void>;
+	onFinish?(result: HostResult): void | Promise<void>;
 }
 
 type Report = DispatchReport | RecoveryReport;
@@ -190,51 +191,60 @@ export async function runHost(
 	options: RunOptions = {},
 ): Promise<HostResult> {
 	try {
-		validate(host);
-		const { harness, dispatcher } = host;
-		const version = protocolVersion;
-		let command: Command =
-			request.kind === "start"
-				? {
-						...request,
-						version,
-						instructions: request.instructions ?? "",
-						tools: dispatcher.discover(),
-					}
-				: { ...request, version };
-		while (true) {
-			const event = await advance(harness, command, options);
-			if (event.kind !== "calls" && event.kind !== "resumed") return event;
-			const report = await dispatcher.dispatch(
-				structuredClone(event),
-				options.signal,
-			);
-			if (typeof report?.status !== "string")
-				throw new Error("Return a dispatch report from dispatcher.dispatch().");
-			if (options.signal?.aborted)
-				return { ...(await cancel(harness, event, options.onEvent)), report };
-			if (report.status !== "complete")
-				return { kind: "pending", event, report };
-			const calls = event.kind === "calls" ? event.calls : event.pending;
-			const { runId, revision } = event;
-			const { results } = report;
-			if (
-				!Array.isArray(results) ||
-				results.length !== calls.length ||
-				!calls.every(
-					(call, i) =>
-						results[i]?.runId === runId &&
-						isDeepStrictEqual(results[i].call, call),
-				)
-			)
-				return {
-					kind: "pending",
-					event,
-					report: { ...report, status: "unexpected" },
-				};
-			command = { kind: "results", version, runId, revision, results };
-		}
+		const result = await drive(host, request, options);
+		await options.onFinish?.(structuredClone(result));
+		return result;
 	} finally {
 		await release(host);
+	}
+}
+
+async function drive(
+	host: Host,
+	request: HostRequest,
+	options: RunOptions,
+): Promise<HostResult> {
+	validate(host);
+	const { harness, dispatcher } = host;
+	const version = protocolVersion;
+	let command: Command =
+		request.kind === "start"
+			? {
+					...request,
+					version,
+					instructions: request.instructions ?? "",
+					tools: dispatcher.discover(),
+				}
+			: { ...request, version };
+	while (true) {
+		const event = await advance(harness, command, options);
+		if (event.kind !== "calls" && event.kind !== "resumed") return event;
+		const report = await dispatcher.dispatch(
+			structuredClone(event),
+			options.signal,
+		);
+		if (typeof report?.status !== "string")
+			throw new Error("Return a dispatch report from dispatcher.dispatch().");
+		if (options.signal?.aborted)
+			return { ...(await cancel(harness, event, options.onEvent)), report };
+		if (report.status !== "complete") return { kind: "pending", event, report };
+		const calls = event.kind === "calls" ? event.calls : event.pending;
+		const { runId, revision } = event;
+		const { results } = report;
+		if (
+			!Array.isArray(results) ||
+			results.length !== calls.length ||
+			!calls.every(
+				(call, i) =>
+					results[i]?.runId === runId &&
+					isDeepStrictEqual(results[i].call, call),
+			)
+		)
+			return {
+				kind: "pending",
+				event,
+				report: { ...report, status: "unexpected" },
+			};
+		command = { kind: "results", version, runId, revision, results };
 	}
 }

@@ -19,7 +19,7 @@ function observe(evidence: Evidence, format: Format) {
 	const emit = (item: object) => {
 		if (format === "jsonl") console.log(JSON.stringify(item));
 	};
-	function accept(results: Evidence["results"]) {
+	function accept(results: Evidence["results"], partial = false) {
 		for (const [index, result] of results.entries()) {
 			if (
 				!batch ||
@@ -27,7 +27,7 @@ function observe(evidence: Evidence, format: Format) {
 				!isDeepStrictEqual(result.call, batch.calls[index])
 			)
 				throw new Error("Unexpected result.");
-			evidence.results.push(result);
+			if (partial) evidence.results.push(result);
 			emit({ type: "verified", outcome: result.outcome.kind });
 		}
 		batch = undefined;
@@ -67,7 +67,7 @@ function observe(evidence: Evidence, format: Format) {
 					)) &&
 				report.results.length
 			)
-				accept(report.results);
+				accept(report.results, true);
 			if (result.kind === "candidate") return resultFor(evidence, result.text);
 			if (result.kind === "cancelled" || report?.status === "cancelled")
 				return resultFor(evidence, undefined, "cancelled");
@@ -109,29 +109,32 @@ export async function run(args: string[]) {
 			"./client.ts"
 		);
 		const view = observe(evidence, format);
+		let completed: ReturnType<typeof view.finish> | undefined;
 		try {
 			const session = openConversation(options);
 			try {
-				const result = await perform({
+				await perform({
 					options,
 					session,
 					signal,
 					input: request.input,
 					context: request.context,
 					approve: () => undefined,
-					prepare(host) {
-						evidence.expected = structuredClone(
-							host.expectedEffects?.(request.input) ?? [],
-						);
+					evidence,
+					onFinish(result) {
+						completed = view.finish(result);
 					},
 					onEvent: view.event,
 				});
-				return finish(view.finish(result));
 			} finally {
 				session.close();
 			}
+			if (!completed) return fail("failed");
+			return finish(completed);
 		} catch (error) {
 			if (signal.aborted) return fail("cancelled");
+			if (completed && completed.outcome !== "answered")
+				return finish(completed);
 			if (error instanceof SetupError)
 				return fail("configuration", error.message);
 			return fail("failed");

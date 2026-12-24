@@ -6,6 +6,7 @@ import {
 	type HostOptions,
 	type RunOptions,
 } from "./host.ts";
+import { resultFor, type Evidence } from "./output.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 
 export class SetupError extends Error {}
@@ -69,10 +70,13 @@ export async function perform({
 	approve,
 	signal,
 	onEvent,
+	onFinish,
+	evidence = { results: [], expected: [] },
 	prepare,
 }: RunOptions & {
 	options: ClientOptions;
 	session: Conversation;
+	evidence?: Evidence;
 	input?: string;
 	context?: string;
 	approve: HostOptions["approve"];
@@ -84,16 +88,34 @@ export async function perform({
 	try {
 		signal?.throwIfAborted();
 		prepare?.(host);
+		const prompt = input ?? session.lastTurn()?.input;
+		evidence.expected = structuredClone(
+			prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? []),
+		);
 		const request =
 			input === undefined
 				? await session.resume(host)
 				: await session.start(input, host);
+		if (request.kind === "resume") {
+			const state = await session.current(host);
+			if (state) evidence.results.push(...structuredClone(state.results));
+		}
 		delegated = true;
 		return await runHost(host, request, {
 			signal,
+			onFinish,
 			async onEvent(event) {
+				if (event.kind === "candidate") {
+					const answer = resultFor(evidence, event.text);
+					event.text =
+						answer.outcome === "answered" ? answer.answer : answer.message;
+				}
 				session.observe(event);
-				await onEvent?.(event);
+				if (event.kind === "accepted") {
+					const results = structuredClone(event.results);
+					await onEvent?.(event);
+					evidence.results.push(...results);
+				} else await onEvent?.(event);
 			},
 		});
 	} finally {
