@@ -28,9 +28,22 @@ The [text example](examples/collect.mjs) prints `red kite`. The [calculator](exa
 
 The [recovery example](examples/recovery.mjs) saves two receipts, drops the second reply and replaces the worker. It prints `Iris and Moss. 2 writes.`
 
+## Install the local command
+
+Put the verified private archive in an empty project and run these commands on Linux, macOS or Windows.
+
+```sh
+npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.1.tgz
+npm exec --offline -- theseus --help
+```
+
+The local command uses the same package as `import "@acuo/theseus"`. To run it directly, use `./node_modules/.bin/theseus --help` on Linux or macOS and `.\node_modules\.bin\theseus.cmd --help` on Windows.
+
+Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
+
 ## Try the standalone preview
 
-The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a different version for the upgrade test. Neither needs a registry account.
+The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a version ending in `-test-upgrade` for the upgrade test. Neither needs a registry account.
 
 Use a fresh copy of the preview folder outside any checkout. From that folder run the following command, replacing both quoted values with the complete `sha512-` strings supplied by the builder, in order.
 
@@ -103,6 +116,32 @@ Every command, event and saved run carries `version` and `runId`. Choose a fresh
 | `cancel` | Interrupts local generation and emits `cancelled`. The stored run retains earlier evidence and can no longer advance. |
 
 A candidate ends generation. The caller decides what to display and checks claims against the actual results. A model saying it changed something supplies no evidence of a change.
+
+### Check an answer before saving it
+
+Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default engine and DSH. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
+
+Suppose a checklist already gives the departure time. A host can bind that document to the question and recognize the forms of answer it supports.
+
+```js
+const answers = {
+  subjects() {
+    return [{
+      kind: "fact",
+      label: "The train departure",
+      sources: [{ document: "Trip checklist", value: checklist.departure }],
+    }];
+  },
+  claims(text) {
+    const match = /^(?:It leaves at )?(\d{2}:\d{2})\.?$/.exec(text);
+    if (match) return [{ kind: "value", label: "The train departure", value: match[1] }];
+  },
+};
+```
+
+Use trusted document values or point to a verified read with `{ callId, path: ["departure"] }`. Omit the path for a scalar result. Supply all equally authoritative sources. A disagreement produces a conflict and a missing fact stays unknown. A request to change something needs its own subject, such as `{ kind: "action", label: "hold the order", callId }`. Bind that ID to the exact requested operation. Only its verified effect can establish completion. A denial, a known failure and an unconfirmed change are different outcomes. A lost reply stays with recovery until the batch is complete.
+
+The caller owns the interpretation of the request and the draft. Return every requested subject and every claim, including extra assertions of success. Return `undefined` from `claims` for text you cannot fully interpret. An empty subject list leaves this answer unchecked. If the claims match, the original wording survives. Otherwise the optional `correct({ turn, draft, evidence }, signal)` can propose revised text using the same facts. Theseus checks that text again. If correction fails or is absent, it saves an answer built from the supported facts and any remaining uncertainty. The [installed cases](test/answers.mjs) show both paths.
 
 ### Tools and ownership
 

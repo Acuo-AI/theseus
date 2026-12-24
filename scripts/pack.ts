@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
 	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
@@ -11,13 +12,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const source = JSON.parse(readFileSync("package.json", "utf8"));
-const { name, license, description, type, exports, dependencies } = source;
+const { name, license, description, type, bin, exports, dependencies } = source;
 export interface Archive {
 	name: string;
 	version: string;
 	filename: string;
 	integrity: string;
-	files: { path: string }[];
+	files: { path: string; mode: number }[];
 }
 
 export function pack(
@@ -33,9 +34,10 @@ export function pack(
 		for (const file of [...source.files, "LICENSE", "README.md"]) {
 			copyFileSync(file, join(staging, file));
 		}
+		chmodSync(join(staging, bin.theseus), 0o755);
 		writeFileSync(
 			join(staging, "package.json"),
-			`${JSON.stringify({ name, version, license, description, type, exports, dependencies }, null, 2)}\n`,
+			`${JSON.stringify({ name, version, license, description, type, bin, exports, dependencies }, null, 2)}\n`,
 		);
 		const metadata = execFileSync(
 			process.execPath,
