@@ -361,6 +361,8 @@ const dispatcher = createRecoverableDispatcher({ store, journal, ...policy });
 return { store, journal, harness, dispatcher, inventory: policy.inventory };
 ```
 
+The CLI checks visibility before each turn and each model request, including when the host supplies the model. If you wrap `harness.run`, forward both the command and its optional visibility callback. The callback returns the set of visible tool names. The saved definitions stay available for checking earlier calls and receipts. Engines that bind a checkpoint to those definitions can use `session.originalTools ?? turn.tools`.
+
 Each entry pairs a public `title` and `handler` with the owner's checks.
 
 * `access()` reports the current rule for the menu. `access(request)` checks the exact operation. Return `"allowed"`, `"ask"` or `"denied"`. The handler's `authorize` still has to supply a live grant. The CLI asks for a decision when required.

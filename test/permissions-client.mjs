@@ -145,6 +145,41 @@ await denied.see(idle);
 await denied.leave();
 assert.deepEqual(services(), []);
 
+const restore = terminal();
+await restore.see(idle);
+await restore.see("Hidden  Check the ship date", "/tools\r");
+await restore.see("available for the next request.", "\r");
+await restore.see(idle);
+await restore.leave();
+for (const model of ["scripted", "custom"]) {
+	write("model", model);
+	pipe(4, "needs_approval");
+	const waiting = latest();
+	const resume = terminal("resume", waiting.last.id);
+	await resume.see("Enter to continue.");
+	await resume.see("Shown  Hold an order", "/tools\r");
+	await resume.see("hidden from the next request.", "\x1b[B\r");
+	await resume.see("Enter to continue.");
+	await resume.see("Permission was denied.", "\r");
+	await resume.see(idle);
+	await resume.see("Hidden  Hold an order", "/tools\r");
+	await resume.see("available for the next request.", "\x1b[B\r");
+	await resume.see(idle);
+	assert.doesNotMatch(await resume.leave(), /Allow once/);
+	assert.deepEqual(
+		logged()
+			.filter(({ event }) => event === "model")
+			.slice(-2),
+		[
+			{ event: "model", tools: ["shippingDate", "hold"], outcomes: [] },
+			{ event: "model", tools: ["shippingDate"], outcomes: ["denied"] },
+		],
+	);
+	assert.deepEqual(services(), []);
+	assert.deepEqual(latest().turn.changes, []);
+}
+unlinkSync(path("model"));
+
 policy("denied");
 const stricter = terminal();
 await stricter.see(idle);

@@ -559,8 +559,11 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 	const { engine, answers } = adapters;
 	const unverified = new Set<string>();
 	const selected: Engine = async function* (turn, model, signal, session) {
+		const original = session?.originalTools
+			? { ...turn, tools: session.originalTools }
+			: turn;
 		const { group, rechecking, checkpoint } = restore(
-			turn,
+			original,
 			session?.checkpoint,
 		);
 		const plan: Plan = {
@@ -612,7 +615,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 							...(renewed.length ? { rechecking: renewed } : {}),
 							position: turn.results.length,
 							binding: binding(
-								turn,
+								original,
 								plan.group,
 								output.calls,
 								turn.results.length,

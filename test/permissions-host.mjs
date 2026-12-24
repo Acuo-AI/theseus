@@ -37,6 +37,30 @@ if (import.meta.main) {
 
 export function createHost(options) {
 	let policy;
+	if (existsSync("model")) {
+		const observe = ({ tools, results }) =>
+			record({
+				event: "model",
+				tools: tools.map(({ name }) => name),
+				outcomes: results.map(({ outcome }) => outcome.kind),
+			});
+		if (readFileSync("model", "utf8") === "scripted") {
+			options.engine = (turn, model, signal) => {
+				observe(turn);
+				return model(turn, signal);
+			};
+		} else {
+			options.model = async function* (turn) {
+				observe(turn);
+				if (!turn.results.length)
+					yield {
+						kind: "calls",
+						calls: [{ id: "order", name: "hold", arguments: { order: 218 } }],
+					};
+				else yield { kind: "candidate", text: "Permission was denied." };
+			};
+		}
+	}
 	const host = orders({
 		...options,
 		holdAccess: access,

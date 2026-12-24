@@ -23,7 +23,6 @@ import {
 	type ManagedTool,
 	type ToolChoice,
 } from "./permissions.ts";
-import type { Model } from "./index.js";
 import type { ToolRequest } from "./tools.js";
 
 export class SetupError extends Error {}
@@ -107,6 +106,23 @@ export async function clientHost(
 	};
 	let problem: ConnectionError | undefined;
 	let managed: ReturnType<typeof createToolPolicy> | undefined;
+	function withVisibility(host: Host): Host {
+		if (!managed) return host;
+		const { handlers } = managed;
+		const visible = () => new Set(handlers().map(({ tool }) => tool.name));
+		return {
+			store: host.store,
+			journal: host.journal,
+			engine: host.engine,
+			dispatcher: host.dispatcher,
+			modelName: host.modelName,
+			inventory: host.inventory?.bind(host),
+			listModels: host.listModels?.bind(host),
+			expectedEffects: host.expectedEffects?.bind(host),
+			harness: { run: (input) => host.harness.run(input, visible) },
+			close: () => host.close?.(),
+		};
+	}
 	function connectModel() {
 		try {
 			const selected = options.selection ?? {
@@ -120,15 +136,7 @@ export async function clientHost(
 				guard,
 			});
 			bind?.(selected, guard.inspect, driver.preflight);
-			const model: Model = (turn, ...args) => {
-				if (!managed) return driver.model(turn, ...args);
-				const visible = new Set(
-					managed.handlers().map(({ tool }) => tool.name),
-				);
-				const tools = turn.tools.filter((tool) => visible.has(tool.name));
-				return driver.model({ ...turn, tools }, ...args);
-			};
-			return { model, engine: driver.engine, store, journal };
+			return { model: driver.model, engine: driver.engine, store, journal };
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
 			throw error;
@@ -138,10 +146,10 @@ export async function clientHost(
 		const { model, engine } = connectModel();
 		const access = standaloneTools(options, session, approve);
 		managed = access;
-		return {
+		return withVisibility({
 			...createModelHost({ ...access, engine }, model),
 			inventory: access.inventory,
-		};
+		});
 	}
 	let host: Host;
 	try {
@@ -172,7 +180,7 @@ export async function clientHost(
 		await host.close?.();
 		throw new SetupError("Choose a model supported by this host.");
 	}
-	return host;
+	return withVisibility(host);
 }
 
 function immutable<T>(value: T): T {

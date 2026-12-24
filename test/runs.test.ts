@@ -13,6 +13,7 @@ import {
 	type ToolResult,
 	type Turn,
 } from "../src/index.ts";
+import { selectTools } from "../src/selection.ts";
 
 const header = { version: protocolVersion, runId: "test" } as const;
 const start = {
@@ -155,6 +156,63 @@ test("the stream separates an answer from evidence and the caller can swap engin
 	assert.deepEqual(await read(other.connect().run(start)), events);
 	assert.deepEqual(other.state(), original.state());
 	assert.equal(invoked, 1);
+});
+
+test("a hidden read stays verifiable across a selection checkpoint", async () => {
+	const f = fixture();
+	const lookup = {
+		name: "date",
+		description: "Look up a ship date.",
+		schema: { type: "object" },
+	};
+	const call = { name: lookup.name, id: "date", arguments: { order: 218 } };
+	const denial: ToolResult = {
+		runId: header.runId,
+		call,
+		outcome: { kind: "denied", reason: "Permission denied" },
+	};
+	const connect = () =>
+		createHarness(
+			selectTools(
+				{
+					store: f.store,
+					verifyResult: (result) => {
+						assert.deepEqual(result, denial);
+						return true;
+					},
+					async *model({ tools, results }) {
+						if (!results.length) {
+							assert.deepEqual(tools, [lookup]);
+							yield { kind: "calls", calls: [call] };
+						} else {
+							assert.deepEqual(tools, []);
+							assert.deepEqual(results, [denial]);
+							yield { kind: "candidate", text: "Permission denied." };
+						}
+					},
+				},
+				() => ({
+					kind: "reads",
+					reads: [lookup],
+					current: () => false,
+					answer: () => assert.fail(),
+				}),
+			),
+		);
+	const tools = [...start.tools, lookup];
+	const request = { ...start, tools, input: "When does order 218 ship?" };
+	await read(connect().run(request, () => new Set([lookup.name])));
+	assert.ok(f.state().checkpoint);
+	assert.deepEqual(f.state().pending, [call]);
+	const events = await read(
+		connect().run(
+			{ ...header, kind: "results", revision: 2, results: [denial] },
+			() => new Set(),
+		),
+	);
+	assert.equal(events.at(-1)?.kind, "candidate");
+	assert.deepEqual(f.state().tools, tools);
+	assert.deepEqual(f.state().results, [denial]);
 });
 
 test("a saved pair resumes without dispatch and returns to the model in order", async () => {

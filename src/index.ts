@@ -80,6 +80,7 @@ export type Model = (
 export interface EngineSession {
 	candidateAccess?: AbortSignal;
 	checkpoint?: Json;
+	originalTools?: Tool[];
 	save(checkpoint: Json): void;
 }
 export interface Engine {
@@ -514,7 +515,10 @@ export function createHarness({
 		return store.commit(copy(state), state.revision - 1);
 	}
 
-	async function* run(input: Command): AsyncGenerator<Event, void> {
+	async function* run(
+		input: Command,
+		visible?: () => ReadonlySet<string>,
+	): AsyncGenerator<Event, void> {
 		checkVersion(input);
 		const command = copy(input);
 		const { runId, version } = command;
@@ -569,7 +573,24 @@ export function createHarness({
 					checkpoint = copy(value);
 				},
 			};
-			for await (const output of engine(turn, model, signal, session)) {
+			function currentTurn(request: Turn) {
+				if (!visible) return request;
+				const names = visible();
+				return {
+					...request,
+					tools: request.tools.filter(({ name }) => names.has(name)),
+				};
+			}
+			if (visible) session.originalTools = copy(turn.tools);
+			const source: Model = visible
+				? (request, ...args) => model(currentTurn(request), ...args)
+				: model;
+			for await (const output of engine(
+				currentTurn(turn),
+				source,
+				signal,
+				session,
+			)) {
 				if (!(await current(state)) || signal.aborted) return;
 				const proposal = copy(output);
 				if (proposal.kind === "progress") {
