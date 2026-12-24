@@ -24,7 +24,7 @@ function recovered(report: DispatchReport): report is RecoveryReport {
 	);
 }
 
-function observe(evidence: Evidence, format: Format) {
+export function observe(evidence: Evidence, format?: Format) {
 	let pending: HostResult["report"];
 	let sawCandidate = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
@@ -52,6 +52,9 @@ function observe(evidence: Evidence, format: Format) {
 			switch (event.kind) {
 				case "started":
 					emit({ type: "started" });
+					break;
+				case "resumed":
+					batch = { runId: event.runId, calls: event.pending };
 					break;
 				case "calls":
 					batch = { runId: event.runId, calls: event.calls };

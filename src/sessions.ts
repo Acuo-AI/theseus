@@ -28,7 +28,12 @@ export type SessionScope = {
 	host?: string;
 };
 export type SessionOptions = SessionScope & { id?: string; title?: string };
-export type SessionSummary = { id: string; title: string; lastInput: string };
+export type SessionSummary = {
+	id: string;
+	title: string;
+	lastInput: string;
+	lastAnswer?: string;
+};
 type Harness = { run(command: Command): AsyncIterable<Event> };
 type Owner = {
 	store?: Store;
@@ -111,17 +116,20 @@ export function listSessions(options: SessionScope = {}): SessionSummary[] {
 	try {
 		const rows = db
 			.prepare(`
-			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput
+			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput,
+				CASE WHEN json_extract(last.state, '$.status') = 'answered'
+					THEN json_extract(last.state, '$.candidate') END AS lastAnswer
 			FROM (SELECT min(position) AS start, max(position) AS end FROM turns GROUP BY session) AS bounds
 			JOIN turns AS first ON first.position = bounds.start
 			JOIN turns AS last ON last.position = bounds.end
 			ORDER BY bounds.end DESC
 		`)
 			.all();
-		return rows.map(({ id, title, lastInput }) => ({
+		return rows.map(({ id, title, lastInput, lastAnswer }) => ({
 			id: String(id),
 			title: String(title),
 			lastInput: String(lastInput),
+			...(typeof lastAnswer === "string" ? { lastAnswer } : {}),
 		}));
 	} finally {
 		db.close();

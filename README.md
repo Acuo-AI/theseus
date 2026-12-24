@@ -76,6 +76,28 @@ Use `--model local` with a host that supports that name. The factory receives `m
 
 A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. The conversation keeps the checked reply, including an explanation if a change was denied or remains unconfirmed. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims. If shutdown fails, a denial or unconfirmed change keeps its original outcome. An otherwise successful answer exits with status 1. Inspect the host's saved records after interruption or a lost reply before sending a second request.
 
+## Chat in the terminal
+
+Start a conversation with a configured model or select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
+
+```sh
+npm exec --offline -- theseus --host ./orders.mjs
+```
+
+Enter sends your message. Ctrl+J adds a line. Use the arrow keys, Home, End, Backspace and Delete to edit. Pasting into a terminal with bracketed paste keeps line breaks and slash commands in your message. Review the text and press Enter to send it. Page Up and Page Down move through the transcript.
+
+While a reply is in progress, Ctrl+C stops the request. If an earlier action succeeded, Theseus reports the confirmed change. Stopping doesn't undo it. For an approval, move between Decline and Allow once with the arrows, then press Enter. Esc leaves the decision open.
+
+| Command | Key | Action |
+| --- | --- | --- |
+| `/new` | Ctrl+N | Start another conversation and keep this one. |
+| `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
+| `/help` | F1 | See the installed commands and controls. |
+
+Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
+
+Run `theseus resume` to choose a conversation or `theseus resume notebook` to select one by name. If the titles and last messages match, compare the last accepted replies before you choose. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
+
 ## Try the standalone preview
 
 The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a version ending in `-test-upgrade` for the upgrade test. Neither needs a registry account.

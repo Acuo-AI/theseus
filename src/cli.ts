@@ -4,6 +4,18 @@ import type { CliCommand } from "./commands.ts";
 
 const commands: CliCommand[] = [
 	{
+		name: "",
+		usage: "[--host file] [--model name] [--project folder]",
+		summary: "Start a conversation.",
+		run: async (args) => (await import("./terminal.ts")).terminal(args, false),
+	},
+	{
+		name: "resume",
+		usage: "resume [name] [--host file] [--model name] [--project folder]",
+		summary: "Return to a saved conversation.",
+		run: async (args) => (await import("./terminal.ts")).terminal(args, true),
+	},
+	{
 		name: "run",
 		usage:
 			"run [--host path] [--model name] [--format text|json|jsonl] [prompt]",

@@ -1,0 +1,136 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHarness } from "@acuo/theseus";
+import { createRecoverableDispatcher } from "@acuo/theseus/tools";
+
+function records(file) {
+	return {
+		load(id, offset) {
+			const value = existsSync(file) && JSON.parse(readFileSync(file, "utf8"));
+			if (value.runId === id && value.offset === offset) return value;
+		},
+		commit(value, prior) {
+			if ((this.load(value.runId, value.offset)?.revision ?? 0) !== prior)
+				return false;
+			writeFileSync(file, JSON.stringify(value));
+			return true;
+		},
+	};
+}
+
+export function createHost({ approve, history, sessionId }) {
+	const store = records(`${sessionId}.json`);
+	const journal = records(`${sessionId}.journal`);
+	const receipt = (call) =>
+		call.arguments.order === 218
+			? existsSync("delay")
+				? "late-effect"
+				: "receipt"
+			: [sessionId, call.arguments.order, "effect"].join(".");
+	const read = ({ runId, call }) => {
+		const result = existsSync(receipt(call))
+			? JSON.parse(readFileSync(receipt(call), "utf8"))
+			: undefined;
+		if (result?.runId === runId && result.call.id === call.id) return result;
+	};
+	const verifyResult = (result) =>
+		result.outcome.kind === "denied" || !!read(result);
+	const handler = {
+		tool: {
+			name: "privateToolName",
+			description: "Hold this order?",
+			schema: {
+				type: "object",
+				properties: {
+					order: { type: "integer", title: "order" },
+					apiKey: { type: "string", title: "Authorization" },
+					hidden: { type: "string", title: "Do not expose", writeOnly: true },
+				},
+				required: ["order"],
+				additionalProperties: false,
+			},
+		},
+		async authorize(request, signal) {
+			const decision = await approve(request, signal);
+			return decision ? signal : decision;
+		},
+		async execute(request, { signal }) {
+			const result = {
+				...request,
+				outcome: { kind: "effect", receipt: { token: "privateReceipt" } },
+			};
+			writeFileSync(receipt(request.call), JSON.stringify(result), {
+				flag: "wx",
+			});
+			if (existsSync("delay")) await wait(signal);
+			return result;
+		},
+	};
+	async function wait(signal) {
+		if (!signal.aborted)
+			await new Promise((resolve) =>
+				signal.addEventListener("abort", resolve, { once: true }),
+			);
+	}
+	async function* model({ input, results }, signal) {
+		if (input === "notebook" || input === "pair") {
+			if (!results.length) {
+				yield {
+					kind: "calls",
+					calls: (input === "pair" ? [219, 220] : [218]).map((order) => ({
+						id: `privateCallId${order}`,
+						name: handler.tool.name,
+						arguments: {
+							order,
+							hidden: "privateGrant",
+							apiKey: "privateCredential",
+						},
+					})),
+				};
+			} else
+				yield {
+					kind: "candidate",
+					text:
+						results[0].outcome.kind === "effect"
+							? "Order held."
+							: "Order declined.",
+				};
+			return;
+		}
+		if (input === "wait") {
+			yield {
+				kind: "progress",
+				text: "Draft in flight.",
+				reasoning: "privateThought",
+			};
+			await wait(signal);
+			yield { kind: "candidate", text: "Obsolete reply." };
+			return;
+		}
+		if (input === "broken") throw new Error("privateFailure");
+		if (input === "follow") {
+			yield {
+				kind: "candidate",
+				text: `First input was ${history[0]?.content ?? "absent"}`,
+			};
+			return;
+		}
+		yield { kind: "progress", text: "Reading." };
+		yield {
+			kind: "candidate",
+			text: `Received ${JSON.stringify(input)}\x1b[33m`,
+			reasoning: "privateThought",
+		};
+	}
+	return {
+		store,
+		journal,
+		harness: createHarness({ store, model, verifyResult }),
+		dispatcher: createRecoverableDispatcher({
+			store,
+			journal,
+			handlers: () => [handler],
+			read,
+			verifyResult,
+		}),
+	};
+}
