@@ -3,6 +3,7 @@ import manifest from "../package.json" with { type: "json" };
 import {
 	Client,
 	type CallToolResult,
+	type Tool as McpTool,
 	type Transport,
 } from "@modelcontextprotocol/client";
 import type { Tool, ToolResult } from "./index.js";
@@ -14,6 +15,7 @@ export interface McpToolOptions {
 	server: string;
 	tool: string;
 	authorize: ToolHandler["authorize"];
+	acceptDefinition?(definition: McpTool): boolean;
 	readResult(
 		reply: CallToolResult,
 		request: ToolRequest,
@@ -40,7 +42,14 @@ async function send<T>(
 }
 
 export async function connectMcpTool(
-	{ transport, server, tool, authorize, readResult }: McpToolOptions,
+	{
+		transport,
+		server,
+		tool,
+		authorize,
+		readResult,
+		acceptDefinition,
+	}: McpToolOptions,
 	signal?: AbortSignal,
 ): Promise<McpConnection | undefined> {
 	const client = new Client(
@@ -78,7 +87,12 @@ export async function connectMcpTool(
 			return;
 		const selected = await send(signal, find);
 		signal?.throwIfAborted();
-		if (!open || !selected) return;
+		if (
+			!open ||
+			!selected ||
+			(acceptDefinition && !acceptDefinition(structuredClone(selected)))
+		)
+			return;
 		const descriptor: Tool = {
 			name: `${encodeURIComponent(server)}/${encodeURIComponent(tool)}`,
 			description: selected.description ?? "",
