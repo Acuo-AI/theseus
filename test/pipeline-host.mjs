@@ -10,11 +10,13 @@ export function createHost(options) {
 	const host = orders({
 		...options,
 		approve: (request, signal) =>
-			mode === "allowed"
-				? true
-				: mode === "denied"
-					? false
-					: approve(request, signal),
+			process.env.TEST_MIX && request.call.id === "hidden-id"
+				? false
+				: mode === "allowed"
+					? true
+					: mode === "denied"
+						? false
+						: approve(request, signal),
 		async *model({ input, results }, signal) {
 			log({ type: "model", input });
 			if (input === "fail") throw new Error("hidden-error");
@@ -45,7 +47,9 @@ export function createHost(options) {
 					kind: "calls",
 					calls: [
 						"hidden-id",
-						...(process.env.TEST_PAIR ? ["hidden-second"] : []),
+						...(process.env.TEST_PAIR || process.env.TEST_MIX
+							? ["hidden-second"]
+							: []),
 					].map((id) => ({ id, name: "hold", arguments: { order: 218 } })),
 				};
 				return;

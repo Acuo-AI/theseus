@@ -194,6 +194,29 @@ try {
 		assert.equal(last.answer, undefined);
 		assert.equal(read().at(-1).attempts, 0);
 	}
+	for (const [access, outcome, code, changes] of [
+		["ask", "needs_approval", 4, 0],
+		["allowed", "unresolved", 6, 1],
+	]) {
+		for (const close of [undefined, "yes"]) {
+			const mixed = invoke([...host, "--format", "jsonl", "hold"], code, "", {
+				TEST_ACCESS: access,
+				TEST_MIX: "yes",
+				TEST_LOST: "yes",
+				TEST_CLOSE: close,
+			});
+			const items = parse(mixed.stdout);
+			assert.equal(items.at(-1).outcome, outcome);
+			assert.equal(items.at(-1).effects, 0);
+			assert.deepEqual(
+				items
+					.filter((item) => item.type === "verified")
+					.map((item) => item.outcome),
+				["denied"],
+			);
+			assert.equal(read().at(-1).changes, changes);
+		}
+	}
 	for (const late of [false, true]) {
 		const result = invoke(
 			[...host, "--format", "jsonl", "hold"],

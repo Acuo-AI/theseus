@@ -94,21 +94,14 @@ function observe(evidence: Evidence, format: Format) {
 				report?.status === "cancelled"
 			)
 				return resultFor(evidence, undefined, "cancelled");
-			if (
-				!result &&
-				(sawCandidate ||
-					evidence.results.some((result) => result.outcome.kind === "denied"))
-			)
-				return resultFor(evidence);
 			if (report?.status === "needs_approval")
 				return resultFor(evidence, undefined, "needs_approval");
-			if (
-				(!result && (!report || report.status === "complete")) ||
-				report?.status === "error" ||
-				report?.status === "invalid"
-			)
+			if (report?.status === "error" || report?.status === "invalid")
 				return resultFor(evidence, undefined, "failed");
-			return resultFor(evidence, undefined, "unresolved");
+			if (result || (report && report.status !== "complete"))
+				return resultFor(evidence, undefined, "unresolved");
+			if (sawCandidate) return resultFor(evidence);
+			return resultFor(evidence, undefined, "failed");
 		},
 	};
 }
