@@ -28,13 +28,24 @@ export type SessionScope = {
 	host?: string;
 };
 export type SessionOptions = SessionScope & { id?: string; title?: string };
-export type SessionSummary = { id: string; title: string; lastInput: string };
+export type SessionSummary = {
+	id: string;
+	title: string;
+	lastInput: string;
+	lastAnswer?: string;
+};
 type Harness = { run(command: Command): AsyncIterable<Event> };
 type Owner = {
 	store?: Store;
 	journal?: RecoveryJournal;
 	engine?: Engine;
 	harness?: Harness;
+};
+export type ApprovalLabel = { description: string; details: string[] };
+type Activity = {
+	approval?: ApprovalLabel;
+	changes: (ApprovalLabel | null)[];
+	unconfirmed?: ApprovalLabel[];
 };
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
@@ -69,6 +80,7 @@ function database(path: string) {
 	try {
 		db.exec(`
 			PRAGMA synchronous = FULL;
+			BEGIN IMMEDIATE;
 			CREATE TABLE IF NOT EXISTS turns (
 				position INTEGER PRIMARY KEY,
 				session TEXT NOT NULL,
@@ -77,6 +89,15 @@ function database(path: string) {
 				external INTEGER NOT NULL,
 				state TEXT NOT NULL CHECK(json_valid(state)),
 				UNIQUE (session, run)
+			);
+			CREATE TABLE IF NOT EXISTS activity (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				approval TEXT CHECK(approval IS NULL OR json_valid(approval)),
+				changes TEXT NOT NULL CHECK(json_valid(changes)),
+				unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 			CREATE TABLE IF NOT EXISTS journal (
 				session TEXT NOT NULL,
@@ -97,8 +118,20 @@ function database(path: string) {
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 		`);
+		if (
+			!db
+				.prepare(
+					"SELECT 1 FROM pragma_table_info('activity') WHERE name='unconfirmed'",
+				)
+				.get()
+		)
+			db.exec(
+				"ALTER TABLE activity ADD COLUMN unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed))",
+			);
+		db.exec("COMMIT");
 		return db;
 	} catch (error) {
+		if (db.isTransaction) db.exec("ROLLBACK");
 		db.close();
 		throw error;
 	}
@@ -111,18 +144,89 @@ export function listSessions(options: SessionScope = {}): SessionSummary[] {
 	try {
 		const rows = db
 			.prepare(`
-			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput
+			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput,
+				CASE WHEN json_extract(last.state, '$.status') = 'answered'
+					THEN json_extract(last.state, '$.candidate') END AS lastAnswer
 			FROM (SELECT min(position) AS start, max(position) AS end FROM turns GROUP BY session) AS bounds
 			JOIN turns AS first ON first.position = bounds.start
 			JOIN turns AS last ON last.position = bounds.end
 			ORDER BY bounds.end DESC
 		`)
 			.all();
-		return rows.map(({ id, title, lastInput }) => ({
+		return rows.map(({ id, title, lastInput, lastAnswer }) => ({
 			id: String(id),
 			title: String(title),
 			lastInput: String(lastInput),
+			...(typeof lastAnswer === "string" ? { lastAnswer } : {}),
 		}));
+	} finally {
+		db.close();
+	}
+}
+
+function transcript(db: DatabaseSync, id: string) {
+	const notes = new Map<string, Activity>();
+	if (
+		db
+			.prepare(
+				"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='activity'",
+			)
+			.get()
+	) {
+		for (const { run, approval, changes, unconfirmed } of db
+			.prepare("SELECT * FROM activity WHERE session=?")
+			.all(id)) {
+			const request =
+				typeof approval === "string" ? JSON.parse(approval) : undefined;
+			const effects: (ApprovalLabel | string | null)[] = JSON.parse(
+				String(changes),
+			);
+			notes.set(String(run), {
+				unconfirmed:
+					typeof unconfirmed === "string" ? JSON.parse(unconfirmed) : [],
+				approval:
+					request?.label ??
+					(request
+						? { description: request.description, details: [] }
+						: undefined),
+				changes: effects.map((effect) =>
+					typeof effect === "string" ? null : effect,
+				),
+			});
+		}
+	}
+	return db
+		.prepare(`
+		SELECT run, json_extract(state, '$.input') AS input,
+			json_extract(state, '$.status') AS status,
+			CASE WHEN json_extract(state, '$.status') = 'answered'
+				THEN json_extract(state, '$.candidate') END AS answer
+		FROM turns WHERE session=? ORDER BY position
+	`)
+		.all(id)
+		.map(({ run, input, status, answer }) => {
+			const activity = notes.get(String(run));
+			return {
+				input: String(input),
+				stopped: status === "cancelled",
+				answer: typeof answer === "string" ? answer : undefined,
+				approval:
+					status === "waiting" || status === "suspended"
+						? activity?.approval
+						: undefined,
+				changes: activity?.changes ?? [],
+				unconfirmed: activity?.unconfirmed ?? [],
+			};
+		});
+}
+
+export function previewSession(options: SessionScope, id: string) {
+	const db = new DatabaseSync(join(folder(options), "sessions.sqlite"), {
+		readOnly: true,
+		timeout: 5000,
+	});
+	try {
+		return transcript(db, id);
 	} finally {
 		db.close();
 	}
@@ -509,6 +613,34 @@ export function openSession(options: SessionOptions = {}) {
 		},
 	};
 
+	function recordActivity(
+		runId: string,
+		revision: number,
+		{ approval, changes, unconfirmed = [] }: Activity,
+	) {
+		save(() => {
+			const turn = last()?.state;
+			if (turn?.runId !== runId || turn.revision !== revision) return;
+			db.prepare(`
+				INSERT INTO activity(session,run,approval,changes,unconfirmed) VALUES (?,?,?,?,?)
+				ON CONFLICT(session,run) DO UPDATE SET
+					approval=excluded.approval,
+					unconfirmed=excluded.unconfirmed,
+					changes=CASE WHEN json_array_length(excluded.changes) > json_array_length(activity.changes)
+						OR (json_type(activity.changes,'$[0]')='text' AND json_array_length(excluded.changes)=json_array_length(activity.changes))
+						THEN excluded.changes ELSE activity.changes END
+			`).run(
+				id,
+				runId,
+				!approval || finished(turn)
+					? null
+					: JSON.stringify({ label: approval }),
+				JSON.stringify(changes),
+				JSON.stringify(unconfirmed),
+			);
+		});
+	}
+
 	function history(): ModelMessage[] {
 		const turns = db
 			.prepare(
@@ -750,6 +882,8 @@ export function openSession(options: SessionOptions = {}) {
 		store,
 		journal,
 		history,
+		transcript: () => transcript(db, id),
+		recordActivity,
 		lastTurn,
 		current,
 		start,
