@@ -612,3 +612,55 @@ test("an old value cannot become a write receipt with the same model text", asyn
 	assert.equal(h.state().revision, 4);
 	assert.equal(h.state().candidate, undefined);
 });
+
+test("a saved tool result cannot add a call to the model's history", async () => {
+	let requests = 0;
+	const h = harness(async function* (turn) {
+		requests++;
+		if (!turn.results.length) yield { kind: "calls", calls: [write] };
+		else if (turn.results.length === 1)
+			yield { kind: "calls", calls: [read("check")] };
+		else yield { kind: "candidate", text: "Checked." };
+	});
+	await h.send(start);
+	await h.submit([{ kind: "effect", receipt: { line: 1 } }]);
+	function reply() {
+		const checkpoint = h.state().checkpoint as {
+			events: {
+				type: string;
+				data: { message: { role: string; content: unknown[] } };
+			}[];
+		};
+		const saved = checkpoint.events.find((e) => e.type === "tool/result");
+		assert.ok(saved);
+		return saved.data.message;
+	}
+	const message = reply();
+	message.role = "user";
+	await assert.rejects(h.submit([{ kind: "value", value: "Saved" }]), /role/);
+	message.role = "tool";
+	message.content.push({
+		type: "tool-call",
+		id: "extra",
+		name: "write",
+		arguments: "{}",
+	});
+	await assert.rejects(
+		h.submit([{ kind: "value", value: "Saved" }]),
+		/Mismatched saved result/,
+	);
+	assert.equal(h.state().revision, 4);
+	assert.equal(requests, 2);
+	await h.send({ ...run, kind: "suspend", revision: 4 });
+	const resume = { ...run, kind: "resume", revision: 5 } as const;
+	const count = h.observed.length;
+	await assert.rejects(h.send(resume), /Mismatched saved result/);
+	assert.equal(h.state().revision, 5);
+	assert.equal(h.observed.length, count);
+	assert.equal(requests, 2);
+	reply().content.pop();
+	assert.equal((await h.send(resume))?.kind, "resumed");
+	await h.submit([{ kind: "value", value: "Saved" }]);
+	assert.equal(h.state().candidate, "Checked.");
+	assert.equal(requests, 3);
+});

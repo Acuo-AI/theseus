@@ -64,12 +64,15 @@ function describe(message: RequestMessage): ModelMessage {
 	for (const block of message.content) {
 		switch (block.type) {
 			case "text":
+				ensure(typeof block.text === "string", "Invalid message text");
 				text.push(block.text);
 				break;
 			case "reasoning":
+				ensure(typeof block.text === "string", "Invalid reasoning text");
 				reasoning.push(block.text);
 				break;
 			case "tool-call":
+				ensure(message.role === "assistant", "Unexpected tool call");
 				calls.push(asCall(block.id, block.name, block.arguments));
 				break;
 			case "tool-addition":
@@ -203,13 +206,17 @@ function restore(
 		const saved = returned[i];
 		if (saved) {
 			const { message } = saved.data;
+			const [reply] = message.content;
 			ensure(
-				saved.sourceEventSeqs?.[0] === event.seq &&
+				isDeepStrictEqual(saved.sourceEventSeqs, [event.seq]) &&
 					saved.data.turn === turnIndex &&
 					saved.data.step === step &&
 					resultKinds[i] === outcomeKind(result) &&
 					message.toolCallId === callId &&
-					matchesContent(describe(message).content, result.outcome) &&
+					message.content.length === 1 &&
+					reply.type === "text" &&
+					typeof reply.text === "string" &&
+					matchesContent(reply.text, result.outcome) &&
 					message.isError ===
 						(result.outcome.kind === "denied" ||
 							result.outcome.kind === "failed"),
