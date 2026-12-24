@@ -63,11 +63,13 @@ type Halt = "cancelled" | "stale" | "unexpected" | "missing";
 type Status = () => Promise<"cancelled" | "stale" | undefined>;
 type Copy = <T>(value: T) => T | undefined;
 
+export type Release = { index: number; reason?: "authorization" };
 type JournalGuard = (
 	journal: RecoveryJournal | undefined,
 	offset: number,
 	record?: RecoveryRecord,
-) => void;
+	releasing?: Release,
+) => Release | undefined;
 const guards = new WeakMap<object, Map<string, JournalGuard>>();
 
 export function watchJournal(
@@ -103,7 +105,11 @@ export function journalGuard(
 	);
 }
 
-function compatible(record: RecoveryRecord, state: RunState, matches: Check) {
+export function compatible(
+	record: RecoveryRecord,
+	state: RunState,
+	matches: Check,
+) {
 	if (
 		record.version !== state.version ||
 		record.runId !== state.runId ||
@@ -233,8 +239,13 @@ export function recoverySession(
 			const snapshot = copy(saved);
 			if (!snapshot || !compatible(snapshot, state, matches))
 				return "unexpected";
-			guard?.(journal, offset, snapshot);
+			const pendingRelease = guard?.(journal, offset, snapshot);
 			record = snapshot;
+			if (
+				pendingRelease &&
+				!(await release(pendingRelease.index, pendingRelease.reason))
+			)
+				return "stale";
 		}
 		if (typeof mode === "object") {
 			const i = record.entries.findIndex((e) => e.kind === "waiting");
@@ -282,6 +293,7 @@ export function recoverySession(
 	}
 
 	function release(index: number, reason?: "authorization") {
+		guard?.(journal, record.offset, record, { index, reason });
 		return update(
 			index,
 			{ kind: "ready", call: record.entries[index].call },

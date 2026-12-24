@@ -41,7 +41,7 @@ Run `mise run test` to exercise [installed session storage](test/sessions.mjs) i
 
 Cover a second process trying to resume the same session, a missing journal, a failed commit and an incompatible checkpoint. Check that a copy can recover while the original remains readable. For host-owned storage, interrupt after the host commits its answer and before the session sees it. Reopen from the original store and verify that the local conversation records the answer once.
 
-The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch and after a confirmed write. A missing, switched or older journal must never repeat the write. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
+The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch, during a reservation and after a write. Advance a copy of the untouched journal with delivery retries. Even a higher revision must preserve evidence for each call in a partial batch. Check that a worker interrupted while releasing an unused reservation can finish the release and ask permission again. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
 
 ## MCP changes
 

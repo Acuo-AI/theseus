@@ -10,7 +10,7 @@ import {
 	createDispatcher,
 	createRecoverableDispatcher,
 } from "@acuo/theseus/tools";
-import { load, save } from "./recovery-host.mjs";
+import { load, notebook, save } from "./recovery-host.mjs";
 
 const options = { directory: "sessions" };
 const exit = 23;
@@ -98,7 +98,15 @@ async function effects(sources, scenario, stage) {
 	const host = hostFor(store, journal);
 	try {
 		if (stage === "launch") {
-			const launch = await session.start(input, host);
+			assert.equal(session.lastTurn(), undefined);
+			const launch = await session.start(
+				input,
+				sources !== "lh"
+					? host
+					: scenario === "before"
+						? { journal }
+						: { harness: host.harness, journal },
+			);
 			save("launch.json", launch);
 			const event = await send(session, host, launch);
 			assert.equal(event.kind, "calls");
@@ -109,9 +117,40 @@ async function effects(sources, scenario, stage) {
 			process.exit(exit);
 		}
 		const launch = load("launch.json");
+		assert.deepEqual(session.lastTurn(), { input, status: "waiting" });
 		const before = await session.current(host);
 		assert.equal(before.runId, launch.runId);
 		assert.equal(before.status, "waiting");
+		if (externalStore) {
+			const wrong = {
+				...host,
+				store: {
+					load: () => ({
+						...before,
+						revision: before.revision + 1,
+						checkpoint: { wrong: true },
+					}),
+				},
+				engine: {
+					validate(state) {
+						if (state.checkpoint?.wrong)
+							throw new Error("Incompatible checkpoint");
+					},
+				},
+			};
+			await assert.rejects(session.current(wrong), /checkpoint/);
+			await assert.rejects(session.resume(wrong), /checkpoint/);
+			assert.deepEqual(await session.current(host), before);
+			if (scenario === "after") {
+				const missing = {
+					...host,
+					store: { load: () => ({ ...before, revision: before.revision + 1 }) },
+					journal: adapter("missing.json"),
+				};
+				await assert.rejects(session.resume(missing), /journal/i);
+				assert.deepEqual(await session.current(host), before);
+			}
+		}
 		const switched = externalJournal ? session.journal : adapter("other.json");
 		await assert.rejects(
 			session.resume({ ...host, journal: switched }),
@@ -232,6 +271,23 @@ async function isolation() {
 			"complete",
 		);
 		await assert.rejects(session.resume(plain), /journal/i);
+		session.close();
+		session = openSession(scope);
+		const hidden = hostFor(adapter(join(project, "hidden.json")), journal);
+		const opaque = { harness: hidden.harness, dispatcher: hidden.dispatcher };
+		await send(session, hidden, await session.start("Observe this", opaque));
+		session.close();
+		session = openSession({ ...scope, id: session.id });
+		assert.deepEqual(session.lastTurn(), {
+			input: "Observe this",
+			status: "answered",
+		});
+		assert.ok(Object.isFrozen(session.lastTurn()));
+		await assert.rejects(session.current(opaque), /host/i);
+		assert.deepEqual(
+			session.history().map((m) => m.content),
+			["Observe this", "Done"],
+		);
 	} finally {
 		session.close();
 		rmSync(project, { recursive: true, force: true });
@@ -311,10 +367,183 @@ async function firstSave(scenario, stage) {
 	}
 }
 
+async function progress(scenario, stage) {
+	const [saved] = listSessions(options);
+	const session = openSession({ ...options, id: saved?.id });
+	const calls =
+		scenario === "partial"
+			? [call, { ...call, id: "b", arguments: { text: "Moss" } }]
+			: [call];
+	const index = calls.length - 1;
+	const controller = new AbortController();
+	const launching = stage === "launch";
+	const release = scenario.startsWith("release");
+	const store = adapter("run.json");
+	const journal = adapter("journal.json");
+	if (launching) {
+		const commit = journal.commit;
+		journal.commit = async (next, previous) => {
+			const entry = next.entries[index];
+			if (previous && entry.kind === "ready" && scenario === "release-before")
+				process.exit(exit);
+			const saved = await commit(next, previous);
+			if (entry.kind === "ready" && !release) save("fork.json", next);
+			if (entry.kind === "started" && scenario === "claim-commit")
+				process.exit(exit);
+			if (entry.kind === "started" && release) controller.abort();
+			if (previous && entry.kind === "ready" && scenario === "release-after")
+				process.exit(exit);
+			if (entry.kind === "stored" && scenario === "result-commit")
+				process.exit(exit);
+			return saved;
+		};
+	}
+	const verifyResult = (result) =>
+		result.outcome.kind === "value"
+			? isDeepStrictEqual(load("decision.json"), {
+					call: result.call,
+					runId: result.runId,
+					occurred: true,
+				})
+			: (load("receipts.json")?.some((item) =>
+					isDeepStrictEqual(item, result),
+				) ?? false);
+	const writer = {
+		...handler,
+		execute(request) {
+			const receipt = notebook({ kind: "append", request });
+			if (launching && scenario === "started") process.exit(exit);
+			if (
+				launching &&
+				request.call.id === calls[index].id &&
+				scenario !== "result-commit"
+			)
+				return;
+			return receipt;
+		},
+	};
+	const dispatcher = createRecoverableDispatcher({
+		store,
+		journal,
+		handlers: () => [writer],
+		verifyResult,
+		read: ({ call }) =>
+			launching
+				? undefined
+				: load("receipts.json")?.find((item) => item.call.id === call.id),
+	});
+	const harness = createHarness({
+		store,
+		verifyResult,
+		async *model(turn) {
+			if (!turn.results.length) yield { kind: "calls", calls };
+			else yield { kind: "candidate", text: "Done" };
+		},
+	});
+	const host = { store, journal, harness, dispatcher };
+	try {
+		if (launching) {
+			const launch = await session.start(input, host);
+			save("permission.json", { runId: launch.runId, calls, scenario });
+			const event = await send(session, host, launch);
+			save("event.json", event);
+			const report = await dispatcher.dispatch(event, controller.signal);
+			if (release) {
+				assert.equal(report.status, "cancelled");
+				assert.equal(load("journal.json").entries[0].kind, "ready");
+			} else {
+				assert.equal(report.status, "missing");
+				if (["waiting", "confirmed"].includes(scenario)) {
+					const next = await dispatcher.dispatch(event);
+					assert.deepEqual(next.unresolved, { runId: launch.runId, call });
+					if (scenario === "confirmed") {
+						const decision = { ...next.unresolved, occurred: true };
+						save("decision.json", decision);
+						assert.ok(await dispatcher.confirm(event, decision));
+					}
+				}
+			}
+			process.exit(exit);
+		}
+		if (stage === "observe") {
+			const event = await send(session, host, await session.resume(host));
+			assert.equal(event.kind, "resumed");
+			save("event.json", event);
+			process.exit(exit);
+		}
+		const before = await session.current(host);
+		const original = await journal.load(before.runId, 0);
+		if (!release) {
+			const fork = adapter("fork.json");
+			const delivery = createRecoverableDispatcher({
+				store,
+				journal: fork,
+				handlers: () => [writer],
+				verifyResult,
+				read: () => undefined,
+			});
+			const event = load("event.json");
+			for (
+				let revision = load("fork.json").revision;
+				revision <= original.revision;
+				revision++
+			)
+				assert.equal((await delivery.retryDelivery(event)).status, "missing");
+			assert.equal(load("fork.json").entries[index].kind, "ready");
+			assert.equal(load("fork.json").revision, original.revision + 1);
+			await assert.rejects(
+				session.resume({ ...host, journal: fork }),
+				/journal/i,
+			);
+			assert.deepEqual(await session.current(host), before);
+			assert.deepEqual(await journal.load(before.runId, 0), original);
+		}
+		const event = await send(session, host, await session.resume(host));
+		const report = await dispatcher.dispatch(event);
+		if (scenario === "claim-commit") {
+			assert.equal(report.status, "missing");
+			assert.deepEqual(report.unresolved, { runId: event.runId, call });
+			assert.equal(load("service.json"), undefined);
+			return;
+		}
+		assert.equal(report.status, "complete");
+		assert.deepEqual(
+			report.results.map((r) => r.call),
+			calls,
+		);
+		assert.equal(
+			(
+				await send(session, host, {
+					kind: "results",
+					runId: event.runId,
+					revision: event.revision,
+					results: report.results,
+				})
+			).kind,
+			"candidate",
+		);
+		const service = load("service.json");
+		assert.deepEqual(
+			service.attempts,
+			calls.map((c) => c.id),
+		);
+		assert.deepEqual(
+			service.lines,
+			calls.map((c) => c.arguments.text),
+		);
+	} finally {
+		session.close();
+	}
+}
+
 function exercise(sources, scenario) {
 	const cwd = mkdtempSync(join(tmpdir(), "session-handoff "));
 	try {
-		for (const stage of ["launch", "reopen"]) {
+		const stages =
+			scenario === "claim-commit"
+				? ["launch", "observe", "reopen"]
+				: ["launch", "reopen"];
+		for (const stage of stages) {
 			const result = spawnSync(
 				process.execPath,
 				[process.argv[1], sources, scenario, stage],
@@ -323,13 +552,13 @@ function exercise(sources, scenario) {
 			assert.ifError(result.error);
 			assert.equal(
 				result.status,
-				stage === "launch" ? exit : 0,
+				stage === "reopen" ? 0 : exit,
 				`${sources} ${scenario} ${stage} ${result.stderr}`,
 			);
 			assert.equal(result.stdout, "");
 			assert.equal(result.stderr, "");
 		}
-		if (sources !== "first")
+		if (sources !== "first" && sources !== "progress")
 			assert.deepEqual(load(join(cwd, "lines.json")), ["Iris"]);
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
@@ -338,8 +567,22 @@ function exercise(sources, scenario) {
 
 const [sources, scenario, stage] = process.argv.slice(2);
 if (sources === "first") await firstSave(scenario, stage);
+else if (sources === "progress") await progress(scenario, stage);
 else if (sources) await effects(sources, scenario, stage);
 else {
+	for (const point of [
+		"uncertain",
+		"started",
+		"waiting",
+		"confirmed",
+		"partial",
+		"claim-commit",
+		"result-commit",
+		"released",
+		"release-before",
+		"release-after",
+	])
+		exercise("progress", point);
 	await isolation();
 	for (const selection of ["lh", "hl", "hh", "ll"])
 		for (const point of ["after", "before"]) exercise(selection, point);
