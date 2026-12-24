@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import type {
 	Adapters,
 	Engine,
+	EngineSession,
+	Json,
 	Model,
 	ModelReply,
 	Request,
@@ -33,7 +35,12 @@ export type Selection =
 
 type Choose = (request: Request & { runId: string }) => Selection | undefined;
 type Reads = Extract<Selection, { kind: "reads" }>;
-type Calls = Extract<ModelReply, { kind: "calls" }>;
+type Decision = Exclude<ModelReply, { kind: "progress" }>;
+type Plan = {
+	group: ToolCall[];
+	access?: AbortSignal;
+	retry?: () => ToolCall[];
+};
 
 function sameRequest(a: ToolCall, b: ToolCall) {
 	return a.name === b.name && isDeepStrictEqual(a.arguments, b.arguments);
@@ -73,12 +80,26 @@ function observation(turn: Turn, options: Reads, tool: Tool, call: ToolCall) {
 		return structuredClone(prior.result);
 }
 
-async function selectReads(
-	turn: Turn,
-	reply: Calls,
-	options: Reads,
-	signal: AbortSignal,
-): Promise<ModelReply> {
+function restore(turn: Turn, checkpoint?: Json) {
+	if (
+		!checkpoint ||
+		typeof checkpoint !== "object" ||
+		Array.isArray(checkpoint) ||
+		checkpoint.engine !== "selection"
+	)
+		return { group: [], checkpoint };
+	const group = checkpoint.group as ToolCall[];
+	if (
+		checkpoint.runId !== turn.runId ||
+		!Array.isArray(group) ||
+		!validateBatch({ ...turn, results: [] }, group)
+	)
+		throw new Error("Invalid selection checkpoint");
+	return { group, checkpoint: checkpoint.inner };
+}
+
+function checked(turn: Turn, reply: Decision): ToolCall[] {
+	if (reply.kind === "candidate") return [];
 	const proposed: ToolCall[] = JSON.parse(JSON.stringify(reply.calls));
 	if (
 		!Array.isArray(proposed) ||
@@ -86,31 +107,73 @@ async function selectReads(
 		!validateBatch(turn, proposed)
 	)
 		throw new Error("Invalid proposed tool calls");
+	return proposed;
+}
+
+async function selectReads(
+	turn: Turn,
+	reply: Decision,
+	options: Reads,
+	signal: AbortSignal,
+	plan: Plan,
+): Promise<ModelReply> {
 	const matches = (call: ToolCall, tools: readonly Tool[]) =>
 		tools.find(
 			(tool) =>
 				tool.name === call.name &&
 				turn.tools.some((entry) => isDeepStrictEqual(entry, tool)),
 		);
+	const proposed = checked(turn, reply);
 	const resolved =
 		options.resolved && proposed.some((call) => matches(call, options.reads));
+	const incoming = proposed.filter(
+		(call) => !resolved || !matches(call, options.discovery ?? []),
+	);
+	const read = (call: ToolCall) => matches(call, options.reads);
+	const group =
+		plan.group.every(read) && incoming.every(read) ? plan.group : [];
+	if (reply.kind === "candidate" && !group.length) return reply;
+	const ids = new Set([
+		...incoming.map((call) => call.id),
+		...turn.results.map((result) => result.call.id),
+	]);
+	const requested = group.map(
+		(member) =>
+			incoming.find((call) => sameRequest(call, member)) ??
+			(ids.has(member.id) ? { ...member, id: randomUUID() } : member),
+	);
+	for (const call of incoming)
+		if (!group.some((member) => sameRequest(call, member)))
+			requested.push(call);
 	const seen: ToolCall[] = [];
 	const selected: { call: ToolCall; grant?: AbortSignal }[] = [];
 	const observations: ToolResult[] = [];
 	let reuse = true;
-	for (const call of proposed) {
+	for (const call of requested) {
 		signal.throwIfAborted();
-		if (resolved && matches(call, options.discovery ?? [])) continue;
-		const tool = matches(call, options.reads);
+		const tool = read(call);
 		if (!tool) {
 			reuse = false;
 			seen.length = 0;
 			selected.push({ call });
 			continue;
 		}
-		if (seen.some((read) => sameRequest(read, call))) continue;
+		if (seen.some((entry) => sameRequest(entry, call))) continue;
 		seen.push(call);
 		const result = reuse && observation(turn, options, tool, call);
+		if (result && turn.results.includes(result) && !incoming.includes(call)) {
+			const fresh =
+				reply.kind === "candidate" &&
+				group.some((member) => isDeepStrictEqual(result.call, member));
+			if (
+				fresh ||
+				result.outcome.kind === "denied" ||
+				result.outcome.kind === "failed"
+			) {
+				observations.push(result);
+				continue;
+			}
+		}
 		if (result && result.outcome.kind === "value") {
 			const grant = await options.current(structuredClone(result), signal);
 			if (grant instanceof AbortSignal && !grant.aborted) {
@@ -122,6 +185,7 @@ async function selectReads(
 		selected.push({ call });
 	}
 	signal.throwIfAborted();
+	plan.group = reuse && seen.length > 1 ? seen : [];
 	const pending = () =>
 		selected
 			.filter(({ grant }) => !grant || grant.aborted)
@@ -134,56 +198,113 @@ async function selectReads(
 		]);
 		try {
 			const text = await options.answer(structuredClone(observations), active);
-			if (!active.aborted) return { kind: "candidate", text };
+			if (!active.aborted) {
+				plan.access = active;
+				plan.retry = pending;
+				return { kind: "candidate", text };
+			}
 		} catch (error) {
 			if (!active.aborted) throw error;
 		}
 		signal.throwIfAborted();
 		calls = pending();
 	}
-	return { ...reply, calls };
+	return reply.kind === "calls"
+		? { ...reply, calls }
+		: { kind: "calls", calls };
 }
 
-function selectedModel(turn: Turn, model: Model, choose: Choose): Model {
+function selectedModel(
+	turn: Turn,
+	model: Model,
+	choose: Choose,
+	signal: AbortSignal,
+	plan: Plan,
+): Model {
 	const { input, instructions, tools, runId } = turn;
 	const options = choose(
 		structuredClone({ input, instructions, tools, runId }),
 	);
+	if (options?.kind !== "reads") plan.group = [];
 	if (!options) return model;
-	return async function* (request, signal, context) {
+	return async function* (request, step, context) {
 		if (context?.purpose === "compaction") {
-			yield* model(request, signal, context);
+			yield* model(request, step, context);
 			return;
 		}
-		signal.throwIfAborted();
+		step.throwIfAborted();
 		if (options.kind === "background") {
 			yield delegate(turn, options);
 			return;
 		}
-		for await (const reply of model(
-			structuredClone(request),
-			signal,
-			context,
-		)) {
-			signal.throwIfAborted();
-			if (!reply.truncated && reply.kind === "calls")
-				yield await selectReads(turn, reply, options, signal);
+		for await (const reply of model(structuredClone(request), step, context)) {
+			step.throwIfAborted();
+			if (
+				!reply.truncated &&
+				(reply.kind === "calls" || reply.kind === "candidate")
+			)
+				yield await selectReads(turn, reply, options, signal, plan);
 			else yield reply;
 		}
 	};
 }
 
 export function selectTools(adapters: Adapters, choose: Choose): Adapters {
-	const { engine, model } = adapters;
-	if (!engine)
-		return {
-			...adapters,
-			model(turn, signal, context) {
-				return selectedModel(turn, model, choose)(turn, signal, context);
-			},
-		};
-	const selected: Engine = (turn, model, signal, session) =>
-		engine(turn, selectedModel(turn, model, choose), signal, session);
-	if (engine.validate) selected.validate = (state) => engine.validate?.(state);
+	const { engine } = adapters;
+	const selected: Engine = async function* (turn, model, signal, session) {
+		const { group, checkpoint } = restore(turn, session?.checkpoint);
+		const plan: Plan = { group };
+		let next = selectedModel(turn, model, choose, signal, plan);
+		for (;;) {
+			let saved: Json | undefined;
+			const inner: EngineSession = {
+				checkpoint: structuredClone(checkpoint),
+				save(value) {
+					saved = structuredClone(value);
+				},
+			};
+			const outputs = engine
+				? engine(turn, next, signal, inner)
+				: next(turn, signal);
+			for await (const output of outputs) {
+				if (!engine && "truncated" in output && output.truncated)
+					throw new Error("Model response cut short");
+				if (session && output.kind === "calls") {
+					if (plan.group.length)
+						session.save({
+							engine: "selection",
+							runId: turn.runId,
+							group: plan.group,
+							...(saved === undefined ? {} : { inner: saved }),
+						});
+					else if (saved !== undefined) session.save(saved);
+				}
+				if (session && output.kind === "candidate")
+					session.candidateAccess = plan.access;
+				yield output;
+				if (output.kind !== "progress") break;
+			}
+			signal.throwIfAborted();
+			if (!plan.access?.aborted || !plan.retry) return;
+			const calls = plan.retry();
+			plan.access = undefined;
+			next = async function* (request, step, context) {
+				if (context?.purpose === "compaction")
+					yield* model(request, step, context);
+				else yield { kind: "calls", calls };
+			};
+		}
+	};
+	selected.validate = (state) => {
+		const { group, checkpoint } = restore(state, state.checkpoint);
+		if (
+			group.length &&
+			!state.pending.every((call) =>
+				group.some((member) => isDeepStrictEqual(member, call)),
+			)
+		)
+			throw new Error("Mismatched selection checkpoint");
+		engine?.validate?.(group.length ? { ...state, checkpoint } : state);
+	};
 	return { ...adapters, engine: selected };
 }

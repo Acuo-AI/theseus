@@ -524,11 +524,227 @@ async function checkSelection(select, engine) {
 	assert.deepEqual(revoked.calls, [repeat]);
 }
 
+async function checkCoverage(select, engine, mode) {
+	const range = {
+		id: "range",
+		name: read.name,
+		arguments: { target: "range", fact: "power" },
+	};
+	const island = {
+		id: "island",
+		name: read.name,
+		arguments: { target: "island", fact: "power" },
+	};
+	const previous = {
+		tool: read,
+		result: {
+			runId: "earlier",
+			call: range,
+			outcome: { kind: "value", value: true },
+		},
+	};
+	const reauthorized = mode === "reauthorized";
+	const single =
+		reauthorized || mode === "before-save" || mode === "during-correction";
+	const fromHost = mode !== "subset";
+	const grant = new AbortController();
+	const islandGrant = new AbortController();
+	const requests = [];
+	const attempts = [];
+	const replies = [];
+	const verified = [];
+	let revokeOnLoad = false;
+	let saved;
+	const store = {
+		load() {
+			if (revokeOnLoad) {
+				revokeOnLoad = false;
+				grant.abort();
+			}
+			return structuredClone(saved);
+		},
+		commit(state, expected) {
+			assert.equal(saved?.revision ?? 0, expected);
+			saved = structuredClone(state);
+			return true;
+		},
+	};
+	const handler = {
+		tool: read,
+		authorize({ call }, signal) {
+			requests.push(call.arguments.target);
+			return !reauthorized &&
+				call.arguments.target === "range" &&
+				grant.signal.aborted
+				? false
+				: signal;
+		},
+		execute(request) {
+			const { target } = request.call.arguments;
+			attempts.push(target);
+			if (mode === "while-dispatching") grant.abort();
+			const result = {
+				...request,
+				outcome: { kind: "value", value: target === "range" && !reauthorized },
+			};
+			replies.push(result);
+			return result;
+		},
+	};
+	const dispatcher = createDispatcher({ store, handlers: () => [handler] });
+	const options = {
+		kind: "reads",
+		reads: [read],
+		previous: fromHost ? [previous] : [],
+		current(result) {
+			if (mode === "mixed" && result.runId !== "earlier") return false;
+			verified.push(result.call.arguments.target);
+			return result.call.arguments.target === "range"
+				? grant.signal
+				: islandGrant.signal;
+		},
+		answer(observations) {
+			if (
+				!grant.signal.aborted &&
+				(reauthorized || mode === "before-save" || mode === "group-revoke")
+			)
+				revokeOnLoad = true;
+			return describe(observations);
+		},
+	};
+	const adapters = {
+		store,
+		engine,
+		async *model({ results }) {
+			if (!results.length)
+				yield { kind: "calls", calls: single ? [range] : [range, island] };
+			else if (mode === "subset")
+				yield { kind: "calls", calls: [{ ...island, id: "again" }] };
+			else yield { kind: "candidate", text: describe(results) };
+		},
+		verifyResult(result) {
+			return result.outcome.kind === "denied"
+				? grant.signal.aborted
+				: replies.some((r) => isDeepStrictEqual(result, r));
+		},
+		answers:
+			mode === "during-correction"
+				? {
+						subjects: ({ results }) =>
+							results.length
+								? []
+								: [
+										{
+											kind: "fact",
+											label: "Range",
+											sources: [{ document: "Observation", value: "on" }],
+										},
+									],
+						claims: () => [],
+						async correct() {
+							await Promise.resolve();
+							grant.abort();
+							return "Range is on.";
+						},
+					}
+				: undefined,
+	};
+	const send = async (command) => {
+		const harness = createHarness(select(adapters, () => options));
+		return (await Array.fromAsync(harness.run(command))).at(-1);
+	};
+	const header = { version: protocolVersion, runId: "kitchen" };
+	let event = await send({
+		...header,
+		kind: "start",
+		input: single ? "Is the range light on?" : "Are the kitchen lights on?",
+		instructions: "",
+		tools: dispatcher.discover(),
+	});
+	const batches = [];
+	while (event.kind === "calls") {
+		assert.ok(batches.length < 2);
+		assert.equal(saved.candidate, undefined);
+		assert.deepEqual(
+			event.calls,
+			event.calls.map((call) =>
+				call.arguments.target === "range" ? range : island,
+			),
+		);
+		batches.push(event.calls.map(({ arguments: args }) => args.target));
+		const report = await dispatcher.dispatch(event);
+		assert.equal(report.status, "complete");
+		const delivery = {
+			...header,
+			kind: "results",
+			revision: event.revision,
+			results: report.results,
+		};
+		if (mode === "mixed") {
+			const original = structuredClone(saved);
+			saved.checkpoint.group[1].arguments.target = "shelf";
+			await assert.rejects(send(delivery), /Mismatched selection checkpoint/);
+			saved = original;
+		}
+		event = await send(delivery);
+	}
+	assert.equal(event.kind, "candidate");
+	const revoked =
+		single || mode === "while-dispatching" || mode === "group-revoke";
+	const expected = reauthorized
+		? "range is off."
+		: single
+			? "range is denied."
+			: revoked
+				? "range is denied. island is off."
+				: "range is on. island is off.";
+	assert.equal(event.text, expected);
+	assert.equal(saved.candidate, expected);
+	assert.deepEqual(
+		batches,
+		single
+			? [["range"]]
+			: revoked
+				? [["island"], ["range"]]
+				: fromHost
+					? [["island"]]
+					: [["range", "island"]],
+	);
+	assert.deepEqual(requests, batches.flat());
+	assert.deepEqual(
+		attempts,
+		reauthorized
+			? ["range"]
+			: single
+				? []
+				: fromHost
+					? ["island"]
+					: ["range", "island"],
+	);
+	assert.deepEqual(
+		saved.results.map(({ call }) => call.arguments.target),
+		requests,
+	);
+	if (!single && fromHost)
+		assert.ok(verified.filter((target) => target === "range").length >= 2);
+}
+
 if (import.meta.main) {
 	const { selectTools } = await import("@acuo/theseus/selection");
 	const dsh = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
-	for (const engine of [undefined, dsh])
+	for (const engine of [undefined, dsh]) {
 		await checkSelection(selectTools, engine);
+		for (const mode of [
+			"before-save",
+			"during-correction",
+			"reauthorized",
+			"subset",
+			"mixed",
+			"while-dispatching",
+			"group-revoke",
+		])
+			await checkCoverage(selectTools, engine, mode);
+	}
 	for (const select of [undefined, selectTools]) {
 		const result = await replay(undefined, false, select);
 		checkCalls(result, Boolean(select));

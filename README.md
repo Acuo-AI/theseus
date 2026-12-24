@@ -200,6 +200,7 @@ import { selectTools } from "@acuo/theseus/selection";
 
 const harness = createHarness(selectTools(adapters, request => {
   const task = tasks.get(request.runId);
+  if (!task) return;
   if (task.backgroundResearch) {
     return { kind: "background", tool: research.tool, argument: "task" };
   }
@@ -221,7 +222,9 @@ Use the complete tool definitions from the host. Include a tool in `reads` only 
 
 For a follow-up, supply earlier verified `{ tool, result }` pairs in `previous`, oldest first. Keep them scoped to this conversation. A refresh ignores earlier runs. Matching checks the tool definition and all arguments, including the target and requested facts. Object key order and call IDs can differ. Only a matching value can be reused. A later failure or denial takes precedence over an earlier value.
 
-Have `current` check the independent record, current definition, permission and freshness for this request. Return `false` to request a fresh read or a live `AbortSignal` to allow reuse. Abort the signal if access or freshness changes. When all proposed reads are covered, `answer` gets the verified observations in request order. When coverage is partial, dispatch only the missing calls. The model can propose the full set again to combine the new observations with earlier ones. Only dispatched calls receive new results.
+Have `current` check the independent record, current definition, permission and freshness for this request. Return `false` to request a fresh read or a live `AbortSignal` to allow reuse. Abort the signal if access or freshness changes. The harness checks access again after any answer correction, immediately before handing a candidate to the store. If the grant expires, only the affected reads go back for fresh authorization.
+
+When some observations are already available, the engine saves the requested group with its checkpoint and dispatches only the missing reads. Use the same selector when resuming. Whether the model answers directly or repeats a subset, `answer` receives the whole group in request order, including any failed or denied reads. Handle those outcomes explicitly. Theseus rechecks earlier observations with `current` and keeps them separate from the new dispatch results.
 
 Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
 
