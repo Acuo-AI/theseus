@@ -40,6 +40,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.notEqual(original.integrity, upgrade.integrity);
 	assert.match(upgrade.version, /-test-upgrade$/);
 	const files = [
+		".build/approval.js",
 		".build/cli.js",
 		".build/client.js",
 		".build/commands.js",

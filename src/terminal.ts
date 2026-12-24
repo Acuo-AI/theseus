@@ -71,13 +71,18 @@ function outcomeText(turn: PublicTurn, compact = false) {
 				: "Needs approval",
 		);
 	if (turn.changes.length) {
-		const changes = turn.changes.filter(Boolean).map(publicText);
+		const changes = turn.changes.flatMap((change) => {
+			if (!change) return [];
+			const action = publicText(change.description).replace(/\s+/g, " ").trim();
+			const target = publicText(change.details.join(", "));
+			return [target ? `“${action}” (${target})` : `“${action}”`];
+		});
 		const count =
 			turn.changes.length === 1
 				? "One change was confirmed."
 				: `${turn.changes.length} changes were confirmed.`;
 		if (compact && changes.length)
-			lines.push(`Confirmed (${changes.join(", ")})`);
+			lines.push(`Confirmed ${changes.join(", ")}`);
 		else lines.push(count, ...changes);
 	}
 	if (turn.approval !== undefined && !compact) {

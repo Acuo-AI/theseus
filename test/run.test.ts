@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Tool, ToolCall } from "../src/index.js";
 import { observe } from "../src/run.ts";
 import {
 	approvalLabel,
@@ -189,4 +190,283 @@ test("approval targets use declared public scalar fields and suppress credential
 		],
 	});
 	assert.equal(view.approval({ runId, call }), undefined);
+});
+
+const consequent = "then";
+
+function targets(
+	schema: Tool["schema"],
+	args: ToolCall["arguments"] = { order: 219, hidden: "privateGrant" },
+) {
+	const name = "privateHandler";
+	return approvalLabel(
+		{ description: "Hold this order?", name, schema },
+		{ id: "privateCall", name, arguments: args },
+	)?.details;
+}
+
+test("references and composition protect credentials without hiding public order numbers", () => {
+	const limited = { type: "string", writeOnly: true };
+	const definitions = {
+		limited,
+		credential: { allOf: [{ $ref: "#/definitions/limited" }] },
+		"a/b~c": { $ref: "#/definitions/credential" },
+		masked: { type: "string", format: "password" },
+		access: { type: "string", description: "Account credential" },
+		nested: {
+			$id: "inner.json",
+			definitions: { limited },
+			$ref: "#/definitions/limited",
+		},
+		loop: { $ref: "#/definitions/loop" },
+	};
+	const cases: Tool["schema"][] = [
+		{ $ref: "#/definitions/limited" },
+		{ allOf: [limited] },
+		{ $ref: "#/definitions/a~1b~0c" },
+		{ allOf: [{ type: "string" }, { $ref: "#/definitions/masked" }] },
+		{ $ref: "#/definitions/access" },
+		{ $ref: "inner.json" },
+		{ $ref: "#/definitions/loop" },
+		{ $ref: "#/definitions/missing" },
+		{ anyOf: [{ type: "string" }, { $ref: "#/definitions/limited" }] },
+		{ oneOf: [{ type: "integer" }, limited] },
+		{ if: { type: "string" }, [consequent]: { writeOnly: true } },
+		{ if: { type: "integer" }, else: { writeOnly: true } },
+	];
+	for (const hidden of cases) {
+		const schema = {
+			$id: "https://example.invalid/order.json",
+			definitions,
+			properties: { order: { type: "integer" }, hidden },
+		};
+		assert.deepEqual(targets(schema), ["order 219"], JSON.stringify(hidden));
+	}
+});
+
+test("object privacy applies across local definitions, patterns, dependencies and branches", () => {
+	const hide = { properties: { hidden: { writeOnly: true } } };
+	const protect = { writeOnly: true };
+	const fields = {
+		properties: { order: { type: "integer" }, hidden: { type: "string" } },
+	};
+	const cases: Tool["schema"][] = [
+		{ allOf: [hide] },
+		{
+			allOf: [{ $ref: "#/definitions/restricted" }],
+			definitions: { restricted: hide },
+		},
+		{ anyOf: [{}, hide] },
+		{ oneOf: [{ required: ["absent"] }, hide] },
+		{ if: { required: ["order"] }, [consequent]: hide },
+		{ if: { required: ["absent"] }, else: hide },
+		{ dependencies: { order: hide } },
+		{ dependentSchemas: { order: hide } },
+		{ patternProperties: { "^hi": protect } },
+		{ allOf: [{ properties: { order: {} }, additionalProperties: protect }] },
+		{ allOf: [{ properties: { order: {} }, unevaluatedProperties: protect }] },
+		{ propertyNames: { if: { const: "hidden" }, [consequent]: protect } },
+	];
+	for (const rules of cases)
+		assert.deepEqual(
+			targets({ ...fields, ...rules }),
+			["order 219"],
+			JSON.stringify(rules),
+		);
+	for (const rules of [
+		protect,
+		{ allOf: [protect] },
+		{ anyOf: [{}, protect] },
+		{ if: { required: ["hidden"] }, [consequent]: protect },
+		{ $ref: "#/definitions/whole", definitions: { whole: protect } },
+	] as Tool["schema"][])
+		assert.deepEqual(
+			targets({ ...fields, ...rules }),
+			[],
+			JSON.stringify(rules),
+		);
+});
+
+test("public composed fields retain their titles and only apply matching alternatives", () => {
+	const schema: Tool["schema"] = {
+		$schema: "https://json-schema.org/draft/2020-12/schema",
+		$id: "https://example.invalid/requests.json",
+		$defs: {
+			target: { $anchor: "target", type: "integer", title: "Order number" },
+			client: {
+				properties: {
+					order: { $ref: "#target" },
+					hidden: { $ref: "#/$defs/limited" },
+				},
+			},
+			limited: { type: "string", writeOnly: true },
+		},
+		allOf: [
+			{
+				oneOf: [{ type: "array", writeOnly: true }, { $ref: "#/$defs/client" }],
+			},
+			{
+				if: { properties: { order: { const: 220 } } },
+				[consequent]: { writeOnly: true },
+			},
+			{
+				properties: {
+					order: {
+						anyOf: [{ type: "string", writeOnly: true }, { type: "integer" }],
+					},
+				},
+			},
+		],
+		unevaluatedProperties: { writeOnly: true },
+	};
+	assert.deepEqual(targets(schema), ["Order number 219"]);
+	assert.deepEqual(targets(schema, { order: 220, hidden: "privateGrant" }), []);
+	assert.deepEqual(
+		targets({
+			patternProperties: {
+				"^ord": { type: "integer" },
+				"^hid": { writeOnly: true },
+			},
+		}),
+		["order 219"],
+	);
+	assert.deepEqual(
+		targets({
+			properties: {
+				order: {
+					if: { type: "string" },
+					[consequent]: { writeOnly: true },
+					else: { title: "Order" },
+				},
+			},
+		}),
+		["Order 219"],
+	);
+});
+
+test("dynamic and recursive privacy annotations never expose a credential or hide its public sibling", () => {
+	const hidden = { writeOnly: true };
+	const order = { type: "integer" };
+	const cases: Tool["schema"][] = [
+		{
+			$schema: "https://json-schema.org/draft/2020-12/schema",
+			$defs: {
+				scoped: { $dynamicAnchor: "value", ...hidden },
+				inner: {
+					$id: "field.json",
+					$defs: { value: { $dynamicAnchor: "value", type: "string" } },
+					$dynamicRef: "#value",
+				},
+			},
+			properties: { order, hidden: { $ref: "field.json" } },
+		},
+		{
+			$schema: "https://json-schema.org/draft/2019-09/schema",
+			$defs: {
+				limited: {
+					$id: "field.json",
+					$recursiveAnchor: true,
+					anyOf: [
+						{ type: "string", ...hidden },
+						{ type: "object", properties: { nested: { $recursiveRef: "#" } } },
+					],
+				},
+			},
+			properties: { order, hidden: { $ref: "field.json" } },
+		},
+		{
+			definitions: {
+				a: { $ref: "#/definitions/b" },
+				b: { $ref: "#/definitions/a" },
+			},
+			properties: { hidden: { $ref: "#/definitions/b" }, order },
+		},
+		{ properties: { hidden: { $ref: "#/%E0" }, order } },
+	];
+	for (const schema of cases)
+		assert.deepEqual(targets(schema), ["order 219"], JSON.stringify(schema));
+});
+
+test("later tool changes cannot relabel an earlier request or expose its protected fields", () => {
+	const name = "privateHandler";
+	const tool = {
+		name,
+		description: "Hold this order?",
+		schema: {
+			properties: { hidden: { writeOnly: true }, order: { type: "integer" } },
+		},
+	};
+	const replacement = {
+		name,
+		description: "Ship this order?",
+		schema: {
+			properties: { hidden: { type: "string" }, order: { type: "integer" } },
+		},
+	};
+	const first = {
+		id: "first",
+		name,
+		arguments: { order: 219, hidden: "privateGrant" },
+	};
+	const next = {
+		id: "second",
+		name,
+		arguments: { order: 220, hidden: "privateGrant" },
+	};
+	const runId = "current";
+	for (const resumed of [false, true]) {
+		const evidence: Evidence = {
+			results: [],
+			expected: [],
+			tools: resumed ? [tool] : undefined,
+		};
+		const view = observe(evidence);
+		let current = resumed ? replacement : tool;
+		view.prepare({ dispatcher: { discover: () => [current] } });
+		if (resumed)
+			view.event({
+				kind: "resumed",
+				version: 1,
+				runId,
+				revision: 2,
+				pending: [first],
+			});
+		else
+			view.event({
+				kind: "calls",
+				version: 1,
+				runId,
+				revision: 2,
+				calls: [first],
+			});
+		assert.deepEqual(view.approval({ runId, call: first }), {
+			description: tool.description,
+			details: ["order 219"],
+		});
+		current = replacement;
+		const result = {
+			runId,
+			call: first,
+			outcome: { kind: "effect" as const, receipt: {} },
+		};
+		view.event({
+			kind: "accepted",
+			version: 1,
+			runId,
+			revision: 3,
+			results: [result],
+		});
+		evidence.results.push(result);
+		view.event({
+			kind: "calls",
+			version: 1,
+			runId,
+			revision: 4,
+			calls: [next],
+		});
+		assert.deepEqual(view.approval({ runId, call: next }), {
+			description: tool.description,
+			details: ["order 220"],
+		});
+	}
 });

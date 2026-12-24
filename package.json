@@ -40,6 +40,7 @@
 		".build/terminal-editor.js",
 		".build/terminal-view.js",
 		".build/terminal.js",
+		".build/approval.js",
 		".build/index.js",
 		".build/index.d.ts",
 		".build/tools.js",

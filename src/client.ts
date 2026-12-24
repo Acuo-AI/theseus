@@ -98,7 +98,10 @@ export async function perform({
 				: await session.start(input, host);
 		if (request.kind === "resume") {
 			const state = await session.current(host);
-			if (state) evidence.results.push(...structuredClone(state.results));
+			if (state) {
+				evidence.tools = structuredClone(state.tools);
+				evidence.results.push(...structuredClone(state.results));
+			}
 		}
 		delegated = true;
 		return await runHost(host, request, {

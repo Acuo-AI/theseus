@@ -45,8 +45,12 @@ export function createHost({ approve, history, sessionId }) {
 				: "Hold this order?",
 			schema: {
 				type: "object",
+				definitions: {
+					limited: { type: "string", writeOnly: true },
+					reference: { type: "integer" },
+				},
 				properties: {
-					order: { type: "integer" },
+					order: { allOf: [{ $ref: "#/definitions/reference" }] },
 					shippingMethod: { type: "string" },
 					access_token: { type: "string" },
 					apikey: { type: "string" },
@@ -57,13 +61,16 @@ export function createHost({ approve, history, sessionId }) {
 					metadata: { type: "object" },
 					batch: { type: "array" },
 					apiKey: { type: "string", title: "Authorization" },
-					hidden: { type: "string", title: "Do not expose", writeOnly: true },
+					hidden: { $ref: "#/definitions/limited" },
+					memo: { allOf: [{ type: "string", writeOnly: true }] },
 				},
 				required: ["order"],
 				additionalProperties: false,
 			},
 		},
 		async authorize(request, signal) {
+			if (request.call.arguments.order === 219 && existsSync("preapproved"))
+				return signal;
 			const decision = await approve(request, signal);
 			return decision ? signal : decision;
 		},
@@ -79,6 +86,14 @@ export function createHost({ approve, history, sessionId }) {
 			return result;
 		},
 	};
+	const ship = {
+		...handler,
+		tool: {
+			...handler.tool,
+			name: "privateDispatch",
+			description: "Ship this order?",
+		},
+	};
 	async function wait(signal) {
 		if (!signal.aborted)
 			await new Promise((resolve) =>
@@ -92,10 +107,14 @@ export function createHost({ approve, history, sessionId }) {
 					kind: "calls",
 					calls: (input === "pair" ? [219, 220] : [218]).map((order) => ({
 						id: `privateCallId${order}`,
-						name: handler.tool.name,
+						name:
+							order === 219 && existsSync("ship")
+								? ship.tool.name
+								: handler.tool.name,
 						arguments: {
 							order,
 							hidden: "privateGrant",
+							memo: "privateMemo",
 							apiKey: "privateCredential",
 							access_token: "privateAuth",
 							apikey: "privateKey",
@@ -151,7 +170,7 @@ export function createHost({ approve, history, sessionId }) {
 		dispatcher: createRecoverableDispatcher({
 			store,
 			journal,
-			handlers: () => [handler],
+			handlers: () => [handler, ship],
 			read,
 			verifyResult,
 		}),

@@ -42,7 +42,7 @@ type Owner = {
 	harness?: Harness;
 };
 export type ApprovalLabel = { description: string; details: string[] };
-type Activity = { approval?: ApprovalLabel; changes: string[] };
+type Activity = { approval?: ApprovalLabel; changes: (ApprovalLabel | null)[] };
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
 type Turn = Pick<
@@ -158,10 +158,20 @@ function transcript(db: DatabaseSync, id: string) {
 		for (const { run, approval, changes } of db
 			.prepare("SELECT run,approval,changes FROM activity WHERE session=?")
 			.all(id)) {
+			const request =
+				typeof approval === "string" ? JSON.parse(approval) : undefined;
+			const effects: (ApprovalLabel | string | null)[] = JSON.parse(
+				String(changes),
+			);
 			notes.set(String(run), {
 				approval:
-					typeof approval === "string" ? JSON.parse(approval) : undefined,
-				changes: JSON.parse(String(changes)),
+					request?.label ??
+					(request
+						? { description: request.description, details: [] }
+						: undefined),
+				changes: effects.map((effect) =>
+					typeof effect === "string" ? null : effect,
+				),
 			});
 		}
 	}
@@ -595,11 +605,14 @@ export function openSession(options: SessionOptions = {}) {
 				ON CONFLICT(session,run) DO UPDATE SET
 					approval=excluded.approval,
 					changes=CASE WHEN json_array_length(excluded.changes) > json_array_length(activity.changes)
+						OR (json_type(activity.changes,'$[0]')='text' AND json_array_length(excluded.changes)=json_array_length(activity.changes))
 						THEN excluded.changes ELSE activity.changes END
 			`).run(
 				id,
 				runId,
-				!approval || finished(turn) ? null : JSON.stringify(approval),
+				!approval || finished(turn)
+					? null
+					: JSON.stringify({ label: approval }),
 				JSON.stringify(changes),
 			);
 		});

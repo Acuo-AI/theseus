@@ -32,10 +32,10 @@ export function observe(evidence: Evidence, format?: Format) {
 	let revision = 0;
 	let resumed = false;
 	let discover: (() => Tool[]) | undefined;
-	let tools: Tool[] = [];
+	let tools: Tool[] | undefined;
 	const labelFor = (call: ToolCall) =>
 		approvalLabel(
-			tools.find((tool) => tool.name === call.name),
+			tools?.find((tool) => tool.name === call.name),
 			call,
 		);
 	let sawCandidate = false;
@@ -77,7 +77,7 @@ export function observe(evidence: Evidence, format?: Format) {
 			if (event.runId !== runId || event.revision < revision) return;
 			revision = event.revision;
 			if (event.kind === "calls" || event.kind === "resumed")
-				tools = discover?.() ?? [];
+				tools ??= evidence.tools ?? structuredClone(discover?.() ?? []);
 			switch (event.kind) {
 				case "started":
 					emit({ type: "started" });
@@ -132,10 +132,7 @@ export function observe(evidence: Evidence, format?: Format) {
 					.filter(
 						(item) => item.runId === runId && item.outcome.kind === "effect",
 					)
-					.map(({ call }) => {
-						const label = labelFor(call);
-						return label?.details.join(", ") || label?.description || "";
-					});
+					.map(({ call }) => labelFor(call) ?? null);
 				if (approval || resumed || changes.length)
 					session.recordActivity(runId, revision, {
 						approval: approval

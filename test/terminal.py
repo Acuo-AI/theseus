@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import pty
 import re
@@ -166,7 +167,7 @@ def unfinished():
             wait_for(b"Enter to continue.", b"\x1b")
             data = wait_for(b"Tab to preview.", b"/sessions\r")
             assert b"> pair / Needs approval (order 219)" in data
-            assert b"pair / Needs approval (order 220) / Confirmed (order 219)" in data
+            assert "pair / Needs approval (order 220) / Confirmed “Hold this order?” (order 219)".encode() in data
         with terminal(home, "terminal-host.mjs", "resume", "pair") as wait_for:
             wait_for(b"Tab to preview.")
             wait_for(b"> pair / Needs approval (order 220)", b"\x1b[B")
@@ -181,6 +182,47 @@ def unfinished():
             assert b"order 220" in again and b"order 219" not in again
             wait_for(b"Enter to continue.", b"\x1b")
             assert len(list(Path(home).glob("*.effect"))) == 1
+
+
+def distinct_actions():
+    hold = "“Hold this order?” (order 219)".encode()
+    ship = "“Ship this order?” (order 219)".encode()
+    pending = b"Hold this order? (order 220)"
+    first = b"> pair / Needs approval (order 220) / Confirmed " + ship
+    second = b"pair / Needs approval (order 220) / Confirmed " + hold
+    with tempfile.TemporaryDirectory() as home:
+        with terminal(home, "terminal-host.mjs") as wait_for:
+            wait_for(b"Ctrl+D to exit.")
+            wait_for(b"Ctrl+D to exit.", size=(80, 24))
+            for action, label in [(b"Hold this order?", hold), (b"Ship this order?", ship)]:
+                if label == ship:
+                    wait_for(b"Ctrl+D to exit.", b"\x0e")
+                    Path(home, "ship").touch()
+                prompt = wait_for(b"> Decline", b"pair\r")
+                assert b"order 219" in prompt and action in prompt, prompt
+                wait_for(b"order 220", b"\x1b[B\r")
+                saved = wait_for(b"Enter to continue.", b"\x1b")
+                assert label in saved and pending in saved, saved
+            picker = wait_for(b"Tab to preview.", b"/sessions\r")
+            assert first in picker and second in picker, picker
+            preview = wait_for(b"Up/down to scroll.", b"\t")
+            assert ship in preview and pending in preview and hold not in preview, preview
+        with terminal(home, "terminal-host.mjs", "resume", "pair") as wait_for:
+            wait_for(b"Tab to preview.")
+            picker = wait_for(b"Tab to preview.", size=(80, 24))
+            assert first in picker and second in picker, picker
+            wait_for(b"> " + second, b"\x1b[B")
+            preview = wait_for(b"Up/down to scroll.", b"\t")
+            assert hold in preview and pending in preview and ship not in preview, preview
+            wait_for(b"Tab to preview.", b"\x1b")
+            opened = wait_for(b"Enter to continue.", b"\r")
+            assert hold in opened and pending in opened and ship not in opened, opened
+            again = wait_for(b"> Decline", b"\r")
+            assert b"order 220" in again and b"Hold this order?" in again, again
+            wait_for(b"Enter to continue.", b"\x1b")
+        receipts = [json.loads(path.read_text())["call"] for path in Path(home).glob("*.effect")]
+        assert sorted(call["name"] for call in receipts) == ["privateDispatch", "privateToolName"]
+        assert all(call["arguments"]["order"] == 219 for call in receipts)
 
 
 def resume_orders():
@@ -205,4 +247,5 @@ approval()
 picker()
 paging()
 unfinished()
+distinct_actions()
 resume_orders()

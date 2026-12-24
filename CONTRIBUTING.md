@@ -33,7 +33,7 @@ Run `mise run test`. The [installed terminal checks](test/terminal.mjs) drive th
 
 For a manual check in the installed preview, run `npm exec --offline -- theseus --host ./orders.mjs`. Ask for the ship date, start a new conversation and reopen the first one. Try “Hold order 218” and press Esc. Continue with Enter. Press Esc and Ctrl+D, reopen with `npm exec --offline -- theseus resume --host ./orders.mjs` and verify the same order needs a decision. Decline the hold. Repeat at 52 and 51 columns and with `NO_COLOR=1`. Only the wider window should have a five-line mark. The current selection must remain visible in plain text and the shell should retain its original colors on exit.
 
-Check approval prompts with an untitled order field next to a credential marked `writeOnly`. Confirm one order and leave the next pending with Esc. Check the picker, Tab preview and reopened conversation for the right order numbers and no credential or receipt data. With a multiline draft, page through every reply in both directions and verify the submitted message matches the draft.
+Check an untitled order field alongside credentials marked `writeOnly` through `$ref` and `allOf`. Hold an order, then leave a second order pending with Esc. Repeat with a different action on the first order. Compare the saved activity with the two receipts. Verify both actions and order numbers in the picker, Tab preview and reopened conversation. Check that credentials, handler names and receipt data stay out of those views and every script format. With a multiline draft, page through every reply in both directions and verify the submitted message matches the draft.
 
 ## Run interface changes
 

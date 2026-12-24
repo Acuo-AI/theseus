@@ -15,7 +15,11 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import { listSessions, openSession } from "@acuo/theseus/sessions";
+import {
+	listSessions,
+	openSession,
+	previewSession,
+} from "@acuo/theseus/sessions";
 
 const project = mkdtempSync(resolve("terminal project "));
 const host = realpathSync("terminal-host.mjs");
@@ -61,6 +65,9 @@ const emulate = [
 ].join(";");
 const launch = (...args) => start("../terminal-host.mjs", ...args);
 function start(modulePath, ...args) {
+	return startIn(options, modulePath, ...args);
+}
+function startIn(location, modulePath, ...args) {
 	const worker = spawn(
 		process.execPath,
 		[
@@ -71,7 +78,7 @@ function start(modulePath, ...args) {
 			"--host",
 			modulePath,
 		],
-		options,
+		location,
 	);
 	let screen = "",
 		errors = "",
@@ -298,7 +305,7 @@ await waiting.see("Enter to continue.", "\x1b");
 await waiting.leave();
 const pair = launch("resume", "pair");
 await pair.see("> pair / Needs approval (order 219)");
-await pair.see("pair / Stopped. / Confirmed (order 219)");
+await pair.see("pair / Stopped. / Confirmed “Hold this order?” (order 219)");
 await pair.see("Approval is still needed.", "\t");
 await pair.see("order 219");
 await pair.see("> pair / Needs approval (order 219)", "\x1b");
@@ -316,7 +323,8 @@ const partialId = saved()[0].id;
 await archive.see(idle, "/new\r");
 await archive.see("order 219", "pair\r");
 await archive.see("Enter to continue.", "\x1b");
-const earlier = "pair / Needs approval (order 220) / Confirmed (order 219)";
+const earlier =
+	"pair / Needs approval (order 220) / Confirmed “Hold this order?” (order 219)";
 const untouched = "pair / Needs approval (order 219)";
 await archive.see(untouched, "/sessions pair\r");
 await archive.see(earlier);
@@ -351,7 +359,9 @@ try {
 	assert.deepEqual(heldSession.history(), []);
 	assert.deepEqual(turn.approval.details, ["order 220"]);
 	assert.equal(turn.changes.length, 1);
-	assert.match(turn.changes[0], /order 219/);
+	assert.deepEqual(turn.changes, [
+		{ description: "Hold this order?", details: ["order 219"] },
+	]);
 	assert.doesNotMatch(
 		JSON.stringify(turn),
 		/private|786501|receipt|runId|callId/,
@@ -418,6 +428,127 @@ await same.see("> same / done / red", "\x1b");
 await same.see('Received "red"', "\r");
 await same.see(idle);
 await same.leave();
+
+const scripts = mkdtempSync(resolve("scripts "));
+const scope = {
+	host,
+	project: scripts,
+	directory: join(scripts, ".theseus", "sessions"),
+};
+const isolatedOptions = {
+	...options,
+	cwd: scripts,
+	env: { ...env, HOME: scripts, USERPROFILE: scripts },
+};
+writeFileSync(join(scripts, "preapproved"), "");
+const runScript = (format) => {
+	const result = spawnSync(
+		process.execPath,
+		[executable, "run", "--host", host, "--format", format],
+		{ ...isolatedOptions, input: "pair" },
+	);
+	assert.ifError(result.error);
+	assert.equal(result.status, 4, result.stderr + result.stdout);
+	assert.doesNotMatch(
+		result.stdout + result.stderr,
+		/private|786501|receipt|hidden|memo/i,
+	);
+	if (format === "text") assert.match(result.stderr, /Approval is required/);
+	else {
+		const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
+		assert.equal(last.outcome, "needs_approval");
+		assert.equal(last.effects, 1);
+	}
+	const [{ id }] = listSessions(scope);
+	const turns = previewSession(scope, id);
+	const reopened = openSession({ ...scope, id });
+	try {
+		assert.deepEqual(reopened.transcript(), turns);
+		assert.deepEqual(reopened.history(), []);
+	} finally {
+		reopened.close();
+	}
+	const [turn] = turns;
+	const shipped = existsSync(join(scripts, "ship"));
+	const action = shipped ? "Ship this order?" : "Hold this order?";
+	assert.deepEqual(turn.approval, {
+		description: "Hold this order?",
+		details: ["order 220"],
+	});
+	assert.deepEqual(turn.changes, [
+		{ description: action, details: ["order 219"] },
+	]);
+	const receipt = JSON.parse(
+		readFileSync(join(scripts, `${id}.219.effect`), "utf8"),
+	);
+	assert.equal(
+		receipt.call.name,
+		shipped ? "privateDispatch" : "privateToolName",
+	);
+	assert.ok(!existsSync(join(scripts, `${id}.220.effect`)));
+	return id;
+};
+const savedHold = runScript("text");
+runScript("json");
+writeFileSync(join(scripts, "ship"), "");
+const savedShip = runScript("jsonl");
+const [folder] = readdirSync(scope.directory);
+const activity = new DatabaseSync(
+	join(scope.directory, folder, "sessions.sqlite"),
+);
+try {
+	const rows = activity
+		.prepare("SELECT session,approval,changes FROM activity")
+		.all();
+	assert.equal(rows.length, 3);
+	for (const row of rows) {
+		assert.doesNotMatch(
+			row.approval + row.changes,
+			/private|786501|receipt|hidden|memo/i,
+		);
+		assert.match(row.approval, /Hold this order\?.*order 220/);
+		assert.match(
+			row.changes,
+			row.session === savedShip
+				? /Ship this order\?.*order 219/
+				: /Hold this order\?.*order 219/,
+		);
+	}
+	activity
+		.prepare("UPDATE activity SET approval=?,changes=? WHERE session=?")
+		.run(
+			JSON.stringify({
+				description: "Hold this order?",
+				details: ["hidden privateGrant"],
+			}),
+			JSON.stringify(["hidden privateGrant"]),
+			savedHold,
+		);
+} finally {
+	activity.close();
+}
+const legacy = previewSession(scope, savedHold);
+assert.doesNotMatch(JSON.stringify(legacy), /private|hidden/);
+assert.equal(legacy[0].changes.length, 1);
+assert.equal(legacy[0].approval.description, "Hold this order?");
+for (const [id, description] of [
+	[savedShip, "Ship this order?"],
+	[savedHold, "Hold this order?"],
+]) {
+	const savedRun = startIn(isolatedOptions, host, "resume", id);
+	await savedRun.see("One change was confirmed.");
+	await savedRun.see("Enter to continue.");
+	await savedRun.see("order 220", "\r");
+	await savedRun.see("Enter to continue.", "\x1b");
+	await savedRun.leave();
+	const [turn] = previewSession(scope, id);
+	assert.deepEqual(turn.approval, {
+		description: "Hold this order?",
+		details: ["order 220"],
+	});
+	assert.deepEqual(turn.changes, [{ description, details: ["order 219"] }]);
+	assert.ok(!existsSync(join(scripts, `${id}.220.effect`)));
+}
 
 writeFileSync(join(project, "delay"), "");
 const stopped = launch();
