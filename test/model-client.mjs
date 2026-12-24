@@ -27,6 +27,14 @@ const options = {
 };
 const observed = [];
 let mode = "text";
+const malformed = [
+	"duplicate",
+	"wrong",
+	"rounded",
+	"empty-type",
+	"partial-json",
+	"partial-stream",
+];
 const list = Array.from(
 	{ length: 100 },
 	(_, i) => `${String(i).padStart(3, "0")} 0123456789ab`,
@@ -55,24 +63,35 @@ const server = createServer(async (req, res) => {
 	observed.push({ source, body });
 	if (mode === "unknown") return res.writeHead(404).end(credential);
 	if (mode === "unreachable") return res.writeHead(503).end(credential);
-	if (mode === "duplicate" || mode === "wrong") {
+	if (malformed.includes(mode)) {
 		const call = (name, args) => ({
 			id: "one",
 			type: "function",
 			index: 0,
 			function: { name, arguments: args },
 		});
-		const tool_calls =
-			mode === "duplicate"
-				? [call("shippingDate", '{"or'), call("", 'der":218}')]
-				: [call("shippingDate", '{"order":"218"}')];
+		const truncated = mode.startsWith("partial-");
+		const args = {
+			wrong: '{"order":"218"}',
+			rounded: '{"order":218.000000000000001}',
+			"empty-type": '{"order":218}',
+		};
+		const tool_calls = [call("shippingDate", args[mode] ?? '{"or')];
+		if (mode === "duplicate") tool_calls.push(call("", 'der":218}'));
+		if (mode === "partial-stream" || mode === "empty-type") {
+			if (mode === "empty-type") tool_calls[0].type = "";
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			send({ tool_calls });
+			send({}, truncated ? "length" : "tool_calls");
+			return res.end("data: [DONE]\n\n");
+		}
 		res.writeHead(200, { "content-type": "application/json" });
 		return res.end(
 			JSON.stringify({
 				choices: [
 					{
 						index: 0,
-						finish_reason: "tool_calls",
+						finish_reason: truncated ? "length" : "tool_calls",
 						message: { role: "assistant", tool_calls },
 					},
 				],
@@ -129,7 +148,14 @@ const server = createServer(async (req, res) => {
 				tool_calls: [
 					{
 						index: 0,
-						function: { arguments: mode === "invalid" ? "}" : "218}" },
+						function: {
+							arguments:
+								mode === "invalid"
+									? "}"
+									: mode === "read"
+										? "2.180e+2}"
+										: "218}",
+						},
 					},
 				],
 			},
@@ -159,7 +185,7 @@ await once(server, "listening");
 const base = `http://127.0.0.1:${server.address().port}`;
 const idle = "Ctrl+D to exit.";
 const launch = (...args) => interactive(options, ...args);
-function add(name, source = name) {
+function add(name, source = name, context = 8192, output = 512) {
 	const remote = source === "hosted";
 	return `${[
 		"/model add",
@@ -168,7 +194,7 @@ function add(name, source = name) {
 		`${source}-id`,
 		"--url",
 		`${base}/${source}/v1`,
-		"--context 8192 --output 512",
+		`--context ${context} --output ${output}`,
 		...(remote ? ["--key-env MOCK_MODEL_KEY"] : []),
 	].join(" ")}\r`;
 }
@@ -272,7 +298,7 @@ try {
 	const saved = settings();
 	const setup = launch();
 	await setup.see(idle);
-	await setup.see("Check the model name", add("local").replace("8192", "256"));
+	await setup.see("Check the model name", add("local", "local", 256));
 	await setup.see(idle);
 	await setup.see(
 		"API key",
@@ -400,21 +426,27 @@ try {
 		assert.doesNotMatch(JSON.stringify(latest()), /private/);
 		assert.deepEqual(latest().history, []);
 	}
-	for (const bad of ["duplicate", "wrong"]) {
+	for (const bad of malformed) {
 		mode = bad;
+		const selected = bad === "partial-stream" ? "local" : "hosted";
 		const before = observed.length;
 		const events = await run(
 			[
 				...usingHost,
 				"--model",
-				"hosted",
+				selected,
 				"--format",
 				"jsonl",
 				"When does order 218 ship?",
 			],
 			1,
 		);
-		assert.match(events, /invalid tool arguments/);
+		assert.match(
+			events,
+			bad.startsWith("partial-")
+				? /token limit.+output budget/
+				: /invalid tool arguments/,
+		);
 		assert.doesNotMatch(events, /requested|verified/);
 		assert.equal(observed.length, before + 1);
 		const failed = latest(true);
@@ -426,13 +458,13 @@ try {
 			failed.last.id,
 			...usingHost,
 			"--model",
-			"local",
+			selected === "local" ? "hosted" : "local",
 		);
 		await retry.see("Enter to continue.");
 		await retry.see("Ships on May 12.", "\r");
 		await retry.see(idle);
 		await retry.leave();
-		assert.equal(observed.at(-1).source, "hosted");
+		assert.equal(observed.at(-1).source, selected);
 		assert.equal(latest(true).turn.status, "answered");
 	}
 	const hold = [
@@ -619,7 +651,7 @@ try {
 	mode = "text";
 	await small.see(
 		"The next request will use tiny.",
-		add("tiny", "local").replace("8192", "128").replace("512", "32"),
+		add("tiny", "local", 128, 32),
 	);
 	await small.see(idle);
 	const start = observed.length;
@@ -676,7 +708,7 @@ try {
 	await caps.see("Enter to continue.");
 	await caps.see(
 		"The next request will use tiny.",
-		add("tiny", "local").replace("8192", "128").replace("512", "64"),
+		add("tiny", "local", 128, 64),
 	);
 	await caps.see("Enter to continue.");
 	mode = "text";

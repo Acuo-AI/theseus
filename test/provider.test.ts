@@ -965,16 +965,23 @@ for (const route of ["local", "hosted"] as const) {
 for (const route of ["local", "hosted"] as const) {
 	test(
 		route +
-			" rejects duplicate response fields before dispatch in both formats",
+			" rejects ambiguous response fields before dispatch in both formats",
 		async (t) => {
 			const changes = [
 				['"arguments":', '"arguments":"{\\"order\\":219}","arguments":'],
 				['"arguments":', '"\\u0061rguments":"{}","arguments":'],
 				['"finish_reason":', '"finish_reason":"length","finish_reason":'],
+				[
+					'"finish_reason":"tool_calls"',
+					'"finish_reason":"tool_calls","finish_reason":"length"',
+				],
 				['"choices":', '"choices":[],"choices":'],
 				['"name":', '"name":"hold","name":'],
 				['"tool_calls":', '"tool_calls":[],"tool_calls":'],
 				['"index":', '"index":3,"index":'],
+				['"index":0', '"index":1e-9000'],
+				['"index":0', '"index":null'],
+				['"tool_calls":[{"index":0', '"tool_calls":[{"index":-1e-9000'],
 				['"id":', '"id":"second","id":'],
 			];
 			const fixture = await endpoint(t, (res, i) => {
@@ -1016,3 +1023,191 @@ for (const route of ["local", "hosted"] as const) {
 		},
 	);
 }
+
+function proposed(args: string) {
+	return {
+		index: 0,
+		id: call.id,
+		type: "function",
+		function: { name: call.name, arguments: args },
+	};
+}
+
+function reply(
+	res: ServerResponse,
+	format: "json" | "stream",
+	tools: unknown,
+	finish = "tool_calls",
+	extra: object = {},
+) {
+	const message = { role: "assistant", tool_calls: tools, ...extra };
+	if (format === "stream")
+		sse(res, chunk(message), chunk({}, finish), stats, "[DONE]");
+	else
+		res.writeHead(200, { "content-type": "application/json" }).write(
+			JSON.stringify({
+				choices: [{ index: 0, message, finish_reason: finish }],
+				usage: stats.usage,
+			}),
+		);
+	res.end();
+}
+
+for (const route of ["local", "hosted"] as const) {
+	for (const format of ["json", "stream"] as const) {
+		const label = `${route} ${format}`;
+		test(`${label} preserves decimal identities through the tool contract`, async (t) => {
+			const invalid = [
+				"9007199254740993",
+				"9.007199254740993e15",
+				"218.000000000000001",
+				"218000000000000001E-15",
+				"-9007199254740993.0",
+				"1000000000000000100",
+				"1000000000000000128",
+				"1e-9999",
+				"-1e-9999",
+				"1e9999",
+			].map((n) => `{"order":${n}}`);
+			invalid.push('{"order":218,"nested":[{"x":0.10000000000000001}]}');
+			const valid =
+				'{"order":2.1800E+002,"nested":[0.1,-0,1.000e-7,1e21,0.125,-1.35e+02,9.007199254740992e15,"9007199254740993"]}';
+			const fixture = await endpoint(t, (res, index) =>
+				reply(res, format, [proposed(invalid[index] ?? valid)]),
+			);
+			const model = createProvider(fixture[route], { env });
+			for (const raw of invalid)
+				await assert.rejects(
+					collect(model(turn, signal)),
+					{ code: "arguments" },
+					raw,
+				);
+			assert.deepEqual(await collect(model(turn, signal)), [
+				{
+					kind: "calls",
+					calls: [
+						{
+							...call,
+							arguments: {
+								order: 218,
+								nested: [
+									0.1,
+									0,
+									1e-7,
+									1e21,
+									0.125,
+									-135,
+									2 ** 53,
+									"9007199254740993",
+								],
+							},
+						},
+					],
+				},
+			]);
+		});
+		test(`${label} checks supplied call fields before handing off the batch`, async (t) => {
+			const good = proposed('{"order":218}');
+			const invalid = [
+				{ type: "" },
+				{ type: " " },
+				{ type: 42 },
+				{ type: null },
+				{ id: " " },
+				{ id: 0 },
+				{ id: null },
+				{ id: false },
+				{ type: false },
+				{ index: null },
+				{ index: false },
+				{ index: "0" },
+				{ index: 0.5 },
+				{ function: null },
+				{ function: [] },
+				{ function: { name: 1, arguments: "{}" } },
+				{ function: { name: call.name, arguments: { order: 218 } } },
+				{ function: { name: "", arguments: "{}" } },
+			];
+			const fixture = await endpoint(t, (res, index) => {
+				if (index < invalid.length)
+					return reply(res, format, [{ ...good, ...invalid[index] }]);
+				if (index === invalid.length)
+					return reply(res, format, [good], "tool_calls", { role: "" });
+				if (index === invalid.length + 1)
+					return reply(res, format, [good], "tool_calls", {
+						function_call: false,
+					});
+				return reply(res, format, [{ ...good, type: "custom" }]);
+			});
+			const model = createProvider(fixture[route], { env });
+			for (const fields of invalid)
+				await assert.rejects(
+					collect(model(turn, signal)),
+					{ code: "arguments" },
+					JSON.stringify(fields),
+				);
+			for (const code of ["invalid", "tools", "tools"])
+				await assert.rejects(collect(model(turn, signal)), { code });
+		});
+		test(`${label} reports a length cutoff before interpreting an unfinished proposal`, async (t) => {
+			const cases = [
+				[proposed('{"or')],
+				[{ index: 0, function: { arguments: [] } }],
+				{ index: 0 },
+				[{ index: 0, type: "", function: null }],
+				[proposed('{"order":218}')],
+				undefined,
+			];
+			const fixture = await endpoint(t, (res, index) =>
+				reply(
+					res,
+					format,
+					cases[index],
+					"length",
+					cases[index] ? {} : { function_call: { arguments: '{"or' } },
+				),
+			);
+			const usage: Usage[] = [];
+			const model = createProvider(fixture[route], {
+				env,
+				onUsage: (u) => usage.push(u),
+			});
+			for (const _ of cases)
+				await assert.rejects(collect(model(turn, signal)), {
+					code: "truncated",
+				});
+			assert.deepEqual(
+				usage.map((u) => u.totalTokens),
+				cases.map(() => 62),
+			);
+		});
+	}
+}
+
+test("streaming accepts split exponent notation but cannot replace a supplied type with an empty value", async (t) => {
+	const fixture = await endpoint(t, (res, index) => {
+		sse(
+			res,
+			chunk({ tool_calls: [proposed('{"order":2.180e')] }),
+			chunk(
+				{
+					tool_calls: [
+						{
+							index: 0,
+							...(index === 0 ? { type: "" } : {}),
+							function: { arguments: "+2}" },
+						},
+					],
+				},
+				"tool_calls",
+			),
+			"[DONE]",
+		);
+		res.end();
+	});
+	const model = createProvider(fixture.local);
+	await assert.rejects(collect(model(turn, signal)), { code: "arguments" });
+	assert.deepEqual(await collect(model(turn, signal)), [
+		{ kind: "calls", calls: [call] },
+	]);
+});

@@ -447,8 +447,9 @@ function prepare(
 }
 
 const piece = z.string().nullish();
+const position = z.int().nonnegative().optional();
 const fragment = z.object({
-	index: count,
+	index: position,
 	id: piece,
 	type: piece,
 	function: z.object({ name: piece, arguments: piece }).nullish(),
@@ -464,9 +465,9 @@ const frame = z.object({
 	choices: z
 		.array(
 			z.object({
-				index: count,
-				delta: message.nullish(),
-				message: message.nullish(),
+				index: position,
+				delta: z.unknown().optional(),
+				message: z.unknown().optional(),
 				finish_reason: piece,
 			}),
 		)
@@ -502,21 +503,54 @@ async function* frames(response: Response) {
 }
 
 type PartialCall = { id?: string; name: string; args: string };
-function append(
-	calls: Map<number, PartialCall>,
-	part: z.infer<typeof fragment>,
-	index: number,
-) {
-	const call = calls.get(index) ?? { name: "", args: "" };
+type Choice = z.infer<typeof frame>["choices"][number];
+
+function append(calls: Map<number, PartialCall>, choice: Choice) {
+	const raw = choice.delta ?? choice.message;
+	if (raw == null) return;
+	const parsed = message.safeParse(raw);
+	if (!parsed.success)
+		throw new ConnectionError(
+			parsed.error.issues.some(({ path }) => path.includes("tool_calls"))
+				? "arguments"
+				: "invalid",
+		);
+	const update = parsed.data;
+	if (update.role != null && update.role !== "assistant")
+		throw new ConnectionError("invalid");
+	if (update.refusal) throw new ConnectionError("rejected");
+	if (update.function_call != null) throw new ConnectionError("tools");
+	const full = choice.message != null;
+	const parts = update.tool_calls ?? [];
 	if (
-		(part.type && part.type !== "function") ||
-		(part.id && call.id && part.id !== call.id)
+		full &&
+		(calls.size || (parts.length && choice.finish_reason !== "tool_calls"))
 	)
-		throw new ConnectionError("tools");
-	if (part.id) call.id = part.id;
-	call.name += part.function?.name ?? "";
-	call.args += part.function?.arguments ?? "";
-	calls.set(index, call);
+		throw new ConnectionError("arguments");
+	const indexes = new Set<number>();
+	for (const [i, part] of parts.entries()) {
+		const index = part.index ?? i;
+		if (indexes.has(index) || (full ? index !== i : part.index == null))
+			throw new ConnectionError("arguments");
+		indexes.add(index);
+		const prior = calls.get(index);
+		if (
+			(full && part.type == null) ||
+			(part.type === null && !prior) ||
+			(part.type != null && !part.type.trim()) ||
+			(part.id != null &&
+				(!part.id.trim() || (prior?.id && part.id !== prior.id)))
+		)
+			throw new ConnectionError("arguments");
+		if (part.type != null && part.type !== "function")
+			throw new ConnectionError("tools");
+		const call = prior ?? { name: "", args: "" };
+		if (part.id != null) call.id = part.id;
+		call.name += part.function?.name ?? "";
+		call.args += part.function?.arguments ?? "";
+		calls.set(index, call);
+	}
+	return update.content;
 }
 
 async function readPayload(response: Response) {
@@ -524,16 +558,49 @@ async function readPayload(response: Response) {
 	return parsePayload(decoder.decode(await response.arrayBuffer()));
 }
 
+function decimal(source: string) {
+	const [mantissa, exponent = "0"] = source.toLowerCase().split("e");
+	const sign = mantissa.startsWith("-") ? "-" : "";
+	const [whole, fraction = ""] = mantissa.slice(sign.length).split(".");
+	const digits = (whole + fraction).replace(/^0+/, "");
+	if (!digits) return "0";
+	let end = digits.length;
+	while (digits[end - 1] === "0") end--;
+	const power = Number(exponent) - fraction.length + digits.length - end;
+	return `${sign}${digits.slice(0, end)}e${power}`;
+}
+
+function preservesNumber(value: number, source?: string) {
+	if (!source) return false;
+	const written = decimal(String(value));
+	if (decimal(source) !== written) return false;
+	return (
+		!Number.isInteger(value) ||
+		Number.isSafeInteger(value) ||
+		decimal(String(BigInt(value))) === written
+	);
+}
+
 function parsePayload(raw: string, code: "invalid" | "arguments" = "invalid") {
 	let fields = 0;
 	try {
-		const value = JSON.parse(raw, (_name, part: unknown) => {
-			if (typeof part === "number" && !Number.isFinite(part))
-				throw new ConnectionError(code);
-			if (part && typeof part === "object" && !Array.isArray(part))
-				fields += Object.keys(part).length;
-			return part;
-		});
+		const value = JSON.parse(
+			raw,
+			(name, part: unknown, context?: { source?: string }) => {
+				if (typeof part === "number") {
+					if (
+						!Number.isFinite(part) ||
+						((code === "arguments" || name === "index") &&
+							!preservesNumber(part, context?.source))
+					)
+						throw new ConnectionError(code);
+					return part === 0 ? 0 : part;
+				}
+				if (part && typeof part === "object" && !Array.isArray(part))
+					fields += Object.keys(part).length;
+				return part;
+			},
+		);
 		for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"|:/g))
 			if (token === ":") fields--;
 		if (fields !== 0) throw new ConnectionError(code);
@@ -558,7 +625,8 @@ function complete(
 ) {
 	const proposed = Array.from({ length: calls.size }, (_, index) => {
 		const current = calls.get(index);
-		if (!current?.id?.trim()) throw new ConnectionError("arguments");
+		if (!current?.id?.trim() || !current.name.trim())
+			throw new ConnectionError("arguments");
 		const name = available.get(current.name);
 		if (!name) throw new ConnectionError("tools");
 		return { id: current.id, name, arguments: parseArguments(current.args) };
@@ -647,6 +715,7 @@ export function prepareProvider(
 		});
 		if (!response) throw new ConnectionError("unreachable");
 		const calls = new Map<number, PartialCall>();
+		let malformed: ConnectionError | undefined;
 		let text = "";
 		let sent = 0;
 		let finish: string | undefined;
@@ -658,48 +727,28 @@ export function prepareProvider(
 				if (counts) stats = { ...stats, ...counts };
 				if (raw?.error) throw rejection(raw.error);
 				const result = frame.safeParse(raw);
-				if (!result.success)
-					throw new ConnectionError(
-						result.error.issues.some(({ path }) => path.includes("tool_calls"))
-							? "arguments"
-							: "invalid",
-					);
+				if (!result.success) throw new ConnectionError("invalid");
 				const [choice] = result.data.choices;
 				if (!choice) continue;
-				if (finish || choice.index || (choice.delta && choice.message))
-					throw new ConnectionError("invalid");
-				const update = choice.delta ?? choice.message;
-				if (update?.role && update.role !== "assistant")
-					throw new ConnectionError("invalid");
-				if (update?.refusal) throw new ConnectionError("rejected");
-				if (update?.function_call) throw new ConnectionError("tools");
 				if (
-					choice.message &&
-					(calls.size ||
-						(update?.tool_calls?.length &&
-							choice.finish_reason !== "tool_calls"))
+					finish ||
+					choice.index ||
+					(choice.delta != null && choice.message != null) ||
+					choice.finish_reason === ""
 				)
-					throw new ConnectionError("arguments");
-				const indexes = new Set<number>();
-				for (const [i, part] of (update?.tool_calls ?? []).entries()) {
-					if (!available.size) throw new ConnectionError("tools");
-					const index = part.index ?? i;
-					if (indexes.has(index)) throw new ConnectionError("arguments");
-					indexes.add(index);
-					if (choice.message) {
-						if (
-							index !== i ||
-							!part.id?.trim() ||
-							part.type !== "function" ||
-							!part.function?.name?.trim() ||
-							!part.function.arguments?.trim()
-						)
-							throw new ConnectionError("arguments");
-					} else if (part.index == null) throw new ConnectionError("arguments");
-					append(calls, part, index);
+					throw new ConnectionError("invalid");
+				finish = choice.finish_reason ?? undefined;
+				if (malformed) continue;
+				let content: string | null | undefined;
+				try {
+					content = append(calls, choice);
+				} catch (error) {
+					if (!(error instanceof ConnectionError)) throw error;
+					malformed = error;
+					continue;
 				}
-				if (update?.content) {
-					text += update.content;
+				if (content) {
+					text += content;
 					const offset = sent + guard.visible(text.slice(sent));
 					if (!compact && choice.delta && offset > sent) {
 						const progress = publicText(text.slice(sent, offset));
@@ -707,7 +756,6 @@ export function prepareProvider(
 					}
 					sent = offset;
 				}
-				finish = choice.finish_reason ?? undefined;
 			}
 		} catch (error) {
 			signal.throwIfAborted();
@@ -719,9 +767,10 @@ export function prepareProvider(
 			if (stats) onUsage?.(stats);
 		}
 		signal.throwIfAborted();
-		guard.inspect(text, "private");
 		if (!finish) throw new ConnectionError("interrupted");
 		if (finish === "length") throw new ConnectionError("truncated");
+		if (malformed) throw malformed;
+		guard.inspect(text, "private");
 		if (finish === "tool_calls" && calls.size) {
 			yield { kind: "calls", calls: complete(calls, available, turn, guard) };
 			return;
