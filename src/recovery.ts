@@ -63,7 +63,63 @@ type Halt = "cancelled" | "stale" | "unexpected" | "missing";
 type Status = () => Promise<"cancelled" | "stale" | undefined>;
 type Copy = <T>(value: T) => T | undefined;
 
-function compatible(record: RecoveryRecord, state: RunState, matches: Check) {
+export type Release = { index: number; reason?: "authorization" };
+type JournalGuard = (
+	journal: RecoveryJournal | undefined,
+	offset: number,
+	record?: RecoveryRecord,
+	releasing?: Release,
+) => Release | undefined;
+
+const journalGuards = Symbol.for("@acuo/theseus/journal-guards/v1");
+const shared = globalThis as {
+	[journalGuards]?: WeakMap<object, Map<string, JournalGuard>>;
+};
+
+export function watchJournal(
+	store: DispatchOptions["store"],
+	journal: RecoveryJournal | undefined,
+	runId: string,
+	guard: JournalGuard,
+) {
+	shared[journalGuards] ??= new WeakMap();
+	const guards = shared[journalGuards];
+	const adapters = journal ? [store, journal] : [store];
+	if (adapters.some((adapter) => guards.get(adapter)?.has(runId)))
+		throw new Error("This request already has an active worker.");
+	for (const adapter of adapters) {
+		const runs = guards.get(adapter) ?? new Map<string, JournalGuard>();
+		runs.set(runId, guard);
+		guards.set(adapter, runs);
+	}
+	return () => {
+		for (const adapter of adapters) {
+			const runs = guards.get(adapter);
+			if (runs?.get(runId) !== guard) continue;
+			runs.delete(runId);
+			if (!runs.size) guards.delete(adapter);
+		}
+	};
+}
+
+export function journalGuard(
+	store: DispatchOptions["store"],
+	runId: string,
+	journal?: RecoveryJournal,
+) {
+	const guards = shared[journalGuards];
+	if (!guards) return;
+	return (
+		guards.get(store)?.get(runId) ??
+		(journal && guards.get(journal)?.get(runId))
+	);
+}
+
+export function compatible(
+	record: RecoveryRecord,
+	state: RunState,
+	matches: Check,
+) {
 	if (
 		record.version !== state.version ||
 		record.runId !== state.runId ||
@@ -137,6 +193,7 @@ export function recoverySession(
 	let record: RecoveryRecord;
 	let runRevision: number;
 	let unresolved: ToolRequest | undefined;
+	let guard: JournalGuard | undefined;
 	const { journal } = options;
 
 	async function save(next: RecoveryRecord) {
@@ -144,6 +201,7 @@ export function recoverySession(
 		const updated = { ...next, revision: previous + 1 };
 		if ((await journal.commit(structuredClone(updated), previous)) !== true)
 			return false;
+		guard?.(journal, updated.offset, updated);
 		record = updated;
 		return true;
 	}
@@ -167,11 +225,13 @@ export function recoverySession(
 		runRevision = state.revision;
 		const { runId, tools, version } = state;
 		const offset = state.results.length;
+		guard = journalGuard(options.store, runId, journal);
 		const saved = await journal.load(runId, offset);
 		const stopped = await current();
 		if (stopped) return stopped;
 		if (saved === undefined) {
 			if (mode !== "dispatch") return "stale";
+			guard?.(journal, offset);
 			if (
 				!(await save({
 					version,
@@ -189,7 +249,13 @@ export function recoverySession(
 			const snapshot = copy(saved);
 			if (!snapshot || !compatible(snapshot, state, matches))
 				return "unexpected";
+			const pendingRelease = guard?.(journal, offset, snapshot);
 			record = snapshot;
+			if (
+				pendingRelease &&
+				!(await release(pendingRelease.index, pendingRelease.reason))
+			)
+				return "stale";
 		}
 		if (typeof mode === "object") {
 			const i = record.entries.findIndex((e) => e.kind === "waiting");
@@ -237,6 +303,7 @@ export function recoverySession(
 	}
 
 	function release(index: number, reason?: "authorization") {
+		guard?.(journal, record.offset, record, { index, reason });
 		return update(
 			index,
 			{ kind: "ready", call: record.entries[index].call },

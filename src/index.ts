@@ -78,6 +78,7 @@ export type Model = (
 	context?: ModelContext,
 ) => AsyncIterable<ModelReply>;
 export interface EngineSession {
+	candidateAccess?: AbortSignal;
 	checkpoint?: Json;
 	save(checkpoint: Json): void;
 }
@@ -588,6 +589,7 @@ export function createHarness({
 				}
 				if (
 					answers &&
+					!session.candidateAccess?.aborted &&
 					proposal.kind === "candidate" &&
 					typeof proposal.text === "string"
 				) {
@@ -606,6 +608,8 @@ export function createHarness({
 					);
 					if (signal.aborted || !(await current(state))) return;
 				}
+				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
+					continue;
 				const [next, update] = finish(state, proposal);
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;

@@ -13,9 +13,17 @@
 			"types": "./.build/index.d.ts",
 			"import": "./.build/index.js"
 		},
+		"./selection": {
+			"types": "./.build/selection.d.ts",
+			"import": "./.build/selection.js"
+		},
 		"./tools": {
 			"types": "./.build/tools.d.ts",
 			"import": "./.build/tools.js"
+		},
+		"./sessions": {
+			"types": "./.build/sessions.d.ts",
+			"import": "./.build/sessions.js"
 		},
 		"./host": {
 			"types": "./.build/host.d.ts",
@@ -33,19 +41,36 @@
 	"files": [
 		".build/cli.js",
 		".build/commands.js",
+		".build/terminal-editor.js",
+		".build/terminal-view.js",
+		".build/terminal.js",
+		".build/approval.js",
+		".build/budget.js",
 		".build/index.js",
 		".build/index.d.ts",
+		".build/selection.js",
+		".build/selection.d.ts",
+		".build/validation.js",
+		".build/validation.d.ts",
 		".build/tools.js",
 		".build/tools.d.ts",
 		".build/host.js",
 		".build/host.d.ts",
 		".build/recovery.js",
 		".build/recovery.d.ts",
+		".build/sessions.js",
+		".build/sessions.d.ts",
 		".build/mcp.js",
 		".build/mcp.d.ts",
 		".build/dsh.js",
 		".build/dsh.d.ts",
-		"THIRD-PARTY-NOTICES.md"
+		"THIRD-PARTY-NOTICES.md",
+		".build/client.js",
+		".build/connections.js",
+		".build/provider.js",
+		"docs/models.md",
+		".build/run.js",
+		".build/output.js"
 	],
 	"scripts": {
 		"fmt": "biome format src test examples scripts package.json tsconfig.json tsconfig.build.json",
@@ -54,7 +79,7 @@
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
 		"preview": "node scripts/preview.ts",
-		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/permissions.test.ts test/tool-actions.test.ts test/dsh.test.ts test/recovery.test.ts",
+		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/permissions.test.ts test/tool-actions.test.ts test/dsh.test.ts test/recovery.test.ts test/run.test.ts test/terminal.test.ts test/connections.test.ts test/provider.test.ts",
 		"example": "node examples/collect.mjs"
 	},
 	"devDependencies": {

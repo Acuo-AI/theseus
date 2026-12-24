@@ -1,0 +1,1004 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	realpathSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { protocolVersion } from "./index.ts";
+import { compatible, watchJournal } from "./recovery.ts";
+import type {
+	Command,
+	Engine,
+	Event,
+	Json,
+	ToolCall,
+	ToolResult,
+	ModelMessage,
+	RunState,
+	Store,
+} from "./index.js";
+import type { RecoveryJournal, RecoveryRecord, Release } from "./recovery.js";
+
+export type SessionScope = {
+	directory?: string;
+	project?: string;
+	host?: string;
+};
+export type SessionOptions = SessionScope & { id?: string; title?: string };
+export type SessionSummary = {
+	id: string;
+	title: string;
+	lastInput: string;
+	lastAnswer?: string;
+};
+type Harness = { run(command: Command): AsyncIterable<Event> };
+type Owner = {
+	store?: Store;
+	journal?: RecoveryJournal;
+	engine?: Engine;
+	harness?: Harness;
+};
+export type ApprovalLabel = { description: string; details: string[] };
+type Activity = {
+	approval?: ApprovalLabel;
+	changes: (ApprovalLabel | null)[];
+	unconfirmed?: ApprovalLabel[];
+};
+type RequestSettings = {
+	model?: string;
+	connection?: Json;
+	deferred?: string;
+	context?: string;
+	expected: Pick<ToolCall, "name" | "arguments">[];
+};
+type Review = (text: string, results: ToolResult[]) => string;
+type Progress = { kinds: string[]; release?: Release };
+type Source = "session" | "host" | "untracked";
+type Turn = Pick<
+	RunState,
+	"runId" | "revision" | "input" | "status" | "candidate"
+>;
+type Entry =
+	{ external: true; state: Turn } | { external: false; state: RunState };
+
+class SessionError extends Error {}
+
+function check(value: unknown, message: string): asserts value {
+	if (!value) throw new SessionError(message);
+}
+
+function folder({ directory, project, host }: SessionScope) {
+	const home = directory ?? join(homedir(), ".theseus", "sessions");
+	const key = createHash("sha256")
+		.update(
+			JSON.stringify([realpathSync(project ?? process.cwd()), host ?? null]),
+		)
+		.digest("hex");
+	return join(home, key);
+}
+
+function database(path: string) {
+	mkdirSync(path, { recursive: true, mode: 0o700 });
+	const file = join(path, "sessions.sqlite");
+	closeSync(openSync(file, "a", 0o600));
+	const db = new DatabaseSync(file, { timeout: 5000 });
+	try {
+		db.exec(`
+			PRAGMA synchronous = FULL;
+			BEGIN IMMEDIATE;
+			CREATE TABLE IF NOT EXISTS turns (
+				position INTEGER PRIMARY KEY,
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				title TEXT NOT NULL,
+				external INTEGER NOT NULL,
+				state TEXT NOT NULL CHECK(json_valid(state)),
+				UNIQUE (session, run)
+			);
+			CREATE TABLE IF NOT EXISTS activity (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				approval TEXT CHECK(approval IS NULL OR json_valid(approval)),
+				changes TEXT NOT NULL CHECK(json_valid(changes)),
+				unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS requests (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				settings TEXT NOT NULL CHECK(json_valid(settings)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS journal (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				offset INTEGER NOT NULL,
+				record TEXT NOT NULL CHECK(json_valid(record)),
+				PRIMARY KEY (session, run, offset),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS handoffs (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				source TEXT NOT NULL,
+				offset INTEGER NOT NULL DEFAULT -1,
+				revision INTEGER NOT NULL DEFAULT 0,
+				stages TEXT,
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+		`);
+		if (
+			!db
+				.prepare(
+					"SELECT 1 FROM pragma_table_info('activity') WHERE name='unconfirmed'",
+				)
+				.get()
+		)
+			db.exec(
+				"ALTER TABLE activity ADD COLUMN unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed))",
+			);
+		db.exec("COMMIT");
+		return db;
+	} catch (error) {
+		if (db.isTransaction) db.exec("ROLLBACK");
+		db.close();
+		throw error;
+	}
+}
+
+export function listSessions(options: SessionScope = {}): SessionSummary[] {
+	const file = join(folder(options), "sessions.sqlite");
+	if (!existsSync(file)) return [];
+	const db = new DatabaseSync(file, { timeout: 5000 });
+	try {
+		const rows = db
+			.prepare(`
+			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput,
+				CASE WHEN json_extract(last.state, '$.status') = 'answered'
+					THEN json_extract(last.state, '$.candidate') END AS lastAnswer
+			FROM (SELECT min(position) AS start, max(position) AS end FROM turns GROUP BY session) AS bounds
+			JOIN turns AS first ON first.position = bounds.start
+			JOIN turns AS last ON last.position = bounds.end
+			ORDER BY bounds.end DESC
+		`)
+			.all();
+		return rows.map(({ id, title, lastInput, lastAnswer }) => ({
+			id: String(id),
+			title: String(title),
+			lastInput: String(lastInput),
+			...(typeof lastAnswer === "string" ? { lastAnswer } : {}),
+		}));
+	} finally {
+		db.close();
+	}
+}
+
+function transcript(db: DatabaseSync, id: string) {
+	const notes = new Map<string, Activity>();
+	if (
+		db
+			.prepare(
+				"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='activity'",
+			)
+			.get()
+	) {
+		for (const { run, approval, changes, unconfirmed } of db
+			.prepare("SELECT * FROM activity WHERE session=?")
+			.all(id)) {
+			const request =
+				typeof approval === "string" ? JSON.parse(approval) : undefined;
+			const effects: (ApprovalLabel | string | null)[] = JSON.parse(
+				String(changes),
+			);
+			notes.set(String(run), {
+				unconfirmed:
+					typeof unconfirmed === "string" ? JSON.parse(unconfirmed) : [],
+				approval:
+					request?.label ??
+					(request
+						? { description: request.description, details: [] }
+						: undefined),
+				changes: effects.map((effect) =>
+					typeof effect === "string" ? null : effect,
+				),
+			});
+		}
+	}
+	return db
+		.prepare(`
+		SELECT run, json_extract(state, '$.input') AS input,
+			json_extract(state, '$.status') AS status,
+			CASE WHEN json_extract(state, '$.status') = 'answered'
+				THEN json_extract(state, '$.candidate') END AS answer
+		FROM turns WHERE session=? ORDER BY position
+	`)
+		.all(id)
+		.map(({ run, input, status, answer }) => {
+			const activity = notes.get(String(run));
+			return {
+				input: String(input),
+				stopped: status === "cancelled",
+				answer: typeof answer === "string" ? answer : undefined,
+				approval:
+					status === "waiting" || status === "suspended"
+						? activity?.approval
+						: undefined,
+				changes: activity?.changes ?? [],
+				unconfirmed: activity?.unconfirmed ?? [],
+			};
+		});
+}
+
+export function previewSession(options: SessionScope, id: string) {
+	const db = new DatabaseSync(join(folder(options), "sessions.sqlite"), {
+		readOnly: true,
+		timeout: 5000,
+	});
+	try {
+		return transcript(db, id);
+	} finally {
+		db.close();
+	}
+}
+
+function finished(turn: Turn) {
+	return turn.status === "answered" || turn.status === "cancelled";
+}
+
+function decode(
+	row: Record<string, SQLOutputValue> | undefined,
+): Entry | undefined {
+	if (!row) return;
+	const state = JSON.parse(String(row.state));
+	check(
+		state?.runId === row.run &&
+			Number.isSafeInteger(state.revision) &&
+			typeof state.input === "string" &&
+			(row.external === 1 ||
+				(state.version === protocolVersion &&
+					Array.isArray(state.pending) &&
+					Array.isArray(state.results))) &&
+			(state.status !== "answered" || typeof state.candidate === "string"),
+		"Restore the saved conversation before continuing.",
+	);
+	return { external: !!row.external, state };
+}
+
+function acquire(path: string, id: string) {
+	const lock = new DatabaseSync(join(path, `${id}.lock`));
+	try {
+		lock.exec("BEGIN IMMEDIATE");
+		return lock;
+	} catch (error) {
+		lock.close();
+		if (
+			error &&
+			typeof error === "object" &&
+			"errcode" in error &&
+			error.errcode === 5
+		)
+			throw new SessionError(
+				"This conversation is already open. Close the other worker before resuming.",
+			);
+		throw error;
+	}
+}
+
+export function openSession(options: SessionOptions = {}) {
+	const path = folder(options);
+	const id = options.id ?? randomUUID();
+	const unavailable = "No saved conversation matches this selection.";
+	if (options.id !== undefined)
+		check(
+			/^[0-9a-f-]{36}$/.test(id) && existsSync(join(path, "sessions.sqlite")),
+			unavailable,
+		);
+	const db = database(path);
+	const last = () =>
+		decode(
+			db
+				.prepare(
+					"SELECT run,external,state FROM turns WHERE session=? ORDER BY position DESC LIMIT 1",
+				)
+				.get(id),
+		);
+	let lock: DatabaseSync;
+	try {
+		if (options.id !== undefined) check(last(), unavailable);
+		lock = acquire(path, id);
+	} catch (error) {
+		db.close();
+		throw error;
+	}
+
+	const active = new Map<
+		string,
+		{
+			source: Source;
+			input?: string;
+			release(): void;
+			settings?: RequestSettings;
+			review?: Review;
+		}
+	>();
+
+	function lastTurn() {
+		const state = last()?.state;
+		if (state)
+			return Object.freeze({ input: state.input, status: state.status });
+	}
+
+	function pendingSettings(): RequestSettings | undefined {
+		const current = last()?.state;
+		if (!current || finished(current)) return;
+		const row = db
+			.prepare("SELECT settings FROM requests WHERE session=? AND run=?")
+			.get(id, current.runId);
+		if (!row) return;
+		const settings = JSON.parse(String(row.settings));
+		check(
+			Array.isArray(settings?.expected) &&
+				(settings.model === undefined || typeof settings.model === "string") &&
+				(settings.deferred === undefined ||
+					typeof settings.deferred === "string") &&
+				(settings.context === undefined ||
+					typeof settings.context === "string"),
+			"Restore the original model settings before continuing.",
+		);
+		return settings;
+	}
+
+	function release(runId: string) {
+		active.get(runId)?.release();
+		active.delete(runId);
+	}
+
+	function close() {
+		for (const binding of active.values()) binding.release();
+		active.clear();
+		if (db.isOpen) db.close();
+		if (lock.isOpen) lock.close();
+	}
+
+	function save<T>(write: () => T): T {
+		try {
+			db.exec("BEGIN IMMEDIATE");
+			const result = write();
+			db.exec("COMMIT");
+			return result;
+		} catch (error) {
+			if (db.isTransaction) db.exec("ROLLBACK");
+			if (error instanceof SessionError) throw error;
+			throw new SessionError(
+				"Couldn't save the conversation. Check storage and recover the unfinished request before retrying.",
+			);
+		}
+	}
+
+	function add(state: Turn, external: boolean) {
+		const prior = last();
+		check(
+			!prior || finished(prior.state),
+			"Resume or cancel the unfinished request first.",
+		);
+		const title = options.title?.trim() || state.input.trim().split(/\r?\n/)[0];
+		db.prepare(
+			"INSERT INTO turns(session,run,title,external,state) VALUES (?,?,?,?,?)",
+		).run(id, state.runId, title, Number(external), JSON.stringify(state));
+		const settings = active.get(state.runId)?.settings;
+		if (settings && !finished(state))
+			db.prepare(
+				"INSERT INTO requests(session,run,settings) VALUES(?,?,?)",
+			).run(id, state.runId, JSON.stringify(settings));
+		db.prepare("INSERT INTO handoffs(session,run,source) VALUES (?,?,?)").run(
+			id,
+			state.runId,
+			active.get(state.runId)?.source ?? "session",
+		);
+	}
+
+	function replace(state: Turn) {
+		if (finished(state))
+			db.prepare("DELETE FROM requests WHERE session=? AND run=?").run(
+				id,
+				state.runId,
+			);
+		db.prepare("UPDATE turns SET state=? WHERE session=? AND run=?").run(
+			JSON.stringify(state),
+			id,
+			state.runId,
+		);
+	}
+
+	function entry(runId: string) {
+		return decode(
+			db
+				.prepare(
+					"SELECT run,external,state FROM turns WHERE session=? AND run=?",
+				)
+				.get(id, runId),
+		);
+	}
+
+	function record(runId: string, offset: number) {
+		const row = db
+			.prepare(
+				"SELECT record FROM journal WHERE session=? AND run=? AND offset=?",
+			)
+			.get(id, runId, offset);
+		if (!row) return;
+		return JSON.parse(String(row.record)) as RecoveryRecord;
+	}
+
+	const missing =
+		"The recovery journal is missing. Check the outstanding operation with its host before continuing.";
+	const mismatch = "Restore the original recovery journal before continuing.";
+
+	function handoff(runId: string) {
+		const row = db
+			.prepare(
+				"SELECT source,offset,revision,stages FROM handoffs WHERE session=? AND run=?",
+			)
+			.get(id, runId);
+		check(row, mismatch);
+		const saved = row.stages === null ? [] : JSON.parse(String(row.stages));
+		const progress: Progress = Array.isArray(saved) ? { kinds: saved } : saved;
+		return {
+			source: row.source,
+			offset: Number(row.offset),
+			revision: Number(row.revision),
+			progress,
+		};
+	}
+
+	function verify(
+		runId: string,
+		offset: number,
+		batch: RecoveryRecord | undefined,
+	) {
+		const prior = handoff(runId);
+		check(prior.source !== "untracked", mismatch);
+		if (batch)
+			check(
+				batch.version === protocolVersion &&
+					batch.runId === runId &&
+					batch.offset === offset &&
+					Number.isSafeInteger(batch.revision) &&
+					batch.revision > 0 &&
+					Array.isArray(batch.entries) &&
+					batch.entries.every((entry) => typeof entry?.kind === "string"),
+				mismatch,
+			);
+		if (prior.offset === offset) {
+			check(batch, missing);
+			const { kinds, release } = prior.progress;
+			check(
+				batch.revision >= prior.revision &&
+					batch.entries.length === kinds.length,
+				mismatch,
+			);
+			for (const [index, stage] of kinds.entries()) {
+				const next = batch.entries[index].kind;
+				if (next === stage) continue;
+				check(
+					batch.revision > prior.revision &&
+						stage !== "stored" &&
+						stage !== "confirmed",
+					mismatch,
+				);
+				if (next === "ready")
+					check(stage === "started" && release?.index === index, mismatch);
+			}
+		}
+		return prior;
+	}
+
+	function remember(batch: RecoveryRecord, release?: Release) {
+		const kinds = batch.entries.map((entry) => entry.kind);
+		const stages = JSON.stringify(release ? { kinds, release } : kinds);
+		db.prepare(
+			"UPDATE handoffs SET offset=?,revision=?,stages=? WHERE session=? AND run=?",
+		).run(batch.offset, batch.revision, stages, id, batch.runId);
+	}
+
+	function selected(owner?: Owner) {
+		return (
+			owner?.journal ??
+			(!owner?.store || owner.store === store ? journal : undefined)
+		);
+	}
+
+	function sourceOf(target: RecoveryJournal | undefined): Source {
+		return target === journal ? "session" : target ? "host" : "untracked";
+	}
+
+	function watch(
+		runId: string,
+		owner?: Owner,
+		pending = false,
+		input?: string,
+		review?: Review,
+		settings?: RequestSettings,
+	) {
+		const target = selected(owner);
+		const source = sourceOf(target);
+		release(runId);
+		const detach = watchJournal(
+			owner?.store ?? store,
+			target,
+			runId,
+			(actual, offset, batch, releasing) => {
+				if (!actual && !owner?.journal && !pending) {
+					const prior = handoff(runId);
+					check(
+						prior.offset < offset ||
+							(prior.offset === offset && prior.revision === 1),
+						mismatch,
+					);
+					save(() =>
+						db
+							.prepare(
+								"UPDATE handoffs SET source='untracked',offset=?,revision=0,stages=NULL WHERE session=? AND run=?",
+							)
+							.run(offset, id, runId),
+					);
+					return;
+				}
+				check(target === actual, mismatch);
+				const prior = verify(runId, offset, batch);
+				check(prior.source === source && prior.offset <= offset, mismatch);
+				if (!batch) return;
+				if (releasing)
+					check(batch.entries[releasing.index]?.kind === "started", mismatch);
+				if (
+					releasing ||
+					prior.offset !== offset ||
+					prior.revision < batch.revision
+				)
+					save(() => remember(batch, releasing));
+				else return prior.progress.release;
+			},
+		);
+		active.set(runId, { source, input, release: detach, review, settings });
+	}
+
+	function original(runId: string, owner: Owner) {
+		const target = selected(owner);
+		const { source } = handoff(runId);
+		if (source === "untracked" && !owner.journal) return;
+		check(source === sourceOf(target), mismatch);
+		return target;
+	}
+
+	function load(runId: string) {
+		const saved = entry(runId);
+		if (!saved) return;
+		check(!saved.external, "Open this conversation with its original host.");
+		const { state } = saved;
+		if (state.pending.length && handoff(runId).source === "session") {
+			const offset = state.results.length;
+			const batch = record(runId, offset);
+			check(batch, missing);
+			verify(runId, offset, batch);
+		}
+		return state;
+	}
+
+	const store: Store = {
+		load,
+		commit(next, previous) {
+			const committed = save(() => {
+				const prior = load(next.runId);
+				if (
+					(prior?.revision ?? 0) !== previous ||
+					next.revision !== previous + 1 ||
+					(prior && finished(prior))
+				)
+					return false;
+				const review = active.get(next.runId)?.review;
+				if (
+					review &&
+					next.status === "answered" &&
+					next.candidate !== undefined
+				)
+					next = {
+						...next,
+						candidate: review(next.candidate, structuredClone(next.results)),
+					};
+				if (prior) replace(next);
+				else add(next, false);
+				if (
+					next.pending.length &&
+					!prior?.pending.length &&
+					handoff(next.runId).source === "session"
+				) {
+					const batch: RecoveryRecord = {
+						version: next.version,
+						runId: next.runId,
+						offset: next.results.length,
+						revision: 1,
+						tools: next.tools,
+						entries: next.pending.map((call) => ({ kind: "ready", call })),
+						failures: [],
+						userRetries: 0,
+					};
+					db.prepare(
+						"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
+					).run(id, next.runId, batch.offset, JSON.stringify(batch));
+					remember(batch);
+				}
+				return true;
+			});
+			if (committed && finished(next)) release(next.runId);
+			return committed;
+		},
+	};
+
+	const journal: RecoveryJournal = {
+		load(runId, offset) {
+			if (!entry(runId)) return;
+			const batch = record(runId, offset);
+			check(verify(runId, offset, batch).source === "session", mismatch);
+			return batch;
+		},
+		commit(next, previous) {
+			return save(() => {
+				const turn = entry(next.runId);
+				if (!turn) return false;
+				const prior = record(next.runId, next.offset);
+				const binding = verify(next.runId, next.offset, prior);
+				if (
+					binding.source !== "session" ||
+					next.offset < binding.offset ||
+					(prior?.revision ?? 0) !== previous ||
+					next.revision !== previous + 1
+				)
+					return false;
+				verify(next.runId, next.offset, next);
+				if (!prior) {
+					if (!turn.external) return false;
+					db.prepare(
+						"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
+					).run(id, next.runId, next.offset, JSON.stringify(next));
+				} else
+					db.prepare(
+						"UPDATE journal SET record=? WHERE session=? AND run=? AND offset=?",
+					).run(JSON.stringify(next), id, next.runId, next.offset);
+				remember(next);
+				return true;
+			});
+		},
+	};
+
+	function recordActivity(
+		runId: string,
+		revision: number,
+		{ approval, changes, unconfirmed = [] }: Activity,
+	) {
+		save(() => {
+			const turn = last()?.state;
+			if (turn?.runId !== runId || turn.revision !== revision) return;
+			db.prepare(`
+				INSERT INTO activity(session,run,approval,changes,unconfirmed) VALUES (?,?,?,?,?)
+				ON CONFLICT(session,run) DO UPDATE SET
+					approval=excluded.approval,
+					unconfirmed=excluded.unconfirmed,
+					changes=CASE WHEN json_array_length(excluded.changes) > json_array_length(activity.changes)
+						OR (json_type(activity.changes,'$[0]')='text' AND json_array_length(excluded.changes)=json_array_length(activity.changes))
+						THEN excluded.changes ELSE activity.changes END
+			`).run(
+				id,
+				runId,
+				!approval || finished(turn)
+					? null
+					: JSON.stringify({ label: approval }),
+				JSON.stringify(changes),
+				JSON.stringify(unconfirmed),
+			);
+		});
+	}
+
+	function history(): ModelMessage[] {
+		const turns = db
+			.prepare(
+				"SELECT run,external,state FROM turns WHERE session=? ORDER BY position",
+			)
+			.all(id);
+		const messages: ModelMessage[] = [];
+		for (const row of turns) {
+			const turn = decode(row)?.state;
+			if (turn?.status === "answered" && turn.candidate !== undefined) {
+				messages.push(
+					{ role: "user", content: turn.input },
+					{ role: "assistant", content: turn.candidate },
+				);
+			}
+		}
+		return messages;
+	}
+
+	function reflect(
+		runId: string,
+		revision: number,
+		status: Turn["status"],
+		candidate?: string,
+	) {
+		const prior = last();
+		const input = active.get(runId)?.input;
+		if (input !== undefined && prior?.state.runId !== runId && !entry(runId)) {
+			const turn = {
+				runId,
+				input,
+				revision,
+				status,
+				...(status === "answered" ? { candidate } : {}),
+			};
+			save(() => add(turn, true));
+			if (finished(turn)) release(runId);
+			return;
+		}
+		if (
+			!prior?.external ||
+			finished(prior.state) ||
+			prior.state.runId !== runId ||
+			revision <= prior.state.revision
+		)
+			return;
+		save(() =>
+			replace({
+				runId,
+				input: prior.state.input,
+				revision,
+				status,
+				...(status === "answered" ? { candidate } : {}),
+			}),
+		);
+		if (status === "answered" || status === "cancelled") release(runId);
+	}
+
+	function observe(event: Event) {
+		if (event.kind === "progress") return;
+		const status =
+			event.kind === "candidate"
+				? "answered"
+				: event.kind === "suspended" || event.kind === "cancelled"
+					? event.kind
+					: event.kind === "calls" ||
+							(event.kind === "resumed" && event.pending.length)
+						? "waiting"
+						: "running";
+		reflect(
+			event.runId,
+			event.revision,
+			status,
+			event.kind === "candidate" ? event.text : undefined,
+		);
+	}
+
+	async function validate(saved: RunState, owner: Owner) {
+		const { runId } = saved;
+		const target = original(runId, owner);
+		let advanced: RecoveryRecord | undefined;
+		if (saved.pending.length) {
+			check(target, missing);
+			const offset = saved.results.length;
+			const batch = await target.load(runId, offset);
+			const known = verify(runId, offset, batch);
+			check(known.offset <= offset, mismatch);
+			if (batch) {
+				check(
+					compatible(
+						batch,
+						saved,
+						(result, request) =>
+							result?.runId === runId &&
+							isDeepStrictEqual(result.call, request.call),
+					),
+					mismatch,
+				);
+				if (known.offset !== offset || known.revision < batch.revision)
+					advanced = batch;
+			}
+		}
+		check(
+			saved.checkpoint === undefined || owner.engine,
+			"Use the original engine to resume this checkpoint.",
+		);
+		owner.engine?.validate?.(structuredClone(saved));
+		if (advanced) save(() => remember(advanced));
+	}
+
+	async function read(
+		owner?: Owner,
+		recovering = false,
+	): Promise<RunState | undefined> {
+		const prior = last();
+		if (!prior) return;
+		const { runId } = prior.state;
+		const restore = "Restore the original host's saved run before continuing.";
+		if (!prior.external) {
+			check(!owner?.store || owner.store === store, restore);
+			const state = load(runId);
+			if (recovering && state && !finished(state) && owner)
+				await validate(state, owner);
+			return state;
+		}
+		check(owner?.store && owner.store !== store, restore);
+		const state = await owner.store.load(runId);
+		if (state === undefined && prior.state.revision === 0) {
+			const target = original(runId, owner);
+			check(
+				handoff(runId).offset === -1 &&
+					(await target?.load(runId, 0)) === undefined,
+				mismatch,
+			);
+			return;
+		}
+		check(
+			state &&
+				state.runId === runId &&
+				state.version === protocolVersion &&
+				Number.isSafeInteger(state.revision) &&
+				state.revision > 0 &&
+				state.revision >= prior.state.revision &&
+				(!finished(prior.state) || state.status === prior.state.status) &&
+				(state.status !== "answered" || typeof state.candidate === "string") &&
+				state.input === prior.state.input,
+			restore,
+		);
+		if (
+			!finished(state) &&
+			(recovering || state.revision > prior.state.revision)
+		) {
+			if (
+				!recovering &&
+				((state.pending.length && !selected(owner)) ||
+					(state.checkpoint !== undefined && !owner.engine))
+			)
+				return state;
+			await validate(state, owner);
+		}
+		reflect(runId, state.revision, state.status, state.candidate);
+		return state;
+	}
+
+	function current(owner?: Owner) {
+		return read(owner);
+	}
+
+	function canReplacePrompt() {
+		const prior = last();
+		if (!prior || prior.external || !pendingSettings()?.connection)
+			return false;
+		const { runId, status, pending, results, checkpoint } = prior.state;
+		const binding = handoff(runId);
+		return (
+			status === "running" &&
+			!pending.length &&
+			!results.length &&
+			checkpoint === undefined &&
+			binding.source === "session" &&
+			binding.offset === -1 &&
+			!record(runId, 0)
+		);
+	}
+
+	async function start(
+		input: string,
+		owner?: Owner,
+		settings?: RequestSettings,
+		review?: Review,
+		replacePrompt = false,
+	) {
+		const previous = last();
+		if (replacePrompt) {
+			const message = "Resume or cancel the unfinished request first.";
+			check(
+				previous &&
+					!previous.external &&
+					owner?.store === store &&
+					canReplacePrompt(),
+				message,
+			);
+			const { state } = previous;
+			check(
+				await store.commit(
+					{ ...state, status: "cancelled", revision: state.revision + 1 },
+					state.revision,
+				),
+				message,
+			);
+		} else if (previous && !finished(previous.state)) {
+			const state = await current(owner);
+			check(
+				state && finished(state),
+				"Resume or cancel the unfinished request first.",
+			);
+		}
+		const request = { kind: "start" as const, runId: randomUUID(), input };
+		watch(
+			request.runId,
+			owner,
+			false,
+			owner && !owner.store ? input : undefined,
+			review,
+			structuredClone(settings),
+		);
+		try {
+			if (owner?.store && owner.store !== store)
+				save(() =>
+					add(
+						{ runId: request.runId, input, status: "running", revision: 0 },
+						true,
+					),
+				);
+			return request;
+		} catch (error) {
+			release(request.runId);
+			throw error;
+		}
+	}
+
+	async function resume(owner: Owner & { harness: Harness }, review?: Review) {
+		const prior = last();
+		const saved = await read(owner, true);
+		if (!saved && prior?.external && prior.state.revision === 0) {
+			const { runId, input } = prior.state;
+			watch(runId, owner, false, undefined, review);
+			return { kind: "start" as const, runId, input };
+		}
+		check(saved, "Choose a conversation with unfinished work.");
+		check(saved.status !== "cancelled", "This request was cancelled.");
+		check(
+			saved.status !== "answered",
+			"This request was answered. Start a follow-up.",
+		);
+		const { runId, version } = saved;
+
+		watch(runId, owner, saved.pending.length > 0, undefined, review);
+		let revision = saved.revision;
+		if (saved.status !== "suspended") {
+			let event: Event | undefined;
+			for await (const update of owner.harness.run({
+				version,
+				runId,
+				kind: "suspend",
+				revision,
+			}))
+				event = update;
+			check(
+				event?.kind === "suspended" && event.runId === runId,
+				"Reload this conversation before resuming.",
+			);
+			observe(event);
+			revision = event.revision;
+		}
+		return { kind: "resume" as const, runId, revision };
+	}
+
+	return {
+		id,
+		store,
+		journal,
+		history,
+		transcript: () => transcript(db, id),
+		recordActivity,
+		lastTurn,
+		pendingSettings,
+		canReplacePrompt,
+		current,
+		start,
+		resume,
+		observe,
+		close,
+	};
+}
