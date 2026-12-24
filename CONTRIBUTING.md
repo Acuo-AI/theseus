@@ -75,6 +75,8 @@ Delay or lose the correction acknowledgement with a handler waiting to write. Ch
 
 Retry Moss while Iris has expired. Check the service and journal before restoring Iris. The retry must count once and a plain resume must reuse any proof it found. Run this in shared and separate batches. Delay the original reply through several retries, then check that a late failure and a valid receipt survive together. Try a rejected receipt save and a successful one whose acknowledgement is lost.
 
+Save a failure or denial before and after a verified receipt for the same call. Check both orders with the worker finishing during a retry. Pause at `resumed`, while saving the request for proof and at `progress`. Let the receipt arrive, expire or change. A late receipt should clear the request. No calls or answer based on expired proof should reach the host. Check the service log and the retry count even when a lookup rejects.
+
 ## Session changes
 
 Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.

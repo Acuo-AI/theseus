@@ -66,7 +66,7 @@ export type AssignmentEvent = { assignmentId: string } & (
 );
 export type Delivery = { assignmentId: string } & (Saved | Superseded);
 
-function position({ version, runId, revision }: RunState): Position {
+function position({ version, runId, revision }: Position): Position {
 	return { version, runId, revision };
 }
 
@@ -225,11 +225,38 @@ export function createAssignment(options: AssignmentOptions) {
 			event.revision !== state.revision
 		)
 			return false;
-		if (event.kind === "unresolved")
-			return (
-				state.status === "suspended" &&
-				isDeepStrictEqual(saved?.unresolved, event.request)
+		if (event.kind === "unresolved") {
+			if (
+				!saved ||
+				state.status !== "suspended" ||
+				!isDeepStrictEqual(saved.unresolved, event.request)
+			)
+				return false;
+			const inspect = inspection(
+				saved,
+				new AbortController().signal,
+				"journal",
 			);
+			try {
+				const report = await inspect.check(event.request);
+				if (report && !report.unresolved) return false;
+				for (const result of event.evidence) {
+					const { runId, call } = result;
+					const checked = await inspect.check({ runId, call });
+					if (
+						checked
+							? !isDeepStrictEqual(checked.results[0], result)
+							: (await adapters.verifyResult(structuredClone(result))) !== true
+					)
+						return false;
+				}
+			} catch (error) {
+				if ((await current(state.runId))?.revision !== state.revision)
+					return false;
+				throw error;
+			}
+			return (await current(state.runId))?.revision === state.revision;
+		}
 		if (event.kind === "candidate" || event.kind === "saved")
 			return state.status === "answered" && state.candidate === event.text;
 		return true;
@@ -308,7 +335,7 @@ export function createAssignment(options: AssignmentOptions) {
 				throw new Error("Invalid saved operation batch");
 			if (index < offset + size) {
 				const entry = batch.entries[index - offset];
-				if (entry.kind !== "stored" || entry.result.outcome.kind !== "effect")
+				if (entry.kind !== "stored" || entry.result.outcome.kind === "value")
 					return;
 				return {
 					...previous,
@@ -320,13 +347,14 @@ export function createAssignment(options: AssignmentOptions) {
 		}
 	}
 
-	async function collect(
+	function inspection(
 		saved: AssignmentState,
 		signal: AbortSignal,
-		retry?: ToolRequest,
+		recheck?: ToolResult[] | "journal",
 	) {
-		const evidence: ToolResult[] = [];
 		const waiting = outstanding(saved);
+		if (Array.isArray(recheck))
+			waiting.push(...recheck.map(({ runId, call }) => ({ runId, call })));
 		const relevant = async (request: ToolRequest) =>
 			(await applies(structuredClone(request), saved.current.input)) === true;
 		async function reconcile(
@@ -338,6 +366,8 @@ export function createAssignment(options: AssignmentOptions) {
 			const { runId, pending } = previous;
 			const reader = createRecoverableDispatcher({
 				...recovery,
+				...(recheck ? { lookup: undefined } : {}),
+				...(recheck === "journal" ? { read: () => undefined } : {}),
 				handlers: () => [],
 				verifyResult: adapters.verifyResult,
 				store: {
@@ -375,7 +405,7 @@ export function createAssignment(options: AssignmentOptions) {
 				throw new Error("Could not verify the previous operations");
 			return report;
 		}
-		async function checkRequested(request: ToolRequest) {
+		async function checkRequested(request: ToolRequest, retry: boolean) {
 			if (!recovery || !(await relevant(request))) return;
 			const prior = saved.previous.find((run) => run.runId === request.runId);
 			if (!prior) throw new Error("Unknown previous operation");
@@ -383,82 +413,97 @@ export function createAssignment(options: AssignmentOptions) {
 				isDeepStrictEqual(result.call, request.call),
 			);
 			const batch = index < 0 ? prior : await acceptedBatch(prior, index);
-			if (batch) return reconcile(batch, new Set([request.call.id]), request);
+			if (batch)
+				return reconcile(
+					batch,
+					new Set([request.call.id]),
+					retry ? request : undefined,
+				);
 		}
-		const checked = retry && (await checkRequested(retry));
-		function blocked(request: ToolRequest) {
-			for (const result of checked?.results ?? []) {
-				if (!evidence.includes(result)) evidence.push(result);
-			}
-			return { evidence, request };
-		}
-		for (const previous of saved.previous) {
-			const { runId, pending } = previous;
-			for (const [index, result] of previous.results.entries()) {
-				const request = { runId, call: result.call };
-				if (result.runId !== runId)
-					throw new Error("Result belongs to another attempt");
-				if (checked && isDeepStrictEqual(retry, request)) {
-					if (!checked.results.length) return blocked(request);
-					evidence.push(...checked.results);
-					continue;
+		async function collect(retry?: ToolRequest) {
+			const evidence: ToolResult[] = [];
+			const checked = retry && (await checkRequested(retry, false));
+			function blocked(request: ToolRequest) {
+				for (const result of checked?.results ?? []) {
+					if (!evidence.includes(result)) evidence.push(result);
 				}
-				if (!(await relevant(request))) continue;
-				if (result.outcome.kind === "effect") {
-					const batch = await acceptedBatch(previous, index);
-					if (batch) {
-						const report = await reconcile(batch, new Set([result.call.id]));
-						const [receipt] = report.results;
-						if (
-							receipt?.outcome.kind === "effect" &&
-							isDeepStrictEqual(receipt.call, result.call)
-						) {
-							evidence.push(receipt);
-							continue;
-						}
-						return blocked(request);
+				return { evidence, request };
+			}
+			for (const previous of saved.previous) {
+				const { runId, pending } = previous;
+				for (const [index, result] of previous.results.entries()) {
+					const request = { runId, call: result.call };
+					if (result.runId !== runId)
+						throw new Error("Result belongs to another attempt");
+					if (checked && isDeepStrictEqual(retry, request)) {
+						if (!checked.results.length) return blocked(request);
+						evidence.push(...checked.results);
+						continue;
 					}
+					if (!(await relevant(request))) continue;
+					if (result.outcome.kind !== "value") {
+						const batch = await acceptedBatch(previous, index);
+						if (batch) {
+							const report = await reconcile(batch, new Set([result.call.id]));
+							const [receipt] = report.results;
+							if (
+								receipt &&
+								(receipt.outcome.kind === "effect" ||
+									result.outcome.kind !== "effect") &&
+								isDeepStrictEqual(receipt.call, result.call)
+							) {
+								evidence.push(receipt);
+								continue;
+							}
+							return blocked(request);
+						}
+					}
+					if ((await adapters.verifyResult(structuredClone(result))) === true)
+						evidence.push(result);
+					else if (result.outcome.kind !== "value") return blocked(request);
 				}
-				if ((await adapters.verifyResult(structuredClone(result))) === true)
-					evidence.push(result);
-				else if (result.outcome.kind !== "value") return blocked(request);
-			}
-			if (!pending.length) continue;
-			if (!recovery) {
-				for (const request of waiting) {
-					if (request.runId === runId && (await relevant(request)))
+				if (!pending.length) continue;
+				if (!recovery) {
+					for (const request of waiting) {
+						if (request.runId === runId && (await relevant(request)))
+							return blocked(request);
+					}
+					continue;
+				}
+				const selected = new Set<string>();
+				for (const call of pending) {
+					if (checked && isDeepStrictEqual(retry, { runId, call })) {
+						if (checked.unresolved) break;
+						continue;
+					}
+					if (await relevant({ runId, call })) selected.add(call.id);
+				}
+				const report = selected.size
+					? await reconcile(previous, selected)
+					: undefined;
+				const results = new Map(
+					report?.results.map((item) => [item.call.id, item]),
+				);
+				for (const call of pending) {
+					const request = { runId, call };
+					if (checked && isDeepStrictEqual(retry, request)) {
+						if (checked.unresolved) return blocked(checked.unresolved);
+						evidence.push(...checked.results);
+						continue;
+					}
+					if (isDeepStrictEqual(report?.unresolved, request))
 						return blocked(request);
+					const result = results.get(call.id);
+					if (result) evidence.push(result);
 				}
-				continue;
 			}
-			const selected = new Set<string>();
-			for (const call of pending) {
-				if (checked && isDeepStrictEqual(retry, { runId, call })) {
-					if (checked.unresolved) break;
-					continue;
-				}
-				if (await relevant({ runId, call })) selected.add(call.id);
-			}
-			const report = selected.size
-				? await reconcile(previous, selected)
-				: undefined;
-			const results = new Map(
-				report?.results.map((item) => [item.call.id, item]),
-			);
-			for (const call of pending) {
-				const request = { runId, call };
-				if (checked && isDeepStrictEqual(retry, request)) {
-					if (checked.unresolved) return blocked(checked.unresolved);
-					evidence.push(...checked.results);
-					continue;
-				}
-				if (isDeepStrictEqual(report?.unresolved, request))
-					return blocked(request);
-				const result = results.get(call.id);
-				if (result) evidence.push(result);
-			}
+			return { evidence, request: undefined };
 		}
-		return { evidence, request: undefined };
+		return {
+			collect,
+			check: (request: ToolRequest) => checkRequested(request, false),
+			retry: (request: ToolRequest) => checkRequested(request, true),
+		};
 	}
 
 	async function* run(
@@ -520,6 +565,22 @@ export function createAssignment(options: AssignmentOptions) {
 		let unresolved = original?.unresolved;
 		let deferred = original?.deferred;
 		const controller = new AbortController();
+		let interrupted: AssignmentState | undefined;
+		async function changed(saved: AssignmentState) {
+			if (!evidence.some(({ outcome }) => outcome.kind !== "value"))
+				return false;
+			const checked = await inspection(
+				saved,
+				controller.signal,
+				evidence,
+			).collect();
+			if (!checked.request && isDeepStrictEqual(checked.evidence, evidence))
+				return false;
+			evidence = checked.evidence;
+			unresolved = checked.request;
+			interrupted = saved;
+			return true;
+		}
 		const worker = createHarness({
 			...adapters,
 			store: {
@@ -531,6 +592,11 @@ export function createAssignment(options: AssignmentOptions) {
 						if (
 							saved?.current.runId !== runId ||
 							saved.current.revision !== previous
+						)
+							return false;
+						if (
+							(next.status === "waiting" || next.status === "answered") &&
+							(await changed(saved))
 						)
 							return false;
 					} else if (command.kind === "correct") {
@@ -583,45 +649,60 @@ export function createAssignment(options: AssignmentOptions) {
 				)
 					break;
 				modelRevision = event.revision;
+				const inspect = inspection(saved, controller.signal);
 				const requested =
 					command.kind === "retryReceipt" && event.kind === "resumed"
-						? await collect(saved, controller.signal, command.request)
+						? command.request
 						: undefined;
+				if (requested) await inspect.retry(requested);
 				if (requested && (await current(runId))?.revision !== modelRevision)
 					break;
 				yield { ...event, assignmentId };
 				if (
 					saved.current.status !== "running" ||
-					event.kind === "progress" ||
 					!saved.previous.length ||
 					(await current(runId))?.revision !== modelRevision
 				)
 					continue;
-				const checked = requested ?? (await collect(saved, controller.signal));
+				if (event.kind === "progress") {
+					if (await changed(saved)) break;
+					continue;
+				}
+				const checked = await inspect.collect(requested);
 				evidence = checked.evidence;
 				unresolved = checked.request;
-				if (checked.request) {
-					deferred = outstanding(saved).filter(
-						(request) =>
-							!isDeepStrictEqual(request, checked.request) &&
-							!evidence.some(({ runId, call }) =>
-								isDeepStrictEqual(request, { runId, call }),
-							),
-					);
-					for await (const paused of worker.run({
-						...position(saved.current),
-						kind: "suspend",
-					})) {
-						yield {
-							...paused,
-							assignmentId,
-							kind: "unresolved",
-							request: checked.request,
-							evidence,
-						};
-					}
-					return;
+				if (unresolved) {
+					interrupted = saved;
+					break;
 				}
+			}
+			if (
+				interrupted &&
+				(await current(runId))?.revision === interrupted.current.revision
+			) {
+				deferred = outstanding(interrupted).filter(
+					(request) =>
+						!isDeepStrictEqual(request, unresolved) &&
+						!evidence.some(({ runId, call }) =>
+							isDeepStrictEqual(request, { runId, call }),
+						),
+				);
+				for await (const paused of worker.run({
+					...position(interrupted.current),
+					kind: "suspend",
+				})) {
+					const waiting = unresolved && {
+						...paused,
+						assignmentId,
+						kind: "unresolved" as const,
+						request: unresolved,
+						evidence,
+					};
+					if (waiting && (await isCurrent(waiting))) yield waiting;
+					else if ((await current(runId))?.revision === paused.revision)
+						yield* run({ ...position(paused), kind: "resume" });
+				}
+				return;
 			}
 		} catch (error) {
 			const saved = await load();

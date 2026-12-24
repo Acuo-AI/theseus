@@ -495,7 +495,7 @@ export function recoverySession(
 				if (failure) throw failure;
 				return "stale";
 			}
-			const current = record.entries[index];
+			let current = record.entries[index];
 			if (isDeepStrictEqual(current, saved)) return result;
 			if (entry.kind === "ready") return "stale";
 			if (isDeepStrictEqual(current, entry)) continue;
@@ -504,18 +504,24 @@ export function recoverySession(
 				(current.kind === "stored" || current.kind === "confirmed")
 			) {
 				await remember(index, reason);
-				return "stale";
+				current = record.entries[index];
 			}
 			if (current.kind === "ready" || current.kind === "confirmed")
 				return "stale";
 			if (current.kind === "stored") {
+				const receipt = result.outcome.kind === "effect";
+				const prior = current.result.outcome.kind;
+				if ((prior === "effect" || !receipt) && (await verify(current.result)))
+					return current.result;
 				if (
-					current.result.outcome.kind !== "effect" ||
-					result.outcome.kind !== "effect"
-				)
-					return "stale";
-				if (await verify(current.result)) return current.result;
-				if (!(await verify(result))) return "stale";
+					prior === "value" ||
+					(prior === "effect" && !receipt) ||
+					!(await verify(result))
+				) {
+					if (!reconcile) return "stale";
+					unresolved = { runId: result.runId, call: entry.call };
+					return "missing";
+				}
 			}
 		}
 	}
@@ -548,6 +554,10 @@ export function recoverySession(
 				};
 	}
 
+	function negative(result: ToolResult) {
+		return result.outcome.kind === "failed" || result.outcome.kind === "denied";
+	}
+
 	async function evidence(
 		index: number,
 		request: ToolRequest,
@@ -563,13 +573,18 @@ export function recoverySession(
 			return "missing" as const;
 		};
 		const retry = isDeepStrictEqual(scope?.retry, request);
+		let report: ToolResult | undefined;
 		if (entry.kind === "stored" || entry.kind === "confirmed") {
 			const result = restored(entry, request);
 			if (!scope) return (await recheck(index, result)) ?? result;
-			if (await verify(result)) return result;
+			if (await verify(result)) {
+				if ((!retry && !wasWaiting(request)) || !negative(result))
+					return result;
+				report = result;
+			}
 			if (entry.kind === "stored" && result.outcome.kind === "value")
 				return "skip";
-			if (result.outcome.kind !== "effect" || (!retry && !wasWaiting(request)))
+			if (entry.kind === "confirmed" || (!retry && !wasWaiting(request)))
 				return missing();
 		}
 		if (
@@ -597,12 +612,21 @@ export function recoverySession(
 			const read = async (
 				source: "read" | "lookup",
 			): Promise<ToolResult | "missing" | "unexpected" | undefined> => {
-				const receipt = await options[source]?.(request, signal);
+				let receipt: ToolResult | undefined;
+				try {
+					receipt = await options[source]?.(request, signal);
+				} catch (error) {
+					if (!scope) throw error;
+					return "missing";
+				}
 				if (receipt === undefined) return;
 				const result = copy(receipt);
-				if (!result || !matches(result, request)) return "unexpected";
+				if (!result || !matches(result, request))
+					return retry ? "missing" : "unexpected";
 				if (
-					(entry.kind === "stored" && result.outcome.kind !== "effect") ||
+					(entry.kind === "stored" &&
+						entry.result.outcome.kind === "effect" &&
+						result.outcome.kind !== "effect") ||
 					!(await verify(result))
 				)
 					return scope ? "missing" : "unexpected";
@@ -616,7 +640,11 @@ export function recoverySession(
 					if (stopped) return stopped;
 				}
 				const result = await read(source);
-				if (result && typeof result !== "string")
+				if (
+					result &&
+					typeof result !== "string" &&
+					(!report || !negative(result))
+				)
 					return await store(index, result);
 				if (reconcile) {
 					const status = await refresh();
@@ -626,7 +654,10 @@ export function recoverySession(
 						if (now.kind === "ready") return "missing";
 						if (now.kind === "stored" || now.kind === "confirmed") {
 							const proof = restored(now, request);
-							if (await verify(proof)) return proof;
+							if (await verify(proof)) {
+								if (!retry || !negative(proof)) return proof;
+								report = proof;
+							}
 							if (!retry) return missing();
 						}
 						if (now.kind === "waiting" && !retry) return missing();
@@ -639,6 +670,7 @@ export function recoverySession(
 				}
 				if (result === "missing" && !retry) break;
 			}
+			if (report && (await verify(report))) return report;
 			if (
 				!reconcile &&
 				!(await update(
