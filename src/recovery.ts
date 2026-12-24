@@ -11,7 +11,13 @@ import type { DispatchOptions, DispatchReport, ToolRequest } from "./tools.js";
 type Awaitable<T> = T | Promise<T>;
 type Failure = {
 	index: number;
-	reason: "missing" | "unexpected" | "error" | "failed" | "interrupted";
+	reason:
+		| "missing"
+		| "unexpected"
+		| "error"
+		| "failed"
+		| "interrupted"
+		| "authorization";
 };
 type Entry = { call: ToolCall } & (
 	| { kind: "ready" }
@@ -114,10 +120,11 @@ function compatible(record: RecoveryRecord, state: RunState, matches: Check) {
 			Number.isSafeInteger(f.index) &&
 			f.index >= 0 &&
 			f.index < record.entries.length &&
-			record.entries[f.index].kind !== "ready" &&
-			["missing", "unexpected", "error", "failed", "interrupted"].includes(
-				f.reason,
-			),
+			(f.reason === "authorization" ||
+				(record.entries[f.index].kind !== "ready" &&
+					["missing", "unexpected", "error", "failed", "interrupted"].includes(
+						f.reason,
+					))),
 	);
 }
 
@@ -233,6 +240,27 @@ export function recoverySession(
 		return update(index, { kind: "ready", call: record.entries[index].call });
 	}
 
+	async function remember(
+		index: number,
+		reason: "authorization" | "error" | "unexpected",
+	) {
+		if (record.failures.some((f) => f.index === index)) return true;
+		return update(index, record.entries[index], reason);
+	}
+
+	async function recheck(
+		index: number,
+		result: ToolResult,
+	): Promise<Halt | undefined> {
+		try {
+			if (await verify(result)) return;
+		} catch (error) {
+			await remember(index, "error");
+			throw error;
+		}
+		return (await remember(index, "unexpected")) ? "unexpected" : "stale";
+	}
+
 	function lost(index: number, reason: Failure["reason"]) {
 		return update(
 			index,
@@ -263,7 +291,7 @@ export function recoverySession(
 		if (!attempted) {
 			const status = await store(index, result);
 			if (status) return status;
-			return (await verify(result)) ? undefined : "unexpected";
+			return recheck(index, result);
 		}
 		let verified: boolean;
 		try {
@@ -286,7 +314,7 @@ export function recoverySession(
 		const entry = record.entries[index];
 		if (entry.kind === "ready") return mode === "retry" ? "missing" : undefined;
 		if (entry.kind === "stored")
-			return (await verify(entry.result)) ? entry.result : "unexpected";
+			return (await recheck(index, entry.result)) ?? entry.result;
 		if (entry.kind === "confirmed") {
 			const result: ToolResult = {
 				...request,
@@ -295,7 +323,7 @@ export function recoverySession(
 					value: { confirmedBy: "user", occurred: entry.occurred },
 				},
 			};
-			return (await verify(result)) ? result : "unexpected";
+			return (await recheck(index, result)) ?? result;
 		}
 		if (entry.kind === "started" && entry.runRevision === runRevision)
 			return "stale";
@@ -356,5 +384,5 @@ export function recoverySession(
 	async function verify(result: ToolResult) {
 		return (await options.verifyResult(structuredClone(result))) === true;
 	}
-	return { open, claim, release, lost, accept, evidence, finish };
+	return { open, claim, release, lost, remember, accept, evidence, finish };
 }

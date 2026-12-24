@@ -631,3 +631,63 @@ test("changed tool definitions, operations or malformed reservations never autho
 	assert.deepEqual(f.attempts, ["A", "B"]);
 	assert.deepEqual(f.lookups, []);
 });
+
+test("a failed check of a saved result survives a successful delivery retry", async () => {
+	for (const reason of ["error", "unexpected"]) {
+		const f = await notebook();
+		const verify = f.options.verifyResult;
+		const saved = await f.connect().dispatch(f.event);
+		assert.deepEqual(saved.results, expected);
+		f.options.verifyResult = (r) => {
+			if (r.call.id === "A") return verify(r);
+			if (reason === "error") throw new Error("verifier details");
+			return false;
+		};
+		const replay = await f.restart();
+		const blocked = await f.connect().dispatch(replay);
+		assert.equal(blocked.status, reason);
+		assert.deepEqual(blocked.results, [expected[0]]);
+		assert.deepEqual(blocked.failures, [{ index: 1, reason }]);
+		assert.equal(f.journal.get(0)?.entries[1].kind, "stored");
+		assert.equal(blocked.assisted, false);
+		f.options.verifyResult = verify;
+		const result = await f.connect().retryDelivery(await f.restart());
+		assert.equal(result.status, "complete");
+		assert.deepEqual(result.results, expected);
+		assert.deepEqual(result.failures, blocked.failures);
+		assert.equal(result.userRetries, 1);
+		assert.equal(result.userConfirmations, 0);
+		assert.equal(result.assisted, true);
+		assert.deepEqual(f.lookups, []);
+		assert.deepEqual(f.attempts, ["A", "B"]);
+	}
+});
+
+test("a failed permission check retains the failure while leaving the operation untouched", async () => {
+	const f = await notebook();
+	const grant = f.handler.authorize;
+	f.handler.authorize = async (req, signal) => {
+		if (req.call.id === "B") throw new Error("private authorization detail");
+		return grant(req, signal);
+	};
+	const blocked = await f.connect().dispatch(f.event);
+	assert.equal(blocked.status, "error");
+	assert.deepEqual(blocked.results, [expected[0]]);
+	assert.deepEqual(blocked.failures, [{ index: 1, reason: "authorization" }]);
+	assert.equal(f.journal.get(0)?.entries[1].kind, "ready");
+	f.handler.authorize = grant;
+	const event = await f.restart();
+	const retry = await f.connect().retryDelivery(event);
+	assert.deepEqual(retry.failures, blocked.failures);
+	assert.equal(retry.status, "missing");
+	assert.equal(retry.unresolved, undefined);
+	assert.equal(retry.userRetries, 1);
+	assert.deepEqual(f.attempts, ["A"]);
+	const result = await f.connect().dispatch(event);
+	assert.deepEqual(result.results, expected);
+	assert.deepEqual(result.failures, blocked.failures);
+	assert.equal(result.assisted, true);
+	assert.deepEqual(f.grants, ["A", "B"]);
+	assert.deepEqual(f.attempts, ["A", "B"]);
+	assert.deepEqual(f.lookups, []);
+});

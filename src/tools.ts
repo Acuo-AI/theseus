@@ -338,9 +338,13 @@ function dispatcher(
 				const execute = handler?.execute;
 				const authorize = handler?.authorize;
 				if (signal.aborted) return finish("cancelled");
-				const grant = handler
-					? await handler.authorize(request, signal)
-					: false;
+				let grant: AbortSignal | false = false;
+				try {
+					if (handler) grant = await handler.authorize(request, signal);
+				} catch (error) {
+					if (recovery) await recovery.remember(index, "authorization");
+					throw error;
+				}
 				if (signal.aborted) return finish("cancelled");
 				stopped = await current();
 				if (stopped) return finish(stopped);

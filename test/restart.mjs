@@ -79,7 +79,7 @@ async function worker(mode, scenario, stage) {
 			},
 		},
 		authorize({ call }) {
-			note("grant " + call.id);
+			note(`grant ${call.id}`);
 			return grant.signal;
 		},
 		async execute(request, { signal }) {
@@ -277,7 +277,7 @@ async function worker(mode, scenario, stage) {
 
 function scenarioRun(mode, scenario) {
 	const cwd = mkdtempSync(join(tmpdir(), "notebook "));
-	const file = (name) => load(join(cwd, name + ".json"));
+	const file = (name) => load(join(cwd, `${name}.json`));
 	const assisted = ["unknown", "inconclusive"].includes(scenario);
 	const reads = ["lookup", "inconclusive"].includes(scenario) ? ["B"] : [];
 	function step(stage, status) {
