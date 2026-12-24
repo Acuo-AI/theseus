@@ -2,7 +2,15 @@
 import { readFileSync } from "node:fs";
 import type { CliCommand } from "./commands.ts";
 
-const commands: CliCommand[] = [];
+const commands: CliCommand[] = [
+	{
+		name: "run",
+		usage:
+			"run [--host path] [--model name] [--format text|json|jsonl] [prompt]",
+		summary: "Ask a question or pipe a request.",
+		run: async (args) => (await import("./run.ts")).run(args),
+	},
+];
 
 try {
 	const { route } = await import("./commands.ts");

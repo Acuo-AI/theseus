@@ -1,0 +1,102 @@
+import { realpathSync } from "node:fs";
+import {
+	loadHost,
+	runHost,
+	type Host,
+	type HostOptions,
+	type RunOptions,
+} from "./host.ts";
+import { openSession, type SessionOptions } from "./sessions.ts";
+
+export class SetupError extends Error {}
+export type ClientOptions = { host?: string; model?: string; project?: string };
+export type Conversation = ReturnType<typeof openSession>;
+
+export function scope(options: ClientOptions) {
+	try {
+		return {
+			project: options.project,
+			host: options.host ? realpathSync(options.host) : undefined,
+		};
+	} catch {
+		throw new SetupError("Check the host path and its permissions.");
+	}
+}
+
+export function openConversation(
+	options: ClientOptions,
+	session?: Pick<SessionOptions, "id" | "title">,
+) {
+	return openSession({ ...scope(options), ...session });
+}
+
+export async function clientHost(
+	options: ClientOptions,
+	session: Conversation,
+	approve: HostOptions["approve"],
+	context?: string,
+) {
+	if (!options.host)
+		throw new SetupError(
+			"Select a model connection or supply --host with a host module.",
+		);
+	let host: Host;
+	try {
+		host = await loadHost(options.host, {
+			sessionId: session.id,
+			history: session.history(),
+			approve,
+			context,
+			modelName: options.model,
+		});
+	} catch {
+		throw new SetupError(
+			"Check the host module, its imports and its createHost export.",
+		);
+	}
+	if (options.model && host.modelName !== options.model) {
+		await host.close?.();
+		throw new SetupError("Choose a model supported by this host.");
+	}
+	return host;
+}
+
+export async function perform({
+	session,
+	options,
+	input,
+	context,
+	approve,
+	signal,
+	onEvent,
+	prepare,
+}: RunOptions & {
+	options: ClientOptions;
+	session: Conversation;
+	input?: string;
+	context?: string;
+	approve: HostOptions["approve"];
+	prepare?(host: Host): void;
+}) {
+	signal?.throwIfAborted();
+	const host = await clientHost(options, session, approve, context);
+	let delegated = false;
+	try {
+		signal?.throwIfAborted();
+		prepare?.(host);
+		const request =
+			input === undefined
+				? await session.resume(host)
+				: await session.start(input, host);
+		delegated = true;
+		return await runHost(host, request, {
+			signal,
+			async onEvent(event) {
+				session.observe(event);
+				await onEvent?.(event);
+			},
+		});
+	} finally {
+		if (!delegated) await host.close?.();
+	}
+}

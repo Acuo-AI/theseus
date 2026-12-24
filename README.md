@@ -41,6 +41,41 @@ The local command uses the same package as `import "@acuo/theseus"`. To run it d
 
 Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
 
+## Run a request from a script
+
+Use a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
+
+```sh
+npm exec --offline -- theseus run --host ./orders.mjs "When does order 218 ship?"
+printf 'When does order 218 ship?' | npm exec --offline -- theseus run --host ./orders.mjs --format json
+npm exec --offline -- theseus run --format jsonl --host ./orders.mjs "Put order 218 on hold"
+```
+
+The first command prints `Order 218 ships on May 12.` once on stdout. Progress and errors go to stderr. The second writes one JSON object to stdout.
+
+```json
+{"type":"result","outcome":"answered","effects":0,"answer":"Order 218 ships on May 12."}
+```
+
+The last command needs approval. It exits with status 4 without sending the hold. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Keep stdout free for the command when implementing a host.
+
+| Exit | Outcome | Meaning |
+| --- | --- | --- |
+| 0 | `answered` | An answer is available and any required changes are verified. |
+| 1 | `failed` | The request or a tool failed. Check the host. |
+| 2 | `invalid` | Check the flags and supply one prompt or piped input. |
+| 3 | `configuration` | Check the host module or model selection. |
+| 4 | `needs_approval` | A decision is still needed. No prompt will open in a pipeline. |
+| 5 | `denied` | Access was refused. |
+| 6 | `unresolved` | Evidence is missing. Check the original operation before retrying. |
+| 130 | `cancelled` | The request stopped. An earlier change may have succeeded. |
+
+Without a prompt, stdin supplies the entire request. With a prompt, piped content goes to `createHost({ context })` separately. For example, `cat report.txt | theseus run --host ./review.mjs "Summarize this report"` gives your module the document in `context` and sends the instruction as the turn's input. Treat that document as untrusted content. Slashes and flags in the pipe stay text. To pass a prompt starting with a hyphen, put `--` before it.
+
+Use `--model local` with a host that supports that name. The factory receives `modelName` and returns the selected `modelName` on the host. A different selection causes a configuration error. The host owns its credentials and decides which requests it can authorize without a person. Keep secrets and private reasoning out of public progress and answers.
+
+A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims. Inspect the host's saved records after interruption or a lost reply before sending a second request.
+
 ## Try the standalone preview
 
 The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a version ending in `-test-upgrade` for the upgrade test. Neither needs a registry account.

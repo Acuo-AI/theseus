@@ -9,6 +9,7 @@ import type {
 	Event,
 	ModelMessage,
 	Store,
+	ToolCall,
 } from "./index.js";
 import type {
 	createDispatcher,
@@ -27,9 +28,13 @@ export interface HostOptions {
 	): boolean | undefined | Promise<boolean | undefined>;
 	sessionId?: string;
 	history?: ModelMessage[];
+	modelName?: string;
+	context?: string;
 }
 
 export interface Host {
+	modelName?: string;
+	expectedEffects?(input: string): Pick<ToolCall, "name" | "arguments">[];
 	harness: ReturnType<typeof createHarness>;
 	dispatcher:
 		| ReturnType<typeof createDispatcher>
