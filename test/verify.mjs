@@ -117,6 +117,7 @@ function install(record, step) {
 	}
 	console.log(step, record.name, record.version, record.integrity);
 	example("collect.mjs", "red kite");
+	if (step === "original") run("answers.mjs");
 	if (runtimeOnly) {
 		assert.ok(!existsSync("node_modules/typescript"));
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
