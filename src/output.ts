@@ -3,7 +3,8 @@ import {
 	parseArgs,
 	stripVTControlCharacters,
 } from "node:util";
-import type { ToolCall, ToolResult } from "./index.js";
+import type { Tool, ToolCall, ToolResult } from "./index.js";
+import type { ApprovalLabel } from "./sessions.js";
 
 export type RunSettings = { host?: string; model?: string; prompt?: string };
 export type Format = "text" | "json" | "jsonl";
@@ -37,6 +38,78 @@ export function publicText(text: string) {
 	return stripVTControlCharacters(text)
 		.replaceAll("\r\n", "\n")
 		.replace(/[\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? c : ""));
+}
+
+export function approvalLabel(
+	tool: Tool | undefined,
+	call: ToolCall,
+): ApprovalLabel | undefined {
+	if (!tool) return;
+	const description = publicText(tool.description).trim();
+	if (!description) return;
+	const fields = tool.schema.properties;
+	const details: string[] = [];
+	if (
+		!tool.schema.writeOnly &&
+		fields &&
+		typeof fields === "object" &&
+		!Array.isArray(fields)
+	) {
+		for (const [name, value] of Object.entries(call.arguments)) {
+			const field = Object.hasOwn(fields, name) ? fields[name] : undefined;
+			if (
+				!field ||
+				typeof field !== "object" ||
+				Array.isArray(field) ||
+				field.writeOnly
+			)
+				continue;
+			const title = typeof field.title === "string" ? field.title.trim() : "";
+			const metadata = [
+				publicText(name),
+				publicText(title),
+				field.format,
+				field.description,
+			]
+				.filter((item) => typeof item === "string")
+				.join(" ")
+				.replace(/([a-z\d])([A-Z])/g, "$1 $2")
+				.replace(/[_-]/g, " ");
+			if (
+				/secret|credential|pass ?(?:word|phrase|code|wd)|token|authorization|cookie|private|sensitive|(?:api|signing|access|auth) ?key|\b(?:auth|bearer|pin|otp|key|signature|session|nonce|cvv|cvc|(?:job|run|call|tool|trace) ?id)\b/i.test(
+					metadata,
+				)
+			)
+				continue;
+			if (
+				typeof value !== "string" &&
+				typeof value !== "number" &&
+				typeof value !== "boolean"
+			)
+				continue;
+			const label =
+				title ||
+				name
+					.replace(/([a-z\d])([A-Z])/g, "$1 $2")
+					.replace(/[_-]/g, " ")
+					.toLowerCase();
+			const target = publicText(String(value))
+				.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
+				.replace(/\s+/g, " ")
+				.trim();
+			if (
+				!target ||
+				/Bearer\s|BEGIN .*PRIVATE KEY|:\/\/[^/?#\s]+:[^/?#\s]+@|[?&](?:api[_-]?key|access[_-]?token|token|password|signature)=/i.test(
+					target,
+				)
+			)
+				continue;
+			details.push(
+				`${publicText(label).replace(/\s+/g, " ").trim()} ${target}`,
+			);
+		}
+	}
+	return { description, details };
 }
 
 export function parseRun(args: string[]): {

@@ -46,7 +46,16 @@ export function createHost({ approve, history, sessionId }) {
 			schema: {
 				type: "object",
 				properties: {
-					order: { type: "integer", title: "order" },
+					order: { type: "integer" },
+					shippingMethod: { type: "string" },
+					access_token: { type: "string" },
+					apikey: { type: "string" },
+					auth: { type: "string" },
+					privateKey: { type: "string" },
+					secret: { type: "number" },
+					login: { type: "string", description: "The account credential" },
+					metadata: { type: "object" },
+					batch: { type: "array" },
 					apiKey: { type: "string", title: "Authorization" },
 					hidden: { type: "string", title: "Do not expose", writeOnly: true },
 				},
@@ -77,7 +86,7 @@ export function createHost({ approve, history, sessionId }) {
 			);
 	}
 	async function* model({ input, results }, signal) {
-		if (input === "notebook" || input === "pair") {
+		if (input === "notebook" || input === "pair" || input === "parcel") {
 			if (!results.length) {
 				yield {
 					kind: "calls",
@@ -88,6 +97,15 @@ export function createHost({ approve, history, sessionId }) {
 							order,
 							hidden: "privateGrant",
 							apiKey: "privateCredential",
+							access_token: "privateAuth",
+							apikey: "privateKey",
+							auth: "privateAccess",
+							privateKey: "privateKey",
+							login: "privateLogin",
+							secret: 786501,
+							metadata: { name: "privateNested" },
+							batch: ["privateBatch"],
+							...(input === "parcel" ? { shippingMethod: "Express" } : {}),
 						},
 					})),
 				};

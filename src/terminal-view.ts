@@ -115,14 +115,17 @@ export function frame(
 			scroll = 0;
 		} else rows = window(title, Math.max(1, height - footer.length));
 	} else {
+		footer.splice(Math.max(0, height - 2));
 		const space = Math.max(1, height - footer.length);
 		const input: string[] = [];
-		if (editor) {
+		const paging = editor && space === 1 && scroll > 0;
+		if (editor && !paging) {
 			const { lines, index, offset } = editor.layout(width);
-			const start = Math.max(0, index - space + 1);
+			const room = Math.max(1, space - 1);
+			const start = Math.max(0, index - room + 1);
 			row = index - start;
 			column = offset + 2;
-			for (const [i, line] of lines.slice(start, start + space).entries()) {
+			for (const [i, line] of lines.slice(start, start + room).entries()) {
 				let text = line.text.replaceAll("\t", " ");
 				if (color && i === row) {
 					const point = editor.caret - line.start;
@@ -145,8 +148,10 @@ export function frame(
 			view.transcript.flatMap((line) => split(line)),
 		);
 		const capacity = space - input.length;
-		scroll = Math.min(scroll, Math.max(0, history.length - capacity));
-		const start = Math.max(0, history.length - capacity - scroll);
+		page = Math.max(1, capacity);
+		const end = Math.max(0, history.length - capacity + (paging ? 1 : 0));
+		scroll = Math.min(scroll, end);
+		const start = end - scroll;
 		rows = history.slice(start, start + capacity);
 		if (row !== undefined) row += rows.length;
 		rows.push(...input);

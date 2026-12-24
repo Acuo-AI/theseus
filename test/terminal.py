@@ -32,6 +32,7 @@ def terminal(home, host, *args, background="15;0", plain=True):
             left = deadline - time.monotonic()
             assert left > 0 and select.select([master], [], [], left)[0], (marker, data)
             data += os.read(master, 16384)
+        assert b"private" not in data and b"786501" not in data
         return data
 
     resize(52, 16)
@@ -128,6 +129,60 @@ def picker():
         wait_for(b'Received "topic 4"', b"\r")
 
 
+def paging():
+    with tempfile.TemporaryDirectory() as home, terminal(home, "terminal-host.mjs") as wait_for:
+        wait_for(b"Ctrl+D to exit.")
+        for number in range(1, 7):
+            wait_for(b"Ctrl+D to exit.", f"entry{number}\r".encode())
+        wait_for(b"Ctrl+D to exit", size=(30, 7))
+        wait_for(b"ghi", b"abc\ndef\nghi")
+        for number in range(5, 0, -1):
+            data = wait_for(f'Received "entry{number}"'.encode(), b"\x1b[5~")
+            assert f"> entry{number}".encode() in data
+        for number in range(2, 7):
+            wait_for(f'Received "entry{number}"'.encode(), b"\x1b[6~")
+        wait_for(b"mno", b"\njkl\nmno")
+        wait_for(b"> entry6", b"\x1b[5~")
+        wait_for(b'Received "entry5"', b"\x1b[5~")
+        wait_for(b'Received "entry5"', size=(18, 5))
+        wait_for(b"> entry5", b"\x1b[5~")
+        wait_for(b'Received "entry4"', b"\x1b[5~")
+        draft = wait_for(b"Ctrl+D to exit.", size=(52, 16))
+        for part in [b"abc", b"def", b"ghi", b"jkl", b"mno"]:
+            assert part in draft
+        wait_for(b'Received "abc\\ndef\\nghi\\njkl\\nmno"', b"\r")
+
+
+def unfinished():
+    with tempfile.TemporaryDirectory() as home:
+        with terminal(home, "terminal-host.mjs") as wait_for:
+            wait_for(b"Ctrl+D to exit.")
+            wait_for(b"Ctrl+D to exit.", size=(80, 24))
+            assert b"order 219" in wait_for(b"> Decline", b"pair\r")
+            assert b"order 220" in wait_for(b"> Decline", b"\x1b[B\r")
+            wait_for(b"Enter to continue.", b"\x1b")
+            wait_for(b"Ctrl+D to exit.", b"\x0e")
+            wait_for(b"> Decline", b"pair\r")
+            wait_for(b"Enter to continue.", b"\x1b")
+            data = wait_for(b"Tab to preview.", b"/sessions\r")
+            assert b"> pair / Needs approval (order 219)" in data
+            assert b"pair / Needs approval (order 220) / Confirmed (order 219)" in data
+        with terminal(home, "terminal-host.mjs", "resume", "pair") as wait_for:
+            wait_for(b"Tab to preview.")
+            wait_for(b"> pair / Needs approval (order 220)", b"\x1b[B")
+            preview = wait_for(b"Up/down to scroll.", b"\t")
+            wait_for(b"Tab to preview.", b"\x1b")
+            restored = wait_for(b"Enter to continue.", b"\r")
+            narrow = wait_for(b"Enter to continue.", size=(30, 7))
+            for data in [preview, restored, narrow]:
+                assert b"One change was confirmed." in data and b"order 219" in data
+                assert b"Approval is still needed." in data and b"order 220" in data
+            again = wait_for(b"> Decline", b"\r").split(b"\x1b[?25l")[-1]
+            assert b"order 220" in again and b"order 219" not in again
+            wait_for(b"Enter to continue.", b"\x1b")
+            assert len(list(Path(home).glob("*.effect"))) == 1
+
+
 def resume_orders():
     with tempfile.TemporaryDirectory() as home:
         with terminal(home, "orders.mjs") as wait_for:
@@ -148,4 +203,6 @@ check("0;15", False)
 check("15;0", False, True)
 approval()
 picker()
+paging()
+unfinished()
 resume_orders()

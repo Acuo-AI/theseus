@@ -228,3 +228,57 @@ test("page keys move picker focus and Enter opens the visible selection", async 
 	assert.equal(chosen, 6);
 	shell.close();
 });
+
+test("paging follows the visible transcript even when the draft fills the screen", () => {
+	const transcript = Array.from({ length: 12 }, (_, i) => "line " + i);
+	for (const [columns, height] of [
+		[30, 7],
+		[18, 5],
+		[12, 3],
+		[10, 2],
+		[10, 1],
+	]) {
+		for (const text of [
+			"abc\ndef\nghi",
+			"abc\ndef\nghi\njkl\nmno",
+			"猫".repeat(43),
+		]) {
+			for (const color of [true, false]) {
+				const editor = new Editor();
+				editor.insert(text);
+				const draw = (scroll: number) =>
+					frame(
+						{
+							editor,
+							transcript,
+							footer: "/help for keys. Ctrl+D to exit.",
+							scroll,
+						},
+						columns,
+						height,
+						color,
+					);
+				let current = draw(0);
+				for (const direction of [1, -1]) {
+					const seen = new Set<string>();
+					for (;;) {
+						const rows = current.rows.map(stripVTControlCharacters);
+						if (height > 1 || current.scroll === 0) {
+							assert.ok(current.row !== undefined && current.row < height);
+						}
+						for (const line of rows) seen.add(line);
+						assert.ok(rows.length <= height);
+						const next = draw(
+							Math.max(0, current.scroll + direction * current.page),
+						);
+						if (next.scroll === current.scroll) break;
+						current = next;
+					}
+					for (const line of transcript) assert.ok(seen.has(line));
+					assert.equal(editor.text, text);
+					assert.equal(editor.caret, text.length);
+				}
+			}
+		}
+	}
+});

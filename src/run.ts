@@ -2,6 +2,7 @@ import { addAbortSignal } from "node:stream";
 import { text } from "node:stream/consumers";
 import { isDeepStrictEqual } from "node:util";
 import {
+	approvalLabel,
 	exitStatus,
 	inputFor,
 	parseRun,
@@ -11,9 +12,10 @@ import {
 	type Outcome,
 	type Format,
 } from "./output.ts";
-import type { Event, ToolCall } from "./index.js";
-import type { HostResult } from "./host.js";
-import type { DispatchReport, RecoveryReport } from "./tools.js";
+import type { Event, Tool, ToolCall } from "./index.js";
+import type { Conversation } from "./client.js";
+import type { Host, HostResult } from "./host.js";
+import type { DispatchReport, RecoveryReport, ToolRequest } from "./tools.js";
 
 function recovered(report: DispatchReport): report is RecoveryReport {
 	return (
@@ -26,6 +28,16 @@ function recovered(report: DispatchReport): report is RecoveryReport {
 
 export function observe(evidence: Evidence, format?: Format) {
 	let pending: HostResult["report"];
+	let runId: string | undefined;
+	let revision = 0;
+	let resumed = false;
+	let discover: (() => Tool[]) | undefined;
+	let tools: Tool[] = [];
+	const labelFor = (call: ToolCall) =>
+		approvalLabel(
+			tools.find((tool) => tool.name === call.name),
+			call,
+		);
 	let sawCandidate = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
 	const emit = (item: object) => {
@@ -45,15 +57,33 @@ export function observe(evidence: Evidence, format?: Format) {
 		batch = undefined;
 	}
 	return {
+		prepare(host: { dispatcher: Pick<Host["dispatcher"], "discover"> }) {
+			discover = () => host.dispatcher.discover();
+		},
+		approval(request: ToolRequest) {
+			if (
+				request.runId !== runId ||
+				batch?.runId !== request.runId ||
+				!batch.calls.some((call) => isDeepStrictEqual(call, request.call))
+			)
+				return;
+			return labelFor(request.call);
+		},
 		dispatch(report: NonNullable<HostResult["report"]>) {
 			pending = report;
 		},
 		event(event: Event) {
+			runId ??= event.runId;
+			if (event.runId !== runId || event.revision < revision) return;
+			revision = event.revision;
+			if (event.kind === "calls" || event.kind === "resumed")
+				tools = discover?.() ?? [];
 			switch (event.kind) {
 				case "started":
 					emit({ type: "started" });
 					break;
 				case "resumed":
+					resumed = true;
 					batch = { runId: event.runId, calls: event.pending };
 					break;
 				case "calls":
@@ -76,8 +106,15 @@ export function observe(evidence: Evidence, format?: Format) {
 				}
 			}
 		},
-		finish(result?: HostResult, aborted = false) {
+		finish(result?: HostResult, aborted = false, session?: Conversation) {
 			const report = result?.report ?? pending;
+			const approval =
+				!aborted &&
+				result?.kind === "pending" &&
+				report?.status === "needs_approval" &&
+				batch?.runId === runId
+					? batch?.calls[report.results.length]
+					: undefined;
 			if (
 				report &&
 				recovered(report) &&
@@ -90,6 +127,23 @@ export function observe(evidence: Evidence, format?: Format) {
 				report.results.length
 			)
 				accept(report.results, true);
+			if (session && runId) {
+				const changes = evidence.results
+					.filter(
+						(item) => item.runId === runId && item.outcome.kind === "effect",
+					)
+					.map(({ call }) => {
+						const label = labelFor(call);
+						return label?.details.join(", ") || label?.description || "";
+					});
+				if (approval || resumed || changes.length)
+					session.recordActivity(runId, revision, {
+						approval: approval
+							? (labelFor(approval) ?? { description: "", details: [] })
+							: undefined,
+						changes,
+					});
+			}
 			if (result?.kind === "candidate") return resultFor(evidence, result.text);
 			if (
 				aborted ||
@@ -138,10 +192,11 @@ export async function run(args: string[]) {
 			"./client.ts"
 		);
 		const view = observe(evidence, format);
-		let completed: HostResult;
+		let session: Conversation | undefined;
+		let completed: HostResult | undefined;
 		try {
-			const session = openConversation(options);
 			try {
+				session = openConversation(options);
 				completed = await perform({
 					options,
 					session,
@@ -150,18 +205,18 @@ export async function run(args: string[]) {
 					context: request.context,
 					approve: () => undefined,
 					evidence,
+					prepare: view.prepare,
 					onDispatch: view.dispatch,
 					onEvent: view.event,
 				});
-			} finally {
-				session.close();
+			} catch (error) {
+				if (!signal.aborted && error instanceof SetupError)
+					return fail("configuration", error.message);
 			}
-		} catch (error) {
-			if (!signal.aborted && error instanceof SetupError)
-				return fail("configuration", error.message);
-			return finish(view.finish(undefined, signal.aborted));
+			return finish(view.finish(completed, signal.aborted, session));
+		} finally {
+			session?.close();
 		}
-		return finish(view.finish(completed));
 	} catch {
 		return fail(signal.aborted ? "cancelled" : "failed");
 	} finally {

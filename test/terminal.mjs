@@ -100,7 +100,7 @@ function start(modulePath, ...args) {
 		if (!status) send("\x04");
 		const [code] = await done;
 		assert.equal(code, status, errors);
-		assert.doesNotMatch(screen, /private|Obsolete reply/);
+		assert.doesNotMatch(screen, /private|786501|Obsolete reply/);
 		assert.ok(!screen.includes("\x1b[33m"));
 		assert.ok(screen.endsWith("\x1b[?2004l\x1b[?25h\x1b[?1049l"));
 		assert.equal(errors.length > 0, status !== 0, errors);
@@ -230,6 +230,7 @@ function latest() {
 			entries: record.entries,
 			history: conversation.history(),
 			turn: conversation.lastTurn(),
+			transcript: conversation.transcript(),
 		};
 	} finally {
 		conversation.close();
@@ -296,13 +297,101 @@ await waiting.see("order 219", "pair\r");
 await waiting.see("Enter to continue.", "\x1b");
 await waiting.leave();
 const pair = launch("resume", "pair");
-await pair.see("> pair / Unfinished request.");
-await pair.see("pair / Stopped.");
-await pair.see("Unfinished request.", "\t");
-await pair.see("> pair / Unfinished request.", "\x1b");
+await pair.see("> pair / Needs approval (order 219)");
+await pair.see("pair / Stopped. / Confirmed (order 219)");
+await pair.see("Approval is still needed.", "\t");
+await pair.see("order 219");
+await pair.see("> pair / Needs approval (order 219)", "\x1b");
 await pair.see("Enter to continue.", "\r");
 await pair.leave();
 assert.equal(latest().entries[0].kind, "ready");
+
+const archive = launch();
+await archive.see(idle);
+await archive.see("order 219", "pair\r");
+await archive.see("order 220", "\x1b[B\r");
+await archive.see("One change was confirmed.", "\x1b");
+await archive.see("Enter to continue.");
+const partialId = saved()[0].id;
+await archive.see(idle, "/new\r");
+await archive.see("order 219", "pair\r");
+await archive.see("Enter to continue.", "\x1b");
+const earlier = "pair / Needs approval (order 220) / Confirmed (order 219)";
+const untouched = "pair / Needs approval (order 219)";
+await archive.see(untouched, "/sessions pair\r");
+await archive.see(earlier);
+await archive.see(`> ${earlier}`, "\x1b[B");
+await archive.see("One change was confirmed.", "\t");
+await archive.see("order 219");
+await archive.see("Approval is still needed.");
+await archive.see("order 220");
+await archive.see(`> ${earlier}`, "\x1b");
+await archive.leave();
+
+const otherPair = launch("resume", "pair");
+await otherPair.see(`> ${untouched}`);
+await otherPair.see(earlier);
+await otherPair.see(`> ${earlier}`, "\x1b[B");
+await otherPair.see("One change was confirmed.", "\r");
+await otherPair.see("order 219");
+await otherPair.see("Approval is still needed.");
+await otherPair.see("order 220");
+await otherPair.see("Enter to continue.");
+await otherPair.see("order 220", "\r");
+await otherPair.see("Enter to continue.", "\x1b");
+await otherPair.leave();
+const heldSession = openSession({
+	host,
+	project,
+	directory: join(project, ".theseus", "sessions"),
+	id: partialId,
+});
+try {
+	const [turn] = heldSession.transcript();
+	assert.deepEqual(heldSession.history(), []);
+	assert.deepEqual(turn.approval.details, ["order 220"]);
+	assert.equal(turn.changes.length, 1);
+	assert.match(turn.changes[0], /order 219/);
+	assert.doesNotMatch(
+		JSON.stringify(turn),
+		/private|786501|receipt|runId|callId/,
+	);
+	const state = JSON.parse(
+		readFileSync(join(project, `${partialId}.json`), "utf8"),
+	);
+	heldSession.recordActivity("other", state.revision, {
+		changes: ["wrong", "more"],
+	});
+	heldSession.recordActivity(state.runId, state.revision - 1, {
+		changes: ["wrong", "more"],
+	});
+	assert.deepEqual(heldSession.transcript(), [turn]);
+} finally {
+	heldSession.close();
+}
+const resolvePair = launch("resume", partialId);
+await resolvePair.see("Enter to continue.");
+await resolvePair.see("order 220", "\r");
+await resolvePair.see("2 changes were confirmed.", "\x1b[B\r");
+await resolvePair.see(idle);
+await resolvePair.leave();
+const results = JSON.parse(
+	readFileSync(join(project, `${partialId}.journal`), "utf8"),
+);
+assert.deepEqual(
+	results.entries.map((item) => item.kind),
+	["stored", "stored"],
+);
+assert.deepEqual(
+	results.entries.map((item) => item.result.call.arguments.order),
+	[219, 220],
+);
+const parcel = launch();
+await parcel.see(idle);
+await parcel.see("shipping method Express", "parcel\r");
+await parcel.see("Enter to continue.", "\x1b");
+await parcel.leave();
+assert.doesNotMatch(JSON.stringify(latest().transcript), /private|786501/);
 
 const matching = launch();
 await matching.see(idle);
@@ -346,6 +435,8 @@ assert.ok(existsSync(effect));
 assert.ok(!afterStop.includes("Order held."));
 const reopened = launch("resume", saved()[0].id);
 await reopened.see("Stopped.");
+await reopened.see("One change was confirmed.");
+await reopened.see("order 218");
 await reopened.see(idle);
 await reopened.leave();
 
@@ -433,6 +524,8 @@ const secondFile = readdirSync(orderHome).find((name) => name !== file);
 assert.ok(secondFile);
 assert.deepEqual(records(secondFile).receipts, []);
 const fromPipe = start(orders, "resume", "Put order 218 on hold");
+await fromPipe.see("Approval is still needed.");
+await fromPipe.see("order 218");
 await fromPipe.see("Enter to continue.");
 await fromPipe.see("> Decline", "\r");
 await fromPipe.see("Order 218 is on hold.", "\x1b[B\r");

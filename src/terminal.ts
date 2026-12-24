@@ -7,13 +7,13 @@ import {
 	type ClientOptions,
 	type Conversation,
 } from "./client.ts";
-import type { Tool, ToolCall } from "./index.js";
 import type { HostResult } from "./host.js";
 import { observe } from "./run.ts";
 import { exitStatus, messages, publicText, type Evidence } from "./output.ts";
 import {
 	listSessions,
 	previewSession,
+	type ApprovalLabel,
 	type SessionScope,
 	type SessionSummary,
 } from "./sessions.ts";
@@ -52,32 +52,39 @@ const commands: Action[] = [
 	},
 ];
 
-function summary(tool: Tool | undefined, call: ToolCall) {
-	const description = tool?.description.trim();
-	if (!description) return;
-	const fields = tool?.schema.properties;
-	const details: string[] = [];
-	if (fields && typeof fields === "object" && !Array.isArray(fields)) {
-		for (const [name, value] of Object.entries(call.arguments)) {
-			const field = fields[name];
-			if (
-				!field ||
-				typeof field !== "object" ||
-				Array.isArray(field) ||
-				field.writeOnly ||
-				field.format === "password" ||
-				/secret|credential|password|passphrase|api[_ -]?key|token|authorization|cookie/i.test(
-					`${name} ${String(field.title ?? "")}`,
-				)
-			)
-				continue;
-			if (typeof value !== "string" && typeof value !== "number") continue;
-			if (typeof field.title === "string")
-				details.push(`${field.title} ${value}`);
-			else if (field.const === value) details.push(`${name} ${value}`);
-		}
+type PublicTurn = ReturnType<typeof previewSession>[number];
+
+function outcomeText(turn: PublicTurn, compact = false) {
+	const lines: string[] = [];
+	const action = publicText(turn.approval?.description ?? "").replace(
+		/\s+/g,
+		" ",
+	);
+	const details = publicText(turn.approval?.details.join(", ") ?? "");
+	if (turn.answer !== undefined) lines.push(publicText(turn.answer));
+	else if (turn.stopped) lines.push(compact ? "Stopped." : messages.cancelled);
+	else if (turn.approval === undefined) lines.push("Unfinished request.");
+	else if (compact)
+		lines.push(
+			action || details
+				? `Needs approval (${details || action})`
+				: "Needs approval",
+		);
+	if (turn.changes.length) {
+		const changes = turn.changes.filter(Boolean).map(publicText);
+		const count =
+			turn.changes.length === 1
+				? "One change was confirmed."
+				: `${turn.changes.length} changes were confirmed.`;
+		if (compact && changes.length)
+			lines.push(`Confirmed (${changes.join(", ")})`);
+		else lines.push(count, ...changes);
 	}
-	return { description, details: details.map(publicText) };
+	if (turn.approval !== undefined && !compact) {
+		lines.push("Approval is still needed.");
+		if (action) lines.push(details ? `${action} (${details})` : action);
+	}
+	return lines.join(compact ? " / " : "\n");
 }
 
 function picker(scope: SessionScope, matches: SessionSummary[]) {
@@ -85,31 +92,32 @@ function picker(scope: SessionScope, matches: SessionSummary[]) {
 	const labels = matches.map(({ title, lastInput }) =>
 		line(title === lastInput ? title : `${title} / ${lastInput}`),
 	);
-	const cache = new Map<number, string[]>();
+	const cache = new Map<number, { messages: string[]; last: string }>();
 	function preview(index: number) {
 		const saved = cache.get(index);
 		if (saved) return saved;
-		const turns = previewSession(scope, matches[index].id).flatMap(
-			({ input, answer, stopped }) => [
-				publicText(input),
-				answer === undefined
-					? stopped
-						? "Stopped."
-						: "Unfinished request."
-					: publicText(answer),
-			],
-		);
-		cache.set(index, turns);
-		return turns;
+		const turns = previewSession(scope, matches[index].id);
+		const last = turns.at(-1);
+		const result = {
+			messages: turns.flatMap((turn) => [
+				publicText(turn.input),
+				outcomeText(turn),
+			]),
+			last: last ? outcomeText(last, true) : "",
+		};
+		cache.set(index, result);
+		return result;
 	}
 	function distinguish(indices: number[]) {
 		if (indices.length < 2) return;
 		let groups = Map.groupBy(indices, (index) =>
-			line(matches[index].lastAnswer ?? preview(index).at(-1) ?? ""),
+			line(matches[index].lastAnswer ?? preview(index).last),
 		);
 		for (let i = 0; groups.size === 1; i++) {
-			if (indices.every((index) => i >= preview(index).length)) return;
-			groups = Map.groupBy(indices, (index) => line(preview(index)[i] ?? ""));
+			if (indices.every((index) => i >= preview(index).messages.length)) return;
+			groups = Map.groupBy(indices, (index) =>
+				line(preview(index).messages[i] ?? ""),
+			);
 		}
 		for (const [detail, group] of groups) {
 			if (detail) for (const index of group) labels[index] += ` / ${detail}`;
@@ -125,7 +133,7 @@ function picker(scope: SessionScope, matches: SessionSummary[]) {
 		labels,
 		preview: (index: number) =>
 			preview(index)
-				.map((message, i) => (i % 2 ? message : `> ${message}`))
+				.messages.map((message, i) => (i % 2 ? message : `> ${message}`))
 				.join("\n"),
 	};
 }
@@ -267,19 +275,10 @@ export class Terminal {
 	private restore(session: Conversation) {
 		const last = session.lastTurn();
 		this.transcript = session
-			.history()
-			.map(
-				(message) =>
-					(message.role === "user" ? "> " : "") + publicText(message.content),
-			);
+			.transcript()
+			.flatMap((turn) => [`> ${publicText(turn.input)}`, outcomeText(turn)]);
 		this.pending =
 			!!last && last.status !== "answered" && last.status !== "cancelled";
-		if (last && last.status !== "answered") {
-			this.transcript.push(`> ${publicText(last.input)}`);
-			this.transcript.push(
-				this.pending ? "Unfinished request." : messages.cancelled,
-			);
-		}
 	}
 
 	open(id?: string) {
@@ -333,10 +332,7 @@ export class Terminal {
 		);
 	}
 
-	private approval(
-		label: { description: string; details: string[] },
-		signal: AbortSignal,
-	) {
+	private approval(label: ApprovalLabel, signal: AbortSignal) {
 		return new Promise<boolean | undefined>((resolve) => {
 			const dismiss = () => {
 				if (this.menu?.choose === choose) this.menu = undefined;
@@ -365,7 +361,6 @@ export class Terminal {
 		this.work = input ? [`> ${publicText(input)}`] : [];
 		this.work.push("In progress");
 		this.draw();
-		let discover: () => Tool[] = () => [];
 		const evidence: Evidence = { results: [], expected: [] };
 		const view = observe(evidence);
 		let completed: HostResult | undefined;
@@ -377,15 +372,10 @@ export class Terminal {
 				session,
 				input,
 				signal,
-				prepare(host) {
-					discover = () => host.dispatcher.discover();
-				},
-				approve: ({ call }, access) => {
+				prepare: view.prepare,
+				approve: (request, access) => {
 					if (signal.aborted || controller !== this.active) return;
-					const label = summary(
-						discover().find((tool) => tool.name === call.name),
-						call,
-					);
+					const label = view.approval(request);
 					if (label)
 						return this.approval(label, AbortSignal.any([signal, access]));
 				},
@@ -412,11 +402,9 @@ export class Terminal {
 			this.active = undefined;
 			this.menu = undefined;
 			this.work = [];
+			const { outcome } = view.finish(completed, signal.aborted, session);
 			this.restore(session);
-			const { outcome, effects } = view.finish(completed, signal.aborted);
-			if (outcome === "needs_approval")
-				this.notice = "Approval is still needed.";
-			else if (outcome === "unresolved" && completed?.kind === "pending")
+			if (outcome === "unresolved" && completed?.kind === "pending")
 				this.notice = messages.unresolved;
 			else if (
 				outcome === "failed" &&
@@ -424,13 +412,6 @@ export class Terminal {
 				completed?.kind === "pending"
 			)
 				this.notice = messages.failed;
-			if (effects && outcome !== "answered") {
-				const changes =
-					effects === 1
-						? "One change was confirmed."
-						: `${effects} changes were confirmed.`;
-				this.notice = [this.notice, changes].filter(Boolean).join(" ");
-			}
 			this.draw();
 		}
 	}
@@ -471,9 +452,7 @@ export class Terminal {
 		} else if (key === "Pageup" || key === "Pagedown") {
 			this.scroll = Math.max(
 				0,
-				this.scroll +
-					(key === "Pageup" ? 1 : -1) *
-						Math.max(1, Math.floor(this.output.rows / 2)),
+				this.scroll + (key === "Pageup" ? this.page : -this.page),
 			);
 		} else if (!this.active) {
 			if (key === "Ctrl+D") return this.exit(0);

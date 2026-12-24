@@ -41,6 +41,8 @@ type Owner = {
 	engine?: Engine;
 	harness?: Harness;
 };
+export type ApprovalLabel = { description: string; details: string[] };
+type Activity = { approval?: ApprovalLabel; changes: string[] };
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
 type Turn = Pick<
@@ -82,6 +84,14 @@ function database(path: string) {
 				external INTEGER NOT NULL,
 				state TEXT NOT NULL CHECK(json_valid(state)),
 				UNIQUE (session, run)
+			);
+			CREATE TABLE IF NOT EXISTS activity (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				approval TEXT CHECK(approval IS NULL OR json_valid(approval)),
+				changes TEXT NOT NULL CHECK(json_valid(changes)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 			CREATE TABLE IF NOT EXISTS journal (
 				session TEXT NOT NULL,
@@ -136,26 +146,56 @@ export function listSessions(options: SessionScope = {}): SessionSummary[] {
 	}
 }
 
+function transcript(db: DatabaseSync, id: string) {
+	const notes = new Map<string, Activity>();
+	if (
+		db
+			.prepare(
+				"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='activity'",
+			)
+			.get()
+	) {
+		for (const { run, approval, changes } of db
+			.prepare("SELECT run,approval,changes FROM activity WHERE session=?")
+			.all(id)) {
+			notes.set(String(run), {
+				approval:
+					typeof approval === "string" ? JSON.parse(approval) : undefined,
+				changes: JSON.parse(String(changes)),
+			});
+		}
+	}
+	return db
+		.prepare(`
+		SELECT run, json_extract(state, '$.input') AS input,
+			json_extract(state, '$.status') AS status,
+			CASE WHEN json_extract(state, '$.status') = 'answered'
+				THEN json_extract(state, '$.candidate') END AS answer
+		FROM turns WHERE session=? ORDER BY position
+	`)
+		.all(id)
+		.map(({ run, input, status, answer }) => {
+			const activity = notes.get(String(run));
+			return {
+				input: String(input),
+				stopped: status === "cancelled",
+				answer: typeof answer === "string" ? answer : undefined,
+				approval:
+					status === "waiting" || status === "suspended"
+						? activity?.approval
+						: undefined,
+				changes: activity?.changes ?? [],
+			};
+		});
+}
+
 export function previewSession(options: SessionScope, id: string) {
 	const db = new DatabaseSync(join(folder(options), "sessions.sqlite"), {
 		readOnly: true,
 		timeout: 5000,
 	});
 	try {
-		return db
-			.prepare(`
-			SELECT json_extract(state, '$.input') AS input,
-				json_extract(state, '$.status') AS status,
-				CASE WHEN json_extract(state, '$.status') = 'answered'
-					THEN json_extract(state, '$.candidate') END AS answer
-			FROM turns WHERE session=? ORDER BY position
-		`)
-			.all(id)
-			.map(({ input, status, answer }) => ({
-				input: String(input),
-				stopped: status === "cancelled",
-				answer: typeof answer === "string" ? answer : undefined,
-			}));
+		return transcript(db, id);
 	} finally {
 		db.close();
 	}
@@ -542,6 +582,29 @@ export function openSession(options: SessionOptions = {}) {
 		},
 	};
 
+	function recordActivity(
+		runId: string,
+		revision: number,
+		{ approval, changes }: Activity,
+	) {
+		save(() => {
+			const turn = last()?.state;
+			if (turn?.runId !== runId || turn.revision !== revision) return;
+			db.prepare(`
+				INSERT INTO activity(session,run,approval,changes) VALUES (?,?,?,?)
+				ON CONFLICT(session,run) DO UPDATE SET
+					approval=excluded.approval,
+					changes=CASE WHEN json_array_length(excluded.changes) > json_array_length(activity.changes)
+						THEN excluded.changes ELSE activity.changes END
+			`).run(
+				id,
+				runId,
+				!approval || finished(turn) ? null : JSON.stringify(approval),
+				JSON.stringify(changes),
+			);
+		});
+	}
+
 	function history(): ModelMessage[] {
 		const turns = db
 			.prepare(
@@ -783,6 +846,8 @@ export function openSession(options: SessionOptions = {}) {
 		store,
 		journal,
 		history,
+		transcript: () => transcript(db, id),
+		recordActivity,
 		lastTurn,
 		current,
 		start,
