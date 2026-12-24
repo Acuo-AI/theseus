@@ -3,11 +3,14 @@ import {
 	parseArgs,
 	stripVTControlCharacters,
 } from "node:util";
-import type { ToolCall, ToolResult } from "./index.js";
+import { approvalFields } from "./approval.ts";
+import type { Tool, ToolCall, ToolResult } from "./index.js";
+import type { ApprovalLabel } from "./sessions.js";
 
 export type RunSettings = { host?: string; model?: string; prompt?: string };
 export type Format = "text" | "json" | "jsonl";
 export type Evidence = {
+	tools?: Tool[];
 	results: ToolResult[];
 	expected: Pick<ToolCall, "name" | "arguments">[];
 };
@@ -37,6 +40,63 @@ export function publicText(text: string) {
 	return stripVTControlCharacters(text)
 		.replaceAll("\r\n", "\n")
 		.replace(/[\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? c : ""));
+}
+
+export function approvalLabel(
+	tool: Tool | undefined,
+	call: ToolCall,
+): ApprovalLabel | undefined {
+	if (!tool) return;
+	const description =
+		[tool.description, tool.schema.title, tool.schema.description]
+			.map((value) =>
+				typeof value === "string" ? publicText(value).trim() : "",
+			)
+			.find((value) => value && value !== tool.name) ?? "";
+	const details: string[] = [];
+	try {
+		const field = approvalFields(tool, call.arguments);
+		for (const [name, value] of Object.entries(call.arguments)) {
+			if (
+				typeof value !== "string" &&
+				typeof value !== "number" &&
+				typeof value !== "boolean"
+			)
+				continue;
+			const label = field(name);
+			if (!label) continue;
+			const target = publicText(String(value))
+				.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
+				.replace(/\s+/g, " ")
+				.trim();
+			if (
+				!target ||
+				/Bearer\s|BEGIN .*PRIVATE KEY|:\/\/[^/?#\s]+:[^/?#\s]+@|[?&](?:api[_-]?key|access[_-]?token|token|password|signature)=/i.test(
+					target,
+				)
+			)
+				continue;
+			details.push(
+				`${publicText(label).replace(/\s+/g, " ").trim()} ${target}`,
+			);
+		}
+	} catch {
+		return { description, details: [] };
+	}
+	return { description, details };
+}
+
+export function actionText(change: ApprovalLabel) {
+	const action = publicText(change.description).replace(/\s+/g, " ").trim();
+	const target = publicText(change.details.join(", "));
+	if (!action) return target || "Action";
+	return target ? `“${action}” (${target})` : `“${action}”`;
+}
+
+export function unconfirmedText(attempts: ApprovalLabel[]) {
+	return attempts.length
+		? `Unconfirmed ${attempts.map(actionText).join(", ")}`
+		: "";
 }
 
 export function parseRun(args: string[]): {

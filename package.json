@@ -41,6 +41,10 @@
 	"files": [
 		".build/cli.js",
 		".build/commands.js",
+		".build/terminal-editor.js",
+		".build/terminal-view.js",
+		".build/terminal.js",
+		".build/approval.js",
 		".build/index.js",
 		".build/index.d.ts",
 		".build/assignments.js",
@@ -69,7 +73,7 @@
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
 		"preview": "node scripts/preview.ts",
-		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts test/run.test.ts",
+		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts test/run.test.ts test/terminal.test.ts",
 		"example": "node examples/collect.mjs"
 	},
 	"devDependencies": {
