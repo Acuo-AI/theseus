@@ -18,6 +18,12 @@ import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
 import { openSession, listSessions } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createDshEngine, type DshOptions } from "@acuo/theseus/dsh";
+import {
+	loadHost,
+	runHost,
+	type Host,
+	type HostOptions,
+} from "@acuo/theseus/host";
 const options: DshOptions = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createDshEngine(options);
 let saved: RunState | undefined;
@@ -91,6 +97,23 @@ const command: Command = {
 	tools: [],
 };
 const events: Event[] = [];
+export async function useHost(file?: string) {
+	const options: HostOptions = {
+		approve: ({ call }, signal) => call.name === "add" && !signal.aborted,
+	};
+	const host: Host = file
+		? await loadHost(file, options)
+		: { harness, dispatcher };
+	return runHost(
+		host,
+		{ kind: "start", runId: "consumer", input: "Add" },
+		{
+			onEvent(event) {
+				events.push(event);
+			},
+		},
+	);
+}
 for await (const event of harness.run(command)) {
 	events.push(event);
 	if (event.kind === "calls") {

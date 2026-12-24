@@ -94,6 +94,7 @@ export async function connectMcpTool(
 			async authorize(request, signal) {
 				if (!open) return false;
 				const grant = await authorize(request, signal);
+				if (grant === undefined && open) return;
 				if (
 					!open ||
 					!(grant instanceof AbortSignal) ||

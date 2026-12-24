@@ -17,17 +17,39 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
 
+## Command changes
+
+Keep `bin.theseus` in the package manifest and lockfile in sync. The [archive builder](scripts/pack.ts) copies only the listed runtime files, stages the executable with execute permissions and includes the command mapping in the packed manifest. List every compiled module the command imports. Register commands in [the executable](src/cli.ts) with their usage and summary. Load terminal code inside the handler so help and ordinary library imports stay independent of terminal setup. Validate options before opening a session or calling a model.
+
+Run `mise run test` to install in a path with spaces. The [consumer](test/verify.mjs) checks the POSIX link or Windows shims, captures help and an invalid command with a clean profile, then imports the library entries with redirected input. Check the version and exit status after the first install, the runtime-only install, the disposable upgrade and rollback. Keep the `-test-upgrade` archive separate from release builds.
+
 ## Run interface changes
 
 Use `mise run test` to exercise the source and the installed archive. The package test compiles a consumer against the shipped declarations. It compares local events and saved state with a worker that uses a different engine and restarts for each command. The cases include a plain reply, a calculation and a denied request. Run `mise exec -- node examples/calculator.mjs` after building to try the local handoff.
 
 Keep the host's record of actions independent from model output. Cover rejected results, cancellation and stale deliveries when changing a run transition. A change to the wire format needs a compatibility check against saved state.
 
+## Shared host
+
+Run `mise exec -- node examples/orders.mjs` after building. Expect `Order 218 ships on May 12.` Run `mise run test` for the [installed consumers](test/orders-host.mjs). Compare the direct factory with the explicitly loaded module. Check the question, arguments, events and answer against the host's order records. An approved hold needs one attempt and one change. Denial, revocation and a missing decision must have no effect. Restart with the original journal after losing a reply and verify the hold happened once.
+
+Revoke permission while the journal saves the attempt. Expect one verified denial and zero attempts. Revoke again in a separate run after the hold and check that the receipt survives. Exercise both callers through restart and Stop during generation, authorization and execution, including a late receipt. Check that the host closes on failure and that selecting an invalid module never falls back to another host.
+
+Delay the store read for cancellation. Trigger Stop just before the model yields progress and again from the progress callback in a separate run. In both cases the model should see its signal abort before its generator closes. Expect one cancellation event and no late answer.
+
+Check both write orders. When cancellation is visible before the store acknowledges it, the old model must still see Stop, even if it was saving a reply. When an answer wins, keep that answer. No delayed cancellation can read or write after the host closes. If a tool proposal wins the first write, Stop must still prevent dispatch.
+
 ## Tool dispatch
 
 Run `mise exec -- node examples/dispatch.mjs` after building to exercise the local calculator. Run `mise run test` to compare it with an authorized child process. The installed test sends the same calculation to [the scripted host](test/tool-host.mjs), checks both answers and counts requests, attempts and recorded writes separately. For appends the host checks permission at approval and again at execution. Test approval, denial and withdrawal between those checks. Only the approved case can create a line and a receipt.
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
+
+## Check supported answers
+
+Run `mise run test`. The [installed answer cases](test/answers.mjs) compare the saved candidate with the actual reply for both engines. Check the read-only time with a supplied document and with a verified lookup. Neither needs a user retry. Denying the switch must leave the attempt count at zero even after a second false claim. Verify the success case against the host ledger. A missing reply must keep the original pending call.
+
+To compare with a build predating the answer policy, copy the fixture to its installed preview directory and run `node answers.mjs --original`. This checks which drafts the original package passed through. Run `node answers.mjs` in the new installed preview for the corrected cases.
 
 ## Recovery changes
 
@@ -48,6 +70,14 @@ The [handoff tests](test/session-handoffs.mjs) use each pairing of session and h
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.
 
 Cover an unavailable tool, a changed definition, denied access, tool and protocol errors, a mismatched reply, a disconnect and cancellation. Check that the server exits. Keep the server SDK in development dependencies and update the tested versions in the README when either SDK changes. This test exercises the connection and makes no benchmark claim.
+
+## Trace a read
+
+Run `mise run test` to replay two light questions against the installed package. To compare revisions, run `mise run preview` on each revision, copy the same [read fixture](test/reads.mjs) into each printed directory, then run `npm ci --ignore-scripts` and `node reads.mjs` there. Compare matching engine and model rows. The remote model is a scripted child process. No network or devices are involved.
+
+Each row reports the requests in order, reads per question and four simulated times in milliseconds. From a start of zero these are the last necessary tool reply, acceptance after verification, time from that reply to the first complete answer and total time. A model request costs 7, a read costs 11 and verification costs 2. Progress chunks add no requests. The test independently adds 50 to a read, verification, model response or pause in consumption. A pause delays the answer without using more model requests. These values test the accounting. They do not estimate real model latency.
+
+Selection chooses a read. A missing fact can require another lookup. Summary requests compact the context and an explicit correction checks a contradictory draft with the same evidence. The service records requests separately from the consumer. Compare those counts and the answer checks before attributing a change to the engine.
 
 ## Engine changes
 
