@@ -121,6 +121,7 @@ function install(record, step) {
 		assert.ok(!existsSync("node_modules/typescript"));
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
+		run("sessions.mjs");
 		example("dispatch.mjs", "12");
 	}
 }

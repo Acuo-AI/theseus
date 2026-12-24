@@ -35,6 +35,12 @@ Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests
 
 Check the independent notebook history as well as the model's answer. Iris and Moss require exactly two attempts and two effects across all restarts. Saved receipts need no service reads. A missing receipt may require one lookup. If there's no proof, keep Iris and ask about Moss. A user decision must survive another restart and stay separate from the receipts. Stop after Iris must leave one line.
 
+## Session changes
+
+Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.
+
+Cover a second process trying to resume the same session, a missing journal, a failed commit and an incompatible checkpoint. Check that a copy can recover while the original remains readable. For host-owned storage, interrupt after the host commits its answer and before the session sees it. Reopen from the original store and verify that the local conversation records the answer once.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

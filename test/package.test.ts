@@ -44,6 +44,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/mcp.js",
 		".build/recovery.d.ts",
 		".build/recovery.js",
+		".build/sessions.d.ts",
+		".build/sessions.js",
 		".build/tools.d.ts",
 		".build/tools.js",
 		"LICENSE",

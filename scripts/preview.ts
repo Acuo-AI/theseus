@@ -92,6 +92,7 @@ export function preparePreview(directory: string) {
 		"test/placement.mjs",
 		"test/recovery-host.mjs",
 		"test/restart.mjs",
+		"test/sessions.mjs",
 		"test/tool-host.mjs",
 		"test/verify.mjs",
 		"test/worker.mjs",

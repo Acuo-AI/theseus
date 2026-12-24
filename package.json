@@ -14,6 +14,10 @@
 			"types": "./.build/tools.d.ts",
 			"import": "./.build/tools.js"
 		},
+		"./sessions": {
+			"types": "./.build/sessions.d.ts",
+			"import": "./.build/sessions.js"
+		},
 		"./mcp": {
 			"types": "./.build/mcp.d.ts",
 			"import": "./.build/mcp.js"
@@ -30,6 +34,8 @@
 		".build/tools.d.ts",
 		".build/recovery.js",
 		".build/recovery.d.ts",
+		".build/sessions.js",
+		".build/sessions.d.ts",
 		".build/mcp.js",
 		".build/mcp.d.ts",
 		".build/dsh.js",
