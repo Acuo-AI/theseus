@@ -122,6 +122,44 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 
 For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. If you suspend during authorization, wait for the dispatcher to settle. Pass the new `resumed` event for fresh authorization only after checking the pending calls haven't run.
 
+### Connect an MCP tool
+
+Local tools work without an MCP server. To add a server tool, supply a fresh transport from the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk), the expected server name and the tool to select. Configure the endpoint, authentication and credentials on the host. A matching server name checks the selection. It can't authenticate the endpoint.
+
+```js
+import { connectMcpTool } from "@acuo/theseus/mcp";
+import { createDispatcher } from "@acuo/theseus/tools";
+
+async function stamp(transport, store, authorize, run, signal) {
+  const connection = await connectMcpTool({
+    transport,
+    server: "studio",
+    tool: "stamp",
+    authorize,
+    readResult({ structuredContent }, { call }) {
+      if (structuredContent?.color !== call.arguments.color) return;
+      if (typeof structuredContent?.mark !== "string") return;
+      return { kind: "effect", receipt: { mark: structuredContent.mark } };
+    },
+  }, signal);
+  if (!connection) return;
+  try {
+    const dispatcher = createDispatcher({ store, handlers: () => [connection.handler] });
+    return await run(dispatcher, signal);
+  } finally {
+    await connection.close();
+  }
+}
+```
+
+Use the dispatch loop above for `run`. The adapter initializes the connection, checks the server and finds the tool across the listing pages. It returns `undefined` and closes the connection if the server doesn't match or the tool isn't available by a unique name. Setup errors reject the promise and close the connection. Keep those errors private.
+
+The model requests `studio/stamp`. Theseus encodes each name separately and sends the original tool name and arguments to the selected server. The discovered input schema defaults to [JSON Schema 2020-12](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#json-schema-usage). As with local handlers, use trusted schemas and require permission for every call. After a tool list change notification, the adapter checks that the selected definition still matches before calling it.
+
+Use `readResult` to extract only the value or receipt the model may see. Return `undefined` for an unmatched reply. Independently verify the receipt in the harness's `verifyResult`. A permission denial produces `denied`. An MCP tool reporting `isError` produces `failed`. A protocol error, disconnect or invalid output interrupts dispatch without a confirmed result. Aborting the dispatch signal or revoking the grant requests cancellation. Check the server's record before retrying an interrupted operation.
+
+The [installed test](test/mcp.mjs) uses `@modelcontextprotocol/client` and `@modelcontextprotocol/server` 2.6.0, the [2025-11-25 handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) and the [studio fixture](test/mcp-server.mjs) 1.0.0 over stdio. It runs during `mise run test` without credentials. TypeScript hosts using the SDK need Node types. The test uses `@types/node` 24.19.5 with `"types": ["node"]`.
+
 ### Storage and engines
 
 The caller owns the store. `load(runId)` returns the saved `RunState` or `undefined`. `commit(next, previousRevision)` must atomically check the previous revision and save the replacement, returning true only on success. Revision zero means the run must be new. Reads must see committed writes. Keep the input, instructions, tool descriptions, pending calls, accepted results, status and candidate together. Progress is transient. A running record left by an interrupted process can be suspended and resumed once the caller has established that the original owner stopped.
