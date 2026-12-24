@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	appendFileSync,
+	existsSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { createHost as orders } from "./orders.mjs";
+
+const record = (event) => appendFileSync("log", `${JSON.stringify(event)}\n`);
+const access = () => readFileSync("policy", "utf8");
+const pause = (phase) => existsSync(phase);
+
+if (import.meta.main) {
+	const { sessionId, request } = JSON.parse(readFileSync(0, "utf8"));
+	assert.equal(request.call.name, "hold");
+	assert.deepEqual(request.call.arguments, { order: 218 });
+	const host = orders({ approve: () => false, sessionId });
+	try {
+		assert.notEqual(access(), "denied");
+		const { orders: service } = host;
+		const result = service.execute(request, new AbortController().signal);
+		record({
+			event: "service",
+			attempts: service.attempts,
+			changes: service.changes,
+		});
+		process.stdout.write(JSON.stringify(result));
+	} finally {
+		host.close();
+	}
+}
+
+export function createHost(options) {
+	const host = orders({
+		...options,
+		holdAccess: access,
+		manageTools(tools) {
+			if (existsSync("unsafe-review")) {
+				tools()[1].describe = () => "Put order 218 on hold?\nprivate-fixture";
+			}
+			return options.manageTools(tools);
+		},
+	});
+	if (existsSync("labels")) {
+		const { inventory } = host;
+		host.inventory = () => {
+			const names = JSON.parse(readFileSync("labels", "utf8"));
+			return inventory().map((choice, index) => ({
+				...choice,
+				title: names[index],
+			}));
+		};
+	}
+	const { dispatcher, journal } = host;
+	const discover = dispatcher.discover;
+	dispatcher.discover = () => {
+		const tools = discover();
+		record({ event: "request", tools: tools.map(({ name }) => name) });
+		return tools;
+	};
+	const commit = journal.commit;
+	journal.commit = async (next, prior) => {
+		const saved = commit(next, prior);
+		if (saved && next.entries[0].kind === "started" && pause("pause")) {
+			writeFileSync("approved", "");
+			while (pause("pause")) await delay(10);
+		}
+		if (saved && next.entries[0].kind === "stored")
+			record({ event: "stored", outcome: next.entries[0].result.outcome.kind });
+		return saved;
+	};
+	const execute = host.orders.execute;
+	host.orders.execute = (request, signal) => {
+		if (request.call.name !== "hold") return execute(request, signal);
+		signal.throwIfAborted();
+		const result = execFileSync(
+			process.execPath,
+			[fileURLToPath(import.meta.url)],
+			{
+				encoding: "utf8",
+				input: JSON.stringify({ sessionId: options.sessionId, request }),
+			},
+		);
+		if (pause("stop-after")) process.emit("SIGINT");
+		if (!pause("lose")) return JSON.parse(result);
+	};
+	return host;
+}

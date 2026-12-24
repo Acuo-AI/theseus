@@ -384,6 +384,23 @@ try {
 		);
 		assert.equal(latest(true).last.lastAnswer, events.at(-1).answer);
 	}
+	const controls = launch(...usingHost);
+	await controls.see(idle);
+	await controls.see("Shown  Hold an order", "/tools\r");
+	await controls.see("hidden from the next request.", "\x1b[B\r");
+	await controls.see(idle);
+	await controls.leave();
+	await run([...usingHost, "--model", "local", "When does order 218 ship?"]);
+	assert.deepEqual(
+		observed.at(-2).body.tools.map((tool) => tool.function.name),
+		["shippingDate"],
+	);
+	const restore = launch(...usingHost);
+	await restore.see(idle);
+	await restore.see("Hidden  Hold an order", "/tools\r");
+	await restore.see("available for the next request.", "\x1b[B\r");
+	await restore.see(idle);
+	await restore.leave();
 	const switched = launch(...usingHost);
 	await switched.see(idle);
 	await switched.see("> local", "/model\r");
@@ -484,6 +501,32 @@ try {
 	);
 	assert.match(latest(true).last.lastAnswer, /unconfirmed/);
 	mode = "hold";
+	await run(hold, 4);
+	const hidden = latest(true);
+	const withheld = launch(
+		"resume",
+		hidden.last.id,
+		...usingHost,
+		"--model",
+		"hosted",
+	);
+	await withheld.see("Enter to continue.");
+	await withheld.see("Shown  Hold an order", "/tools\r");
+	await withheld.see("hidden from the next request.", "\x1b[B\r");
+	await withheld.see("Enter to continue.");
+	await withheld.see("Permission was denied.", "\r");
+	await withheld.see(idle);
+	await withheld.see("Hidden  Hold an order", "/tools\r");
+	await withheld.see("available for the next request.", "\x1b[B\r");
+	await withheld.see(idle);
+	const hiddenScreen = await withheld.leave();
+	assert.doesNotMatch(hiddenScreen, /Allow once/);
+	assert.equal(observed.at(-1).source, "local");
+	assert.deepEqual(
+		observed.at(-1).body.tools.map((tool) => tool.function.name),
+		["shippingDate"],
+	);
+	assert.deepEqual(latest(true).transcript.at(-1).changes, []);
 	await run(hold, 4);
 	const waiting = latest(true);
 	assert.equal(waiting.turn.status, "waiting");

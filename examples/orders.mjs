@@ -135,13 +135,20 @@ function orderService(db) {
 const holdRequested = (input) =>
 	/^(?:hold order 218|put order 218 on hold)[.!]?$/i.test(input.trim());
 
-async function* scripted({ input, results }) {
+async function* scripted({ input, results, tools }) {
 	if (!results.length) {
 		const hold = holdRequested(input);
 		if (!hold && !/^when does order 218 ship\??$/i.test(input.trim())) {
 			yield {
 				kind: "candidate",
 				text: "I can check the ship date or hold order 218.",
+			};
+			return;
+		}
+		if (!tools.some((tool) => tool.name === (hold ? "hold" : "shippingDate"))) {
+			yield {
+				kind: "candidate",
+				text: "Show the order tool in /tools to continue.",
 			};
 			return;
 		}
@@ -170,6 +177,8 @@ async function* scripted({ input, results }) {
 
 export function createHost({
 	approve,
+	manageTools,
+	holdAccess = () => "ask",
 	orders,
 	sessionId,
 	model,
@@ -212,6 +221,7 @@ export function createHost({
 			async authorize(request, signal) {
 				const grant = orders.grant.signal;
 				if (grant.aborted) return orders.deny(request);
+				if (managed) return grant;
 				const decision = await approve(request, signal);
 				if (grant.aborted || decision === false) return orders.deny(request);
 				if (decision !== true) return;
@@ -224,15 +234,43 @@ export function createHost({
 			execute: (request, { signal }) => orders.execute(request, signal),
 		},
 	];
-	const harness = createHarness({ store, model, engine, verifyResult });
-	const dispatcher = createRecoverableDispatcher({
-		store,
-		journal,
+	const tools = handlers.map((handler) => {
+		const hold = handler.tool.name === "hold";
+		return {
+			handler,
+			title: hold ? "Hold an order" : "Check the ship date",
+			access: (request) =>
+				!hold
+					? "allowed"
+					: orders.grant.signal.aborted
+						? "denied"
+						: holdAccess(request),
+			describe: ({ call }) =>
+				`${handler.tool.description}\norder ${call.arguments.order}`,
+			read,
+			verifyResult,
+			onDenied: (request) => orders.deny(request),
+		};
+	});
+	const managed = manageTools?.(() => tools);
+	const options = managed ?? {
 		handlers: () => handlers,
 		verifyResult,
 		read,
+	};
+	const harness = createHarness({
+		store,
+		model,
+		engine,
+		verifyResult: options.verifyResult,
+	});
+	const dispatcher = createRecoverableDispatcher({
+		store,
+		journal,
+		...options,
 	});
 	return {
+		inventory: options.inventory,
 		modelName: connected ? modelName : undefined,
 		listModels,
 		expectedEffects: (input) =>

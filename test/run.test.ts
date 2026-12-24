@@ -7,6 +7,7 @@ import {
 	inputFor,
 	parseRun,
 	publicText,
+	reviewTarget,
 	resultFor,
 	type Evidence,
 } from "../src/output.ts";
@@ -170,6 +171,27 @@ test("approval targets use declared public scalar fields and suppress credential
 		],
 	};
 	assert.deepEqual(approvalLabel(tool, call), expected);
+	assert.deepEqual(reviewTarget("Hold order 219?\nExpress", call, tool), {
+		description: "Hold order 219?",
+		details: ["Express"],
+	});
+	for (const text of [
+		"privateUser",
+		"privateAuth",
+		"privateLogin",
+		"privatePhrase",
+		"privateSecret",
+		"privateKey",
+		call.arguments.url,
+		"Bearer abc",
+		"?token=abc",
+	]) {
+		assert.equal(
+			reviewTarget(`Hold order 219?\n${text}`, call, tool),
+			undefined,
+		);
+	}
+	assert.equal(reviewTarget("\x1b[2J", call, tool), undefined);
 	const view = observe({ results: [], expected: [], tools: [tool] });
 	const runId = "current";
 	view.event({ kind: "calls", version: 1, runId, revision: 2, calls: [call] });

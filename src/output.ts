@@ -42,6 +42,40 @@ export function publicText(text: string) {
 		.replace(/[\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? c : ""));
 }
 
+const credential =
+	/Bearer\s|BEGIN .*PRIVATE KEY|:\/\/[^/?#\s]+:[^/?#\s]+@|[?&](?:api[_-]?key|access[_-]?token|token|password|signature)=/i;
+
+export function toolTitle(value: string) {
+	const label = publicText(value)
+		.replace(/\p{Bidi_Control}/gu, "")
+		.replace(/\s+/gu, " ")
+		.trim();
+	if (label && !credential.test(label)) return label;
+}
+
+export function reviewTarget(
+	target: string,
+	call: ToolCall,
+	hostTool?: Tool,
+): ApprovalLabel | undefined {
+	const text = publicText(target).replace(/\p{Bidi_Control}/gu, "");
+	if (!text.trim() || credential.test(text)) return;
+	if (hostTool) {
+		const field = approvalFields(hostTool, call.arguments);
+		for (const [key, value] of Object.entries(call.arguments)) {
+			if (
+				field(key) ||
+				(typeof value !== "string" && typeof value !== "number")
+			)
+				continue;
+			const privateValue = publicText(String(value)).trim();
+			if (privateValue && text.includes(privateValue)) return;
+		}
+	}
+	const [description, ...details] = text.split("\n");
+	return { description, details };
+}
+
 export function approvalLabel(
 	tool: Tool | undefined,
 	call: ToolCall,
@@ -69,13 +103,7 @@ export function approvalLabel(
 				.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
 				.replace(/\s+/g, " ")
 				.trim();
-			if (
-				!target ||
-				/Bearer\s|BEGIN .*PRIVATE KEY|:\/\/[^/?#\s]+:[^/?#\s]+@|[?&](?:api[_-]?key|access[_-]?token|token|password|signature)=/i.test(
-					target,
-				)
-			)
-				continue;
+			if (!target || credential.test(target)) continue;
 			details.push(
 				`${publicText(label).replace(/\s+/g, " ").trim()} ${target}`,
 			);

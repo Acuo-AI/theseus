@@ -302,6 +302,54 @@ def stopped_reports(ordinary):
         assert len(receipts) == 1 and receipts[0].name.endswith(".219.effect")
 
 
+def tool_choices():
+    with tempfile.TemporaryDirectory() as home, terminal(home, "orders.mjs") as wait_for:
+        wait_for(b"Ctrl+D to exit.")
+        tools = wait_for(b"Esc to go back.", b"/tools\r")
+        assert b"Shown  Check the ship date" in tools and b"Shown  Hold an order" in tools, tools
+        wait_for(b"Ctrl+D to exit.", b"\x1b")
+        view = wait_for(b"Esc to go back.", b"/permissions\r")
+        assert b"Can run now" in view and b"Needs approval" in view, view
+        wait_for(b"> Revoke access", b"\x1b[B\r")
+        wait_for(b"Ctrl+D to exit.", b"\r")
+        denied = wait_for(b"Permission was denied.", b"Put order 218 on hold\r")
+        assert b"Permission was denied." in denied and b"Allow once" not in denied, denied
+        wait_for(b"Access revoked", b"/permissions\r")
+        wait_for(b"> Ask every time", b"\x1b[B\r")
+        wait_for(b"Ctrl+D to exit.", b"\r")
+        review = wait_for(b"> Decline", b"Put order 218 on hold\r")
+        assert b"order 218" in review and b"Put the order on hold." in review
+        wait_for(b"Ctrl+D to exit.", b"\x03")
+    with tempfile.TemporaryDirectory() as home, terminal(home, "terminal-host.mjs") as wait_for:
+        wait_for(b"Ctrl+D to exit.")
+        wait_for(b"Decided by the host", b"/permissions\r")
+        wait_for(b"Managed by the host", b"\r")
+
+
+def narrow_tools():
+    with tempfile.TemporaryDirectory() as home, terminal(home, "permissions-host.mjs") as wait_for:
+        Path(home, "policy").write_text("ask")
+        title = "Regional\n\x1b[5m\u202eorders " + "A" * 64 + " END"
+        Path(home, "labels").write_text(json.dumps(["Bearer private", title]))
+        wait_for(b"Ctrl+D to exit.")
+        wait_for(b"/help for keys.", size=(18, 5))
+        menu = wait_for(b"Tab to preview.", b"/permissions\r")
+        assert b"> Can run now" in menu and b"order's" in menu, menu
+        hold = wait_for(b"Regional orders", b"\x1b[B")
+        assert b"> Needs approval" in hold and b"\x1b[5m" not in hold and "\u202e".encode() not in hold, hold
+        wait_for(b"Up/down to scroll.", b"\t")
+        wait_for(b"END", b"\x1b[6~")
+        wait_for(b"> Needs approval", b"\x1b")
+        wait_for(b"> Revoke access", b"\r")
+        wait_for(b"/help for keys.", b"\x03")
+        wait_for(b"> Shown", b"/tools\r")
+        wait_for(b"> Shown  Regional", b"\x1b[B")
+        wait_for(b"/help for keys.", b"\r")
+        wait_for(b"> Shown", b"/tools\r")
+        wait_for(b"> Hidden  Regional", b"\x1b[B")
+        assert not Path(home, "log").exists()
+
+
 def resume_orders():
     with tempfile.TemporaryDirectory() as home:
         with terminal(home, "orders.mjs") as wait_for:
@@ -329,3 +377,5 @@ snapshots()
 stopped_reports(True)
 stopped_reports(False)
 resume_orders()
+tool_choices()
+narrow_tools()

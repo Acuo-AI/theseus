@@ -11,7 +11,10 @@ export type ApproveTool = (
 ) => boolean | undefined | Promise<boolean | undefined>;
 
 export interface ManagedTool
-	extends Pick<RecoveryOptions, "read" | "lookup" | "verifyResult"> {
+	extends Pick<
+		RecoveryOptions,
+		"read" | "lookup" | "verifyResult" | "onDenied"
+	> {
 	title: string;
 	handler: Omit<ToolHandler, "execute"> & {
 		execute(
@@ -25,18 +28,22 @@ export interface ManagedTool
 
 export type ToolChoice = {
 	title: string;
+	description?: string;
 	visible: boolean;
 	status: Access | "revoked" | "managed";
 	policy?: Access;
 	change?(patch: Partial<Preference>): void;
 };
 
-interface Options {
-	store: Store;
-	journal: RecoveryOptions["journal"];
+interface ToolPolicy {
 	tools(): readonly ManagedTool[];
 	settings: ToolSettings;
 	approve?: ApproveTool;
+}
+
+interface Options extends ToolPolicy {
+	store: Store;
+	journal: RecoveryOptions["journal"];
 }
 
 function status(owner: Access, { mode }: Preference) {
@@ -54,18 +61,27 @@ function denied(request: ToolRequest): ToolResult {
 	};
 }
 
-export function createToolAccess({
-	store,
-	journal,
-	tools,
-	settings,
-	approve,
-}: Options) {
+export function createToolAccess({ store, journal, ...policy }: Options) {
+	return { store, journal, ...createToolPolicy(policy) };
+}
+
+export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 	const adapters = new WeakMap<ManagedTool, ReturnType<typeof bind>>();
+	const denials = new WeakMap<
+		ToolRequest,
+		NonNullable<ManagedTool["onDenied"]>
+	>();
 
 	function find(name: string) {
 		const matches = tools().filter(({ handler }) => handler.tool.name === name);
 		if (matches.length === 1) return matches[0];
+	}
+
+	function onDenied(request: ToolRequest) {
+		settings.deny(request);
+		const notify = denials.get(request);
+		denials.delete(request);
+		return notify?.(request);
 	}
 
 	function inventory() {
@@ -76,6 +92,7 @@ export function createToolAccess({
 			return {
 				policy,
 				title: tool.title,
+				description: tool.handler.tool.description,
 				visible: saved.visible,
 				status: status(policy, saved),
 				change: (patch) => settings.change(name, saved, patch),
@@ -84,14 +101,26 @@ export function createToolAccess({
 	}
 
 	function bind(tool: ManagedTool) {
-		const { handler, access, describe } = tool;
+		const {
+			handler,
+			access,
+			describe,
+			read,
+			lookup,
+			verifyResult,
+			onDenied: notify,
+		} = tool;
 		const { authorize, execute } = handler;
 		const current = () =>
 			tool.handler === handler &&
 			handler.authorize === authorize &&
 			handler.execute === execute &&
 			tool.access === access &&
-			tool.describe === describe;
+			tool.describe === describe &&
+			tool.read === read &&
+			tool.lookup === lookup &&
+			tool.verifyResult === verifyResult &&
+			tool.onDenied === notify;
 		const approved = new WeakMap<ToolRequest, () => boolean>();
 
 		const adapter: ToolHandler = {
@@ -99,6 +128,7 @@ export function createToolAccess({
 				return handler.tool;
 			},
 			async authorize(request, signal) {
+				if (notify) denials.set(request, notify.bind(tool));
 				const { name } = request.call;
 				const saved = settings.read(name);
 				const permitted = () =>
@@ -120,7 +150,7 @@ export function createToolAccess({
 				if (!(grant instanceof AbortSignal)) return false;
 				const active = AbortSignal.any([signal, grant]);
 				if (active.aborted) return false;
-				const target = decision === "ask" ? tool.describe(request) : undefined;
+				const target = tool.describe(request);
 				const valid = () =>
 					!active.aborted &&
 					current() &&
@@ -130,7 +160,7 @@ export function createToolAccess({
 					settings.read(name).revision === saved.revision &&
 					!settings.denied(request) &&
 					permitted() === decision &&
-					(decision !== "ask" || target === tool.describe(request));
+					target === tool.describe(request);
 				if (!valid()) return false;
 				if (decision === "ask") {
 					if (!target?.trim() || !approve) return;
@@ -142,12 +172,12 @@ export function createToolAccess({
 				approved.set(request, valid);
 				return active;
 			},
-			execute(request, context) {
+			async execute(request, context) {
 				const valid = approved.get(request);
 				approved.delete(request);
 				if (!valid) return denied(request);
 				if (!valid() || context.signal.aborted) {
-					settings.deny(request);
+					await onDenied(request);
 					return denied(request);
 				}
 				return handler.execute(request, { ...context, permitted: valid });
@@ -183,13 +213,11 @@ export function createToolAccess({
 		(find(result.call.name)?.verifyResult(result) ?? false);
 
 	return {
-		store,
-		journal,
 		handlers,
 		inventory,
 		read,
 		lookup,
 		verifyResult,
-		onDenied: settings.deny,
+		onDenied,
 	};
 }

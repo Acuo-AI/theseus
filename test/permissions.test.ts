@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness, type RunState, type ToolResult } from "../src/index.ts";
 import { runHost, type Host } from "../src/host.ts";
+import { clientHost, openConversation, toolInventory } from "../src/client.ts";
 import {
 	createToolAccess,
 	type ApproveTool,
@@ -569,4 +570,155 @@ test("the prompt uses the owner's resolved target and detects a change while dec
 	assert.equal(f.state()?.results[0].outcome.kind, "denied");
 	assert.deepEqual(f.prompts, ["Hold order 218?"]);
 	assert.deepEqual(f.attempts, []);
+});
+
+test("only the original resource owner receives a denial after a handler swap", async (t) => {
+	const f = orders(t);
+	const seen: string[] = [];
+	f.hold.onDenied = (request) => {
+		assert.deepEqual(request, { runId: f.start.runId, call: f.call });
+		seen.push("owner");
+	};
+	const result = await runHost(
+		f.host(() => {
+			f.tools[0] = {
+				...f.hold,
+				onDenied: () => {
+					seen.push("replacement");
+				},
+			};
+			return true;
+		}),
+		f.start,
+	);
+	assert.equal(result.kind, "candidate");
+	assert.deepEqual(seen, ["owner"]);
+	assert.deepEqual(f.attempts, []);
+	assert.equal(f.state()?.results[0].outcome.kind, "denied");
+});
+
+test("standalone discovery and model dispatch share the same project settings", async (t) => {
+	const f = orders(t);
+	for (const key of ["HOME", "USERPROFILE"]) {
+		const previous = process.env[key];
+		process.env[key] = f.scope.project;
+		t.after(() => {
+			if (previous === undefined) delete process.env[key];
+			else process.env[key] = previous;
+		});
+	}
+	assert.equal(homedir(), f.scope.project);
+	const options = { project: f.scope.project, tools: () => f.tools };
+	const session = openConversation(options);
+	try {
+		const inventory = () =>
+			toolInventory({ options, session }, new AbortController().signal);
+		const [hold] = await inventory();
+		assert.equal(hold.title, f.hold.title);
+		assert.equal(hold.status, "ask");
+		const host = await clientHost(
+			{
+				...options,
+				selection: {
+					connection: {
+						name: "test",
+						model: "offline",
+						provider: "local",
+						url: "http://127.0.0.1:1/v1",
+						contextTokens: 8192,
+						outputTokens: 512,
+					},
+				},
+			},
+			session,
+			() => undefined,
+		);
+		assert.deepEqual(host.dispatcher.discover(), [f.hold.handler.tool]);
+		hold.change?.({ visible: false });
+		assert.deepEqual(host.dispatcher.discover(), []);
+		const [hidden] = await inventory();
+		assert.equal(hidden.visible, false);
+		hidden.change?.({ visible: true, mode: "revoke" });
+		assert.deepEqual(host.dispatcher.discover(), [f.hold.handler.tool]);
+		assert.equal(host.inventory?.()[0].status, "revoked");
+		assert.equal(
+			createToolSettings({
+				project: options.project,
+				host: "application",
+			}).read("hold").mode,
+			"default",
+		);
+		assert.deepEqual(f.attempts, []);
+	} finally {
+		session.close();
+	}
+});
+for (const change of [
+	"access",
+	"target",
+	"reader",
+	"verification",
+	"lookup",
+	"denial owner",
+	"visibility",
+]) {
+	test(`a preauthorized script rechecks ${change} before the write`, async (t) => {
+		const f = orders(t);
+		let access: "allowed" | "ask" = "allowed";
+		let target = 218;
+		f.hold.access = () => access;
+		f.hold.describe = () => `Hold order ${target}?`;
+		const commit = f.journal.commit;
+		f.journal.commit = (state, previous) => {
+			const saved = commit(state, previous);
+			if (saved && state.entries[0].kind === "started") {
+				if (change === "access") access = "ask";
+				if (change === "target") target = 219;
+				if (change === "reader") f.hold.read = () => undefined;
+				if (change === "verification") f.hold.verifyResult = () => true;
+				if (change === "lookup") f.hold.lookup = () => undefined;
+				if (change === "denial owner") f.hold.onDenied = () => assert.fail();
+				if (change === "visibility")
+					f.access().inventory()[0].change({ visible: false });
+			}
+			return saved;
+		};
+		const result = await runHost(
+			f.host(() => assert.fail()),
+			f.start,
+		);
+		assert.equal(result.kind, "candidate");
+		assert.deepEqual(f.attempts, []);
+		assert.equal(f.state()?.results[0].outcome.kind, "denied");
+	});
+}
+
+test("reopening an unanswered request checks the current host and saved choice", async (t) => {
+	for (const change of ["hide", "host denies", "revoke", "new approval"]) {
+		const f = orders(t);
+		const paused = await runHost(
+			f.host(() => undefined),
+			f.start,
+		);
+		assert.equal(paused.kind, "pending");
+		if (change === "hide") f.access().inventory()[0].change({ visible: false });
+		if (change === "host denies") f.hold.access = () => "denied";
+		if (change === "revoke")
+			f.access().inventory()[0].change({ mode: "revoke" });
+		if (change === "new approval") f.hold.access = () => "allowed";
+		if (change === "new approval")
+			f.access().inventory()[0].change({ mode: "ask" });
+		f.decisions.push(true);
+		const result = await f.resume();
+		assert.equal(result.kind, "candidate");
+		assert.equal(
+			f.state()?.results[0].outcome.kind,
+			change === "new approval" ? "effect" : "denied",
+		);
+		assert.deepEqual(
+			f.prompts,
+			change === "new approval" ? ["Put order 218 on hold?"] : [],
+		);
+		assert.deepEqual(f.attempts, change === "new approval" ? [218] : []);
+	}
 });

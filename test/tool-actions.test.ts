@@ -69,8 +69,8 @@ test("tool selection changes visibility separately from consent", async () => {
 	const { signal } = new AbortController();
 	await discovery.run(shell, "", signal);
 	assert.deepEqual(choices.at(-1)?.slice(3, 5), [
-		"Edit orders  Shown",
-		"Print orders  Hidden",
+		"Shown  Edit orders",
+		"Hidden  Print orders",
 	]);
 	enter();
 	assert.deepEqual(changes, []);
@@ -82,12 +82,12 @@ test("tool selection changes visibility separately from consent", async () => {
 	changes.length = 0;
 	await permissions.run(shell, "", signal);
 	assert.deepEqual(choices.at(-1), [
-		"Read orders  Can run now",
-		"Hold orders  Needs approval",
-		"Remove orders  Denied by the host",
-		"Edit orders  Access revoked",
-		"Print orders  Hidden",
-		"Export orders  Decided by the host",
+		"Can run now  Read orders",
+		"Needs approval  Hold orders",
+		"Denied by the host  Remove orders",
+		"Access revoked  Edit orders",
+		"Hidden  Print orders",
+		"Decided by the host  Export orders",
 	]);
 	enter(0);
 	assert.deepEqual(choices.at(-1), ["Revoke access", "Ask every time"]);
@@ -128,4 +128,34 @@ test("cancellation discards late inventory and obsolete menus", async () => {
 	await tools.run(shell, "", stop.signal);
 	assert.equal(choices.length, 1);
 	assert.deepEqual(messages, []);
+});
+
+test("requiring approval stays in effect if the host later grants access", async () => {
+	const { shell, enter } = keyboard();
+	const changes: Partial<Preference>[] = [];
+	const [, permissions] = toolActions(() => [
+		{
+			title: "Edit orders",
+			visible: true,
+			status: "revoked",
+			policy: "ask",
+			change: (update) => changes.push(update),
+		},
+	]);
+	await permissions.run(shell, "", new AbortController().signal);
+	enter(0);
+	enter(0);
+	assert.deepEqual(changes, [{ mode: "ask" }]);
+});
+
+test("a failed inventory reports a private settings error without leaking details", async () => {
+	const { shell, choices, messages } = keyboard();
+	const [tools] = toolActions(() => {
+		throw new Error("private host failure");
+	});
+	await tools.run(shell, "", new AbortController().signal);
+	assert.deepEqual(choices, []);
+	assert.deepEqual(messages, [
+		"Couldn't list the tools. Check your host and saved permissions.",
+	]);
 });

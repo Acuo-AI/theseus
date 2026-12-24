@@ -1,11 +1,5 @@
 import { realpathSync } from "node:fs";
-import {
-	loadHost,
-	runHost,
-	type Host,
-	type HostOptions,
-	type RunOptions,
-} from "./host.ts";
+import { loadHost, runHost, type Host, type RunOptions } from "./host.ts";
 import {
 	connections,
 	createModelHost,
@@ -13,13 +7,41 @@ import {
 	type ModelOptions,
 	type Selection,
 } from "./connections.ts";
-import { connection, ConnectionError, type Usage } from "./provider.ts";
-import { resultFor, type Evidence } from "./output.ts";
+import {
+	connection,
+	ConnectionError,
+	protect,
+	type Usage,
+} from "./provider.ts";
+import { resultFor, toolTitle, type Evidence } from "./output.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
+import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
+import {
+	createToolAccess,
+	createToolPolicy,
+	type ApproveTool,
+	type ManagedTool,
+	type ToolChoice,
+} from "./permissions.ts";
+import type { Model } from "./index.js";
+import type { ToolRequest } from "./tools.js";
 
 export class SetupError extends Error {}
 export { ConnectionError };
-export type ClientOptions = ModelOptions & { project?: string };
+type Decision = (
+	request: ToolRequest,
+	signal: AbortSignal,
+	target?: string,
+) => ReturnType<ApproveTool>;
+type ToolContext = {
+	project?: string;
+	settings: ToolSettings;
+	approve: ApproveTool;
+};
+export type ClientOptions = ModelOptions & {
+	project?: string;
+	tools?(context: ToolContext): readonly ManagedTool[];
+};
 export type Conversation = ReturnType<typeof openSession>;
 type Preflight = ReturnType<typeof modelDriver>["preflight"];
 
@@ -41,10 +63,27 @@ export function openConversation(
 	return openSession({ ...scope(options), ...session });
 }
 
+function standaloneTools(
+	options: ClientOptions,
+	session: Conversation,
+	approve: Decision,
+) {
+	const settings = createToolSettings(scope(options));
+	const tools =
+		options.tools?.({ project: options.project, settings, approve }) ?? [];
+	return createToolAccess({
+		store: session.store,
+		journal: session.journal,
+		tools: () => tools,
+		settings,
+		approve,
+	});
+}
+
 export async function clientHost(
 	options: ClientOptions,
 	session: Conversation,
-	approve: HostOptions["approve"],
+	decide: Decision,
 	context?: string,
 	onUsage?: (usage: Usage) => void,
 	bind?: (
@@ -56,7 +95,18 @@ export async function clientHost(
 	const profiles = connections();
 	const history = session.history();
 	const { store, journal } = session;
+	const approve: Decision = (request, signal, target) => {
+		if (target !== undefined) {
+			try {
+				toolGuard(options).inspect(target);
+			} catch {
+				return;
+			}
+		}
+		return decide(request, signal, target);
+	};
 	let problem: ConnectionError | undefined;
+	let managed: ReturnType<typeof createToolPolicy> | undefined;
 	function connectModel() {
 		try {
 			const selected = options.selection ?? {
@@ -70,7 +120,15 @@ export async function clientHost(
 				guard,
 			});
 			bind?.(selected, guard.inspect, driver.preflight);
-			return { model: driver.model, engine: driver.engine, store, journal };
+			const model: Model = (turn, ...args) => {
+				if (!managed) return driver.model(turn, ...args);
+				const visible = new Set(
+					managed.handlers().map(({ tool }) => tool.name),
+				);
+				const tools = turn.tools.filter((tool) => visible.has(tool.name));
+				return driver.model({ ...turn, tools }, ...args);
+			};
+			return { model, engine: driver.engine, store, journal };
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
 			throw error;
@@ -78,24 +136,27 @@ export async function clientHost(
 	}
 	if (!options.host) {
 		const { model, engine } = connectModel();
-		return createModelHost(
-			{
-				store,
-				journal,
-				engine,
-				handlers: () => [],
-				read: () => undefined,
-				verifyResult: () => false,
-			},
-			model,
-		);
+		const access = standaloneTools(options, session, approve);
+		managed = access;
+		return {
+			...createModelHost({ ...access, engine }, model),
+			inventory: access.inventory,
+		};
 	}
 	let host: Host;
 	try {
 		host = await loadHost(options.host, {
 			sessionId: session.id,
 			history,
-			approve,
+			approve: (request, signal) => approve(request, signal),
+			manageTools(tools) {
+				managed = createToolPolicy({
+					tools,
+					settings: createToolSettings(scope(options)),
+					approve,
+				});
+				return managed;
+			},
 			context,
 			modelName: options.model,
 			connectModel: options.model ? connectModel : undefined,
@@ -139,6 +200,67 @@ function observedHost(host: Host, evidence: Evidence): Host {
 	};
 }
 
+function toolGuard(options: ClientOptions) {
+	const profiles = connections().list();
+	if (options.selection) profiles.push(options.selection.connection);
+	return protect(profiles);
+}
+
+function labelsFor(choices: ToolChoice[], options: ClientOptions) {
+	const { inspect } = toolGuard(options);
+	function safe(value?: string) {
+		if (!value) return;
+		try {
+			const title = toolTitle(value);
+			inspect([value, title]);
+			return title;
+		} catch {
+			return;
+		}
+	}
+	return choices.map((choice, index) => {
+		const title =
+			safe(choice.title) ??
+			safe(choice.description) ??
+			`Tool ${index + 1} (name hidden)`;
+		return { ...choice, title };
+	});
+}
+
+export async function toolInventory(
+	shell: { options: ClientOptions; session?: Conversation },
+	signal: AbortSignal,
+): Promise<ToolChoice[]> {
+	const { options, session } = shell;
+	if (!session) return [];
+	signal.throwIfAborted();
+	const skip = () => undefined;
+	if (!options.host)
+		return labelsFor(
+			standaloneTools(options, session, skip).inventory(),
+			options,
+		);
+	const host = await clientHost(options, session, skip);
+	try {
+		signal.throwIfAborted();
+		return labelsFor(
+			host.inventory?.() ??
+				host.dispatcher.discover().map((tool) => ({
+					title:
+						tool.description.trim() ||
+						(typeof tool.schema.title === "string" &&
+							tool.schema.title.trim()) ||
+						tool.name,
+					visible: true,
+					status: "managed" as const,
+				})),
+			options,
+		);
+	} finally {
+		await host.close?.();
+	}
+}
+
 export async function hostModels(
 	shell: { options: ClientOptions; session?: Conversation },
 	signal: AbortSignal,
@@ -179,7 +301,7 @@ export async function perform({
 	input?: string;
 	replacePrompt?: boolean;
 	context?: string;
-	approve: HostOptions["approve"];
+	approve: Decision;
 }) {
 	signal?.throwIfAborted();
 	const saved = input === undefined ? session.pendingSettings() : undefined;

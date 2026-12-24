@@ -6,6 +6,7 @@ type Shell = {
 		title: string,
 		choices: string[],
 		choose: (index?: number) => void,
+		options?: { preview(index: number): string },
 	): void;
 	show(message: string): void;
 };
@@ -25,7 +26,7 @@ function configure(
 	signal: AbortSignal,
 ) {
 	const { title, change, visible, status } = tool;
-	if (!change) return shell.show(`${title}  Managed by the host`);
+	if (!change) return shell.show(`Managed by the host  ${title}`);
 	const save = (patch: Partial<Preference>, message: string) => {
 		try {
 			change(patch);
@@ -40,18 +41,17 @@ function configure(
 		return save(
 			{ visible: !visible },
 			visible
-				? `${title} is hidden from the next request.`
-				: `${title} is available for the next request.`,
+				? `“${title}” is hidden from the next request.`
+				: `“${title}” is available for the next request.`,
 		);
-	if (status === "denied") return shell.show(`${title}  Denied by the host`);
+	if (status === "denied") return shell.show(`Denied by the host  ${title}`);
 	const choices: [string, Preference["mode"]][] = [];
 	if (status !== "revoked") choices.push(["Revoke access", "revoke"]);
-	if (status !== "ask")
-		choices.push(["Ask every time", tool.policy === "ask" ? "default" : "ask"]);
+	if (status !== "ask") choices.push(["Ask every time", "ask"]);
 	if (tool.policy === "allowed" && status !== "allowed")
 		choices.push(["Use the host's permission", "default"]);
 	shell.present(
-		`${title}  ${labels[status]}`,
+		`${labels[status]}  ${title}`,
 		choices.map(([label]) => label),
 		(index) => {
 			if (index === undefined || signal.aborted) return;
@@ -62,7 +62,10 @@ function configure(
 					: mode === "revoke"
 						? "revoked"
 						: "ask";
-			if (next) save({ mode }, `${title}  ${labels[next]}`);
+			if (next) save({ mode }, `${labels[next]}  ${title}`);
+		},
+		{
+			preview: (index) => [choices[index][0], title, labels[status]].join("\n"),
 		},
 	);
 }
@@ -81,19 +84,35 @@ export function toolActions<T extends Shell>(
 				? "Review or revoke tool access."
 				: "Choose the tools available to the model.",
 			async run(shell: T, _argument: string, signal: AbortSignal) {
-				const tools = await inventory(shell, signal);
+				let tools: ToolChoice[];
+				try {
+					tools = await inventory(shell, signal);
+				} catch {
+					if (!signal.aborted)
+						shell.show(
+							"Couldn't list the tools. Check your host and saved permissions.",
+						);
+					return;
+				}
 				if (signal.aborted) return;
 				if (!tools.length) return shell.show("No tools are available.");
+				const rows = tools.map(({ title, visible, status }) => {
+					const state =
+						permissions && visible
+							? labels[status]
+							: visible
+								? "Shown"
+								: "Hidden";
+					return `${state}  ${title}`;
+				});
 				shell.present(
 					permissions ? "Tool permissions" : "Choose a tool to show or hide",
-					tools.map(
-						({ title, visible, status }) =>
-							`${title}  ${permissions && visible ? labels[status] : visible ? "Shown" : "Hidden"}`,
-					),
+					rows,
 					(index) => {
 						if (index !== undefined && !signal.aborted)
 							configure(shell, tools[index], permissions, signal);
 					},
+					{ preview: (index) => rows[index] },
 				);
 			},
 		};
