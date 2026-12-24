@@ -164,7 +164,9 @@ export function frame(
 
 export function display(output: NodeJS.WriteStream, color: boolean) {
 	let previous: string[] = [];
-	output.write("\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J");
+	const erase = (area: "J" | "K") =>
+		`${color ? black : ""}\x1b[2${area}${color ? reset : ""}`;
+	output.write(`\x1b[?1049h\x1b[?2004h\x1b[?25l${erase("J")}`);
 	return {
 		draw(view: View, resize = false) {
 			const { rows, row, column, scroll, page } = frame(
@@ -174,7 +176,7 @@ export function display(output: NodeJS.WriteStream, color: boolean) {
 				color,
 			);
 			const move = (y: number, x = 0) => `\x1b[${y + 1};${x + 1}H`;
-			let next = resize ? "\x1b[2J" : "";
+			let next = resize ? erase("J") : "";
 			for (
 				let i = 0;
 				i < (resize ? rows.length : Math.max(previous.length, rows.length));
@@ -182,7 +184,7 @@ export function display(output: NodeJS.WriteStream, color: boolean) {
 			) {
 				if (!resize && previous[i] === rows[i]) continue;
 				next +=
-					move(i) + (color && rows[i] ? rows[i] : `\x1b[2K${rows[i] ?? ""}`);
+					move(i) + (color && rows[i] ? rows[i] : erase("K") + (rows[i] ?? ""));
 			}
 			previous = rows;
 			output.write(
