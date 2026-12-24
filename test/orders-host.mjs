@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import {
 	copyFileSync,
 	existsSync,
@@ -33,12 +34,28 @@ async function exercise(factory, request, decision) {
 		},
 	});
 	if (decision === "denied") host.orders.grant.abort();
+	if (decision === "reserve") {
+		const { commit } = host.journal;
+		host.journal.commit = (next, previous) => {
+			if (next.entries[0].kind === "started") host.orders.grant.abort();
+			return commit(next, previous);
+		};
+	}
+	if (decision === "after write") {
+		const { execute } = host.orders;
+		host.orders.execute = (request, signal) => {
+			const reply = execute(request, signal);
+			host.orders.grant.abort();
+			return reply;
+		};
+	}
 	const result = await runHost(host, request, {
 		onEvent(event) {
 			events.push(event);
 		},
 	});
 	const state = await host.store.load(request.runId);
+	assert.equal(getEventListeners(host.orders.grant.signal, "abort").length, 0);
 	assert.equal(state.input, request.input);
 	assert.equal(state.status, "answered");
 	assert.deepEqual(events.at(-1), result);
@@ -48,6 +65,10 @@ async function exercise(factory, request, decision) {
 		["started", "progress", "calls", "accepted", "candidate"],
 	);
 	assert.deepEqual(state.results, events[3].results);
+	assert.equal(state.results.length, 1);
+	assert.deepEqual(host.orders.read(state.results[0]), state.results[0]);
+	if (decision === "reserve" || decision === "after write")
+		assert.equal(host.orders.grant.signal.aborted, true);
 	assert.deepEqual(
 		events[2].calls,
 		state.results.map((entry) => entry.call),
@@ -57,14 +78,22 @@ async function exercise(factory, request, decision) {
 	return { approvals, state, events, attempts, changes };
 }
 
-for (const decision of ["read", "allow", "decline", "revoke", "denied"]) {
+for (const decision of [
+	"read",
+	"allow",
+	"decline",
+	"revoke",
+	"reserve",
+	"after write",
+	"denied",
+]) {
 	const request = decision === "read" ? read : hold;
 	const local = await exercise(createHost, request, decision);
 	const loaded = await exercise(open, request, decision);
 	assert.deepEqual(loaded, local);
 	const { approvals, state, attempts, changes } = local;
 	const [{ outcome, call }] = state.results;
-	const allowed = decision === "allow";
+	const allowed = decision === "allow" || decision === "after write";
 	assert.equal(attempts, Number(allowed));
 	assert.equal(changes, Number(allowed));
 	if (decision === "read") {
@@ -86,15 +115,15 @@ for (const decision of ["read", "allow", "decline", "revoke", "denied"]) {
 	}
 }
 
-async function restart(orders, model) {
+async function restart(factory, orders, model) {
 	const { runId, revision } = orders.store.load(hold.runId);
-	const pause = await runHost(createHost({ approve: permit, orders }), {
+	const pause = await runHost(await factory({ approve: permit, orders }), {
 		kind: "suspend",
 		runId,
 		revision,
 	});
 	assert.equal(pause.kind, "suspended");
-	return runHost(createHost({ approve: permit, orders, model }), {
+	return runHost(await factory({ approve: permit, orders, model }), {
 		kind: "resume",
 		runId,
 		revision: pause.revision,
@@ -126,14 +155,17 @@ for (const factory of [createHost, open]) {
 		assert.deepEqual(saved.results, []);
 		assert.equal(orders.attempts, Number(reason !== "needs_approval"));
 		orders.execute = execute;
-		assert.equal((await restart(orders)).text, "Order 218 is on hold.");
+		assert.equal(
+			(await restart(factory, orders)).text,
+			"Order 218 is on hold.",
+		);
 		assert.equal(orders.attempts, 1);
 		assert.equal(orders.changes, 1);
 	}
 }
 
-{
-	const host = createHost({
+for (const factory of [createHost, open]) {
+	const host = await factory({
 		approve: () => undefined,
 		async *model() {
 			yield {
@@ -160,9 +192,16 @@ for (const factory of [createHost, open]) {
 	});
 	assert.deepEqual(pending.report.results, [first]);
 	assert.deepEqual(host.store.load(hold.runId).results, []);
-	const answer = await restart(host.orders, async function* ({ results }) {
-		yield { kind: "candidate", text: results.map((r) => r.call.id).join(", ") };
-	});
+	const answer = await restart(
+		factory,
+		host.orders,
+		async function* ({ results }) {
+			yield {
+				kind: "candidate",
+				text: results.map((r) => r.call.id).join(", "),
+			};
+		},
+	);
 	assert.equal(answer.text, "first, second");
 	assert.deepEqual(invoked, ["first", "second"]);
 	const saved = host.store.load(hold.runId);
@@ -193,7 +232,7 @@ for (const issue of ["incomplete", "arguments", "run", "receipt"]) {
 	assert.equal(host.orders.changes, 1);
 }
 
-for (const step of ["model", "authorize", "execute", "after write"]) {
+async function stopDuring(factory, step) {
 	const active = Promise.withResolvers();
 	const stop = new AbortController();
 	let closed = 0;
@@ -205,7 +244,7 @@ for (const step of ["model", "authorize", "execute", "after write"]) {
 		);
 		stopped = true;
 	}
-	const host = createHost({
+	const host = await factory({
 		approve:
 			step === "authorize"
 				? async (_, signal) => {
@@ -230,8 +269,10 @@ for (const step of ["model", "authorize", "execute", "after write"]) {
 			return result;
 		};
 	}
+	const { close } = host;
 	host.close = () => {
 		closed++;
+		return close?.();
 	};
 	const events = [];
 	const work = runHost(host, hold, {
@@ -247,11 +288,16 @@ for (const step of ["model", "authorize", "execute", "after write"]) {
 	assert.ok(!events.includes("candidate"));
 	assert.ok(stopped);
 	assert.equal(closed, 1);
+	assert.equal(getEventListeners(host.orders.grant.signal, "abort").length, 0);
 	assert.equal(host.store.load(hold.runId).status, "cancelled");
 	assert.equal(host.orders.changes, Number(step === "after write"));
 	if (step === "after write")
 		assert.equal(host.journal.load(hold.runId, 0).entries[0].kind, "stored");
 }
+
+for (const factory of [createHost, open])
+	for (const step of ["model", "authorize", "execute", "after write"])
+		await stopDuring(factory, step);
 
 for (const engine of [
 	undefined,
@@ -275,8 +321,10 @@ for (const engine of [
 for (const fails of [true, false]) {
 	let closed = 0;
 	const host = createHost({ approve: permit });
+	const { close } = host;
 	host.close = async () => {
 		closed++;
+		await close?.();
 	};
 	const work = runHost(host, read, {
 		onEvent(event) {

@@ -27,7 +27,7 @@ Keep the host's record of actions independent from model output. Cover rejected 
 
 Run `mise exec -- node examples/orders.mjs` after building. Expect `Order 218 ships on May 12.` Run `mise run test` for the [installed consumers](test/orders-host.mjs). Compare the direct factory with the explicitly loaded module. Check the question, arguments, events and answer against the host's order records. An approved hold needs one attempt and one change. Denial, revocation and a missing decision must have no effect. Restart with the original journal after losing a reply and verify the hold happened once.
 
-Test Stop during generation, authorization and execution, including a late receipt. Check that the host closes on failure and that selecting an invalid module never falls back to another host.
+Revoke permission while the journal saves the attempt. Expect one verified denial and zero attempts. Revoke again in a separate run after the hold and check that the receipt survives. Exercise both callers through restart and Stop during generation, authorization and execution, including a late receipt. Check that the host closes on failure and that selecting an invalid module never falls back to another host.
 
 ## Tool dispatch
 

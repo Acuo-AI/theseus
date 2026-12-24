@@ -34,7 +34,8 @@ function orderService() {
 		changes: 0,
 		read,
 		deny(request) {
-			record(request, { kind: "denied", reason: "Permission denied" });
+			if (!ledger.has(key(request)))
+				record(request, { kind: "denied", reason: "Permission denied" });
 			return false;
 		},
 		execute(request, signal) {
@@ -93,6 +94,7 @@ export function createHost({
 	engine,
 }) {
 	const { store, journal, read } = orders;
+	const lifetime = new AbortController();
 	const verifyResult = (result) => isDeepStrictEqual(read(result), result);
 	const schema = {
 		type: "object",
@@ -117,7 +119,12 @@ export function createHost({
 				if (grant.aborted) return orders.deny(request);
 				const decision = await approve(request, signal);
 				if (grant.aborted || decision === false) return orders.deny(request);
-				if (decision === true) return grant;
+				if (decision !== true) return;
+				grant.addEventListener("abort", () => orders.deny(request), {
+					once: true,
+					signal: lifetime.signal,
+				});
+				return grant;
 			},
 			execute: (request, { signal }) => orders.execute(request, signal),
 		},
@@ -130,7 +137,15 @@ export function createHost({
 		verifyResult,
 		read,
 	});
-	return { harness, dispatcher, orders, store, journal, engine };
+	return {
+		harness,
+		dispatcher,
+		orders,
+		store,
+		journal,
+		engine,
+		close: () => lifetime.abort(),
+	};
 }
 
 if (import.meta.main) {

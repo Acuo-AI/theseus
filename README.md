@@ -133,7 +133,7 @@ const result = await runHost(host, {
 if (result.kind === "candidate") console.log(result.text);
 ```
 
-That example approves the scripted hold. In an app, show the proposed operation to the person deciding and return their choice. The host checks its own permission before acting and verifies each reply against the order records. Changing the callback can't grant access the host denied.
+That example approves the scripted hold. In an app, show the proposed operation to the person deciding and return their choice. The host checks its own permission before acting and verifies each reply against the order records. Changing the callback can't grant access the host denied. The host records a denial if access is revoked while the journal saves the attempt. Revoking access after the change leaves its receipt intact.
 
 A terminal can load the same factory from a path the developer selected. Replace the direct import and factory call with the following.
 
