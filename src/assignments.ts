@@ -93,7 +93,8 @@ function checkRecord(record: AssignmentState, id: string) {
 	if (request !== undefined) {
 		const prior = record.previous.find((run) => run.runId === request.runId);
 		if (
-			record.current.status !== "suspended" ||
+			(record.current.status !== "suspended" &&
+				record.current.status !== "running") ||
 			!prior ||
 			![...prior.pending, ...prior.results.map((r) => r.call)].some((call) =>
 				isDeepStrictEqual(call, request.call),
@@ -153,7 +154,10 @@ export function createAssignment(options: AssignmentOptions) {
 		)
 			return false;
 		if (event.kind === "unresolved")
-			return isDeepStrictEqual(saved?.unresolved, event.request);
+			return (
+				state.status === "suspended" &&
+				isDeepStrictEqual(saved?.unresolved, event.request)
+			);
 		if (event.kind === "candidate" || event.kind === "saved")
 			return state.status === "answered" && state.candidate === event.text;
 		return true;
@@ -211,6 +215,39 @@ export function createAssignment(options: AssignmentOptions) {
 			connected.confirm(event, answer, localSignal(signal)),
 	};
 
+	async function acceptedBatch(previous: RunState, index: number) {
+		if (!recovery) return;
+		const { runId, results } = previous;
+		let offset = 0;
+		while (offset <= index) {
+			const batch = await recovery.journal.load(runId, offset);
+			if (!batch) {
+				offset++;
+				continue;
+			}
+			const size = batch.entries?.length;
+			if (
+				batch.runId !== runId ||
+				batch.offset !== offset ||
+				!Array.isArray(batch.entries) ||
+				!size ||
+				offset + size > results.length
+			)
+				throw new Error("Invalid saved operation batch");
+			if (index < offset + size) {
+				const entry = batch.entries[index - offset];
+				if (entry.kind !== "stored" || entry.result.outcome.kind !== "effect")
+					return;
+				return {
+					...previous,
+					results: results.slice(0, offset),
+					pending: results.slice(offset, offset + size).map((r) => r.call),
+				};
+			}
+			offset += size;
+		}
+	}
+
 	async function collect(
 		saved: AssignmentState,
 		signal: AbortSignal,
@@ -220,28 +257,9 @@ export function createAssignment(options: AssignmentOptions) {
 		const evidence: ToolResult[] = [];
 		const relevant = async (request: ToolRequest) =>
 			(await applies(structuredClone(request), saved.current.input)) === true;
-		for (const previous of saved.previous) {
+		async function reconcile(previous: RunState, selected: Set<string>) {
+			if (!recovery) throw new Error("Restore the original journal");
 			const { runId, pending } = previous;
-			for (const result of previous.results) {
-				const request = { runId, call: result.call };
-				if (result.runId !== runId)
-					throw new Error("Result belongs to another attempt");
-				if (!(await relevant(request))) continue;
-				if ((await adapters.verifyResult(structuredClone(result))) === true)
-					evidence.push(result);
-				else if (result.outcome.kind === "effect") return { evidence, request };
-			}
-			if (!pending.length) continue;
-			if (!recovery) {
-				if (waiting?.runId === runId && (await relevant(waiting)))
-					return { evidence, request: waiting };
-				continue;
-			}
-			const selected = new Set<string>();
-			for (const call of pending) {
-				if (await relevant({ runId, call })) selected.add(call.id);
-			}
-			if (!selected.size) continue;
 			const reader = createRecoverableDispatcher({
 				...recovery,
 				handlers: () => [],
@@ -263,17 +281,67 @@ export function createAssignment(options: AssignmentOptions) {
 				pending,
 			};
 			const scope = { selected, waiting };
-			let report = await reader.reconcile(
+			const report = await reader.reconcile(
 				event,
 				signal,
 				retry?.runId === runId && selected.has(retry.call.id)
 					? { ...scope, retry }
 					: scope,
 			);
-			if (report.status === "stale" && !signal.aborted)
-				report = await reader.reconcile(event, signal, scope);
 			if (report.status !== "complete" && report.status !== "missing")
 				throw new Error("Could not verify the previous operations");
+			return report;
+		}
+		for (const previous of saved.previous) {
+			const { runId, pending } = previous;
+			for (const [index, result] of previous.results.entries()) {
+				const request = { runId, call: result.call };
+				if (result.runId !== runId)
+					throw new Error("Result belongs to another attempt");
+				if (!(await relevant(request))) continue;
+				const retrying = isDeepStrictEqual(retry, request);
+				if (
+					!retrying &&
+					(await adapters.verifyResult(structuredClone(result))) === true
+				) {
+					evidence.push(result);
+					continue;
+				}
+				if (result.outcome.kind === "value") continue;
+				if (result.outcome.kind === "effect") {
+					const batch = await acceptedBatch(previous, index);
+					if (batch) {
+						const report = await reconcile(batch, new Set([result.call.id]));
+						const [receipt] = report.results;
+						if (
+							receipt?.outcome.kind === "effect" &&
+							isDeepStrictEqual(receipt.call, result.call)
+						) {
+							evidence.push(receipt);
+							continue;
+						}
+					} else if (
+						retrying &&
+						(await adapters.verifyResult(structuredClone(result))) === true
+					) {
+						evidence.push(result);
+						continue;
+					}
+				}
+				return { evidence, request };
+			}
+			if (!pending.length) continue;
+			if (!recovery) {
+				if (waiting?.runId === runId && (await relevant(waiting)))
+					return { evidence, request: waiting };
+				continue;
+			}
+			const selected = new Set<string>();
+			for (const call of pending) {
+				if (await relevant({ runId, call })) selected.add(call.id);
+			}
+			if (!selected.size) continue;
+			const report = await reconcile(previous, selected);
 			evidence.push(...report.results);
 			if (report.unresolved) return { evidence, request: report.unresolved };
 		}
@@ -336,7 +404,7 @@ export function createAssignment(options: AssignmentOptions) {
 		const { runId } = action;
 		let evidence: ToolResult[] = [];
 		let modelRevision: number;
-		let unresolved: ToolRequest | undefined;
+		let unresolved = original?.unresolved;
 		const controller = new AbortController();
 		const worker = createHarness({
 			...adapters,
@@ -365,7 +433,8 @@ export function createAssignment(options: AssignmentOptions) {
 						current: next,
 						previous:
 							!previous && saved ? [...history, saved.current] : history,
-						...(unresolved && next.status === "suspended"
+						...(unresolved &&
+						(next.status === "suspended" || next.status === "running")
 							? { unresolved }
 							: {}),
 					};

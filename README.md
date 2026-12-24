@@ -186,7 +186,7 @@ Return true from `applies({ runId, call }, correctedInput)` for operations whose
 
 For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. A correction aborts authorization and execution signals on that assignment instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
 
-If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. Save the full assignment record, including its optional `unresolved` request. A plain `resume` checks for a newly saved receipt without repeating an inconclusive service lookup. For a user-requested check, take the current position and original request from that event.
+If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. A reply that fails verification leaves the attempt unresolved, even if the reply claims the write failed. Save the full assignment record, including its optional `unresolved` request while the resumed run is still checking evidence. This lets a plain `resume` check for a newly saved receipt without repeating an inconclusive service lookup, even after another interruption. For a user-requested check, take the latest suspended position and original request.
 
 ```js
 function retryReceipt(assignment, { version, runId, revision, request }) {
@@ -194,7 +194,9 @@ function retryReceipt(assignment, { version, runId, revision, request }) {
 }
 ```
 
-Iterate `retryReceipt(assignment, event)` as usual. The dispatcher reads the original operation, can make another authorized lookup if the receipt is missing and counts the retry in that operation's journal. It never repeats the write. A user confirmation remains a user-supplied value and cannot establish a line number.
+Iterate `retryReceipt(assignment, event)` as usual. The dispatcher counts one retry in the original journal. If the receipt is missing or has expired, it checks `read` and can make another authorized `lookup` for that operation alone. A verified replacement receipt stays in the journal, even for a result the previous run already accepted. The original run and its checkpoint remain unchanged.
+
+When another worker updates the same batch while a late receipt is being saved, Theseus checks that the journal still describes the same operations and retries saving the receipt against the latest revision. It never repeats the service lookup or write to resolve a save conflict. A user confirmation remains a user-supplied value and cannot establish a line number.
 
 Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
 

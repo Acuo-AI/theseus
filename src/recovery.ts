@@ -198,6 +198,7 @@ export function recoverySession(
 ) {
 	let record: RecoveryRecord;
 	let runRevision: number;
+	let batch: RunState;
 	let unresolved: ToolRequest | undefined;
 	let guard: JournalGuard | undefined;
 	const { journal } = options;
@@ -210,6 +211,29 @@ export function recoverySession(
 			return false;
 		guard?.(journal, updated.offset, updated);
 		record = updated;
+		return true;
+	}
+
+	async function advanced() {
+		const latest = copy(await journal.load(record.runId, record.offset));
+		if (
+			!latest ||
+			!compatible(latest, batch, matches) ||
+			latest.revision <= record.revision ||
+			latest.userRetries < record.userRetries ||
+			!record.failures.every((f) =>
+				latest.failures.some((next) => isDeepStrictEqual(f, next)),
+			) ||
+			record.entries.some(
+				(entry, i) =>
+					(entry.kind === "stored" && latest.entries[i].kind !== "stored") ||
+					(entry.kind === "confirmed" &&
+						!isDeepStrictEqual(entry, latest.entries[i])),
+			) ||
+			guard?.(journal, latest.offset, latest)
+		)
+			return false;
+		record = latest;
 		return true;
 	}
 
@@ -229,6 +253,7 @@ export function recoverySession(
 		state: RunState,
 		current: Status,
 	): Promise<Halt | "confirmed" | undefined> {
+		batch = state;
 		runRevision = state.revision;
 		const { runId, tools, version } = state;
 		const offset = state.results.length;
@@ -237,7 +262,17 @@ export function recoverySession(
 		const stopped = await current();
 		if (stopped) return stopped;
 		if (saved === undefined) {
-			if (reconcile) return "missing";
+			if (reconcile) {
+				guard?.(journal, offset);
+				const prior = scope?.waiting;
+				if (
+					prior?.runId === runId &&
+					scope?.selected.has(prior.call.id) &&
+					state.pending.some((call) => isDeepStrictEqual(prior.call, call))
+				)
+					unresolved = prior;
+				return "missing";
+			}
 			if (mode !== "dispatch") return "stale";
 			guard?.(journal, offset);
 			if (
@@ -288,19 +323,22 @@ export function recoverySession(
 		}
 		if (scope?.retry) {
 			const { call } = scope.retry;
-			if (
-				scope.retry.runId !== runId ||
-				!scope.selected.has(call.id) ||
-				!record.entries.some(
-					(entry) =>
-						entry.kind !== "ready" && isDeepStrictEqual(entry.call, call),
-				)
-			)
+			if (scope.retry.runId !== runId || !scope.selected.has(call.id))
 				return "stale";
-		}
-		if (mode === "retry" || scope?.retry) {
+			for (;;) {
+				if (
+					!record.entries.some(
+						(entry) =>
+							entry.kind !== "ready" && isDeepStrictEqual(entry.call, call),
+					)
+				)
+					return "stale";
+				if (await save({ ...record, userRetries: record.userRetries + 1 }))
+					break;
+				if (!(await advanced()) || (await current())) return "stale";
+			}
+		} else if (mode === "retry") {
 			if (
-				mode === "retry" &&
 				record.entries.some(
 					(e) => e.kind === "started" && e.runRevision === runRevision,
 				)
@@ -374,30 +412,19 @@ export function recoverySession(
 		result: ToolResult,
 	): Promise<Halt | undefined> {
 		const entry = record.entries[index];
-		const persist = () =>
-			update(
+		const saved = { kind: "stored" as const, call: entry.call, result };
+		while (
+			!(await update(
 				index,
-				{ kind: "stored", call: entry.call, result },
+				saved,
 				result.outcome.kind === "failed" ? "failed" : undefined,
-			);
-		if (await persist()) return;
-		if (entry.kind !== "started" || reconcile) return "stale";
-		const latest = copy(await journal.load(record.runId, record.offset));
-		if (
-			!latest ||
-			!Number.isSafeInteger(latest.userRetries) ||
-			latest.userRetries <= record.userRetries ||
-			latest.revision - record.revision !==
-				latest.userRetries - record.userRetries ||
-			!isDeepStrictEqual(latest, {
-				...record,
-				revision: latest.revision,
-				userRetries: latest.userRetries,
-			})
-		)
-			return "stale";
-		record = latest;
-		if (!(await persist())) return "stale";
+			))
+		) {
+			if (entry.kind === "ready" || !(await advanced())) return "stale";
+			const current = record.entries[index];
+			if (isDeepStrictEqual(current, saved)) return;
+			if (!isDeepStrictEqual(current, entry)) return "stale";
+		}
 	}
 
 	async function accept(
@@ -425,12 +452,11 @@ export function recoverySession(
 		if (scope && !scope.selected.has(request.call.id)) return "skip";
 		if (entry.kind === "ready")
 			return mode === "dispatch" ? undefined : "missing";
-		const expired = (result: ToolResult) => {
-			if (entry.kind !== "confirmed" && result.outcome.kind !== "effect")
-				return "skip";
+		const missing = () => {
 			unresolved = request;
-			return "missing";
+			return "missing" as const;
 		};
+		const retry = isDeepStrictEqual(scope?.retry, request);
 		if (entry.kind === "stored" || entry.kind === "confirmed") {
 			const result: ToolResult =
 				entry.kind === "stored"
@@ -442,8 +468,11 @@ export function recoverySession(
 								value: { confirmedBy: "user", occurred: entry.occurred },
 							},
 						};
-			if (scope) return (await verify(result)) ? result : expired(result);
-			return (await recheck(index, result)) ?? result;
+			if (!scope) return (await recheck(index, result)) ?? result;
+			if (await verify(result)) return result;
+			if (entry.kind === "stored" && result.outcome.kind === "value")
+				return "skip";
+			if (!retry || result.outcome.kind !== "effect") return missing();
 		}
 		if (
 			!reconcile &&
@@ -455,22 +484,44 @@ export function recoverySession(
 			(entry.kind === "waiting" ||
 				isDeepStrictEqual(scope?.waiting, request)) &&
 			mode !== "retry" &&
-			!isDeepStrictEqual(scope?.retry, request);
-		if (!reconcile && waiting && entry.runRevision === runRevision) {
-			unresolved = request;
-			return "missing";
+			!retry;
+		if (
+			!reconcile &&
+			waiting &&
+			entry.kind === "waiting" &&
+			entry.runRevision === runRevision
+		) {
+			return missing();
 		}
 		if (!reconcile && !waiting && !(await claim(index))) return "stale";
 		try {
 			const before = await current();
 			if (before) return before;
-			let receipt = await options.read(request, signal);
-			if (!waiting && receipt === undefined && options.lookup) {
+			const read = async (
+				source: "read" | "lookup",
+			): Promise<ToolResult | "missing" | "unexpected" | undefined> => {
+				const receipt = await options[source]?.(request, signal);
+				if (receipt === undefined) return;
+				const result = copy(receipt);
+				if (!result || !matches(result, request)) return "unexpected";
+				if (
+					(entry.kind === "stored" && result.outcome.kind !== "effect") ||
+					!(await verify(result))
+				)
+					return scope ? "missing" : "unexpected";
+				return result;
+			};
+			let result = await read("read");
+			if (
+				!waiting &&
+				(result === undefined || (retry && result === "missing")) &&
+				options.lookup
+			) {
 				const stopped = await current();
 				if (stopped) return stopped;
-				receipt = await options.lookup(request, signal);
+				result = await read("lookup");
 			}
-			if (receipt === undefined) {
+			if (result === undefined || result === "missing") {
 				if (
 					!reconcile &&
 					!(await update(
@@ -480,13 +531,9 @@ export function recoverySession(
 					))
 				)
 					return "stale";
-				unresolved = request;
-				return "missing";
+				return missing();
 			}
-			const result = copy(receipt);
-			const matched = result && matches(result, request);
-			if (!matched || !(await verify(result))) {
-				if (matched && scope) return expired(result);
+			if (result === "unexpected") {
 				return reconcile || waiting || (await lost(index, "unexpected"))
 					? "unexpected"
 					: "stale";

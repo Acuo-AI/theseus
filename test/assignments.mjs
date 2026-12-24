@@ -704,7 +704,240 @@ async function localSupersession(stage) {
 		assert.deepEqual(journal.load("notes", 0).entries[0].result, receipts[0]);
 }
 
+async function correctedNotebook(stage, split = false) {
+	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
+	const ledger = [];
+	const evidence = [];
+	const reads = [];
+	const lookups = [];
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const host = {};
+	const handler = {
+		tool: notebook.tools[0],
+		authorize: (_, signal) => signal,
+		async execute(request) {
+			const line = ledger.length + 1;
+			const result = {
+				...request,
+				outcome: { kind: "effect", receipt: { line } },
+			};
+			ledger.push(result);
+			if (line === 2 && stage === "delay") {
+				entered.resolve();
+				await release.promise;
+			}
+			if (line === 2 && stage === "lost") return;
+			return result;
+		},
+	};
+	const options = {
+		assignmentId: "book",
+		store,
+		engine: dsh(),
+		applies: () => true,
+		verifyResult(result) {
+			if (host.failIris && result.call.id === lines[0].id) {
+				host.failIris = false;
+				throw new Error("Unavailable verifier");
+			}
+			return ledger.some((item) => isDeepStrictEqual(item, result));
+		},
+		recovery: {
+			journal,
+			handlers: () => [handler],
+			read({ call }) {
+				reads.push(call.id);
+				return host.saved;
+			},
+			lookup({ call }) {
+				lookups.push(call.id);
+				return host.proof;
+			},
+		},
+		async *model(turn) {
+			if (turn.runId === "notes") {
+				yield {
+					kind: "calls",
+					calls: split ? [lines[turn.results.length]] : lines,
+				};
+				return;
+			}
+			evidence.push(turn.evidence);
+			yield {
+				kind: "candidate",
+				text: turn.evidence
+					.map((r) => `${r.call.arguments.text} ${r.outcome.receipt.line}`)
+					.join(", "),
+			};
+		},
+	};
+	const owner = createAssignment(options);
+	let calls = await send(owner, notebook);
+	if (split) {
+		const { results } = await owner.dispatcher.dispatch(calls);
+		calls = await send(owner, { ...position(calls), kind: "results", results });
+	}
+	const running = owner.dispatcher.dispatch(calls);
+	if (stage === "delay") await entered.promise;
+	else {
+		const { results, status } = await running;
+		assert.equal(status, stage === "lost" ? "missing" : "complete");
+		if (stage === "accepted") {
+			const stream = owner.run({
+				...position(calls),
+				kind: "results",
+				results,
+			});
+			assert.equal((await stream.next()).value.kind, "accepted");
+			await stream.return();
+		}
+	}
+	const current = () => store.load("book").current;
+	const advance = (command) =>
+		send(createAssignment(options), { ...position(current()), ...command });
+	const correct = () => advance(replace(current(), lineNumbers));
+	const resume = () => advance({ kind: "resume" });
+	const suspend = () => advance({ kind: "suspend" });
+	const request = { runId: "notes", call: lines[1] };
+	const retry = () => advance({ kind: "retryReceipt", request });
+	const batch = () => journal.load("notes", split ? 1 : 0);
+	function waiting(event) {
+		assert.equal(event.kind, "unresolved");
+		assert.deepEqual(event.request, request);
+		assert.deepEqual(event.evidence, [ledger[0]]);
+		assert.equal(current().candidate, undefined);
+		assert.equal(current().status, "suspended");
+		assert.deepEqual(evidence, []);
+	}
+	async function finished(event) {
+		assert.equal(event.kind, "candidate");
+		assert.equal(event.text, "Iris 1, Moss 2");
+		assert.deepEqual(
+			ledger.map((e) => e.call),
+			lines,
+		);
+		assert.deepEqual(evidence, [ledger]);
+		assert.deepEqual(batch().entries.at(-1).result, ledger[1]);
+		assert.equal((await owner.retryDelivery(event.runId)).text, event.text);
+		assert.equal(store.load("book").unresolved, undefined);
+	}
+	return {
+		options,
+		store,
+		journal,
+		current,
+		ledger,
+		reads,
+		lookups,
+		host,
+		batch,
+		release,
+		running,
+		correct,
+		suspend,
+		resume,
+		retry,
+		waiting,
+		finished,
+	};
+}
+
+async function unverifiedReply(outcome) {
+	const f = await correctedNotebook("lost");
+	f.host.saved = { ...f.ledger[1], outcome };
+	f.waiting(await f.correct());
+	f.host.saved = f.ledger[1];
+	await f.finished(await f.resume());
+	assert.deepEqual(f.lookups, []);
+}
+
+async function receiptContention(conflicts, failIris) {
+	const f = await correctedNotebook("delay");
+	if (failIris) {
+		f.host.failIris = true;
+		await assert.rejects(f.correct(), /verify/);
+		await f.suspend();
+		f.waiting(await f.resume());
+	} else f.waiting(await f.correct());
+	const commit = f.journal.commit;
+	let attempts = 0;
+	f.journal.commit = async (next, previous) => {
+		if (next.entries[1].kind === "stored" && attempts++ < conflicts) {
+			f.waiting(await f.retry());
+		}
+		return commit(next, previous);
+	};
+	f.release.resolve();
+	assert.equal((await f.running).status, "stale");
+	assert.equal(f.batch().entries[1].kind, "stored");
+	assert.equal(f.batch().userRetries, conflicts);
+	assert.deepEqual(
+		f.batch().failures,
+		failIris ? [{ index: 0, reason: "error" }] : [],
+	);
+	assert.equal(f.lookups.length, 1 + conflicts);
+	await f.finished(await f.resume());
+}
+
+async function interruptedLookup() {
+	const f = await correctedNotebook("lost");
+	f.waiting(await f.correct());
+	const stream = createAssignment(f.options).run({
+		...position(f.current()),
+		kind: "resume",
+	});
+	assert.equal((await stream.next()).value.kind, "resumed");
+	await stream.return();
+	await f.suspend();
+	f.waiting(await f.resume());
+	assert.deepEqual(f.lookups, ["2"]);
+	assert.equal(f.batch().userRetries, 0);
+	f.host.saved = f.ledger[1];
+	await f.finished(await f.resume());
+	assert.deepEqual(f.lookups, ["2"]);
+}
+
+async function renewedReceipt(stage, source, split = false) {
+	const f = await correctedNotebook(stage, split);
+	const original = structuredClone(f.current());
+	const prior = f.ledger[1];
+	const fresh = {
+		...prior,
+		outcome: { kind: "effect", receipt: { line: 2, proof: "renewed" } },
+	};
+	f.ledger[1] = fresh;
+	f.waiting(await f.correct());
+	assert.deepEqual(f.reads, []);
+	if (source === "read") f.host.saved = fresh;
+	else {
+		if (source === "expired") f.host.saved = prior;
+		f.host.proof = fresh;
+	}
+	await f.finished(await f.retry());
+	assert.deepEqual(f.reads, ["2"]);
+	assert.deepEqual(f.lookups, source === "read" ? [] : ["2"]);
+	assert.equal(f.batch().userRetries, 1);
+	assert.deepEqual(f.store.load("book").previous, [original]);
+}
+
 if (!process.argv[2]) {
+	for (const outcome of [
+		{ kind: "value", value: "Moss" },
+		{ kind: "denied", reason: "Declined" },
+		{ kind: "failed", reason: "Unavailable" },
+	])
+		await unverifiedReply(outcome);
+	await receiptContention(5, false);
+	await receiptContention(0, true);
+	await receiptContention(3, true);
+	await interruptedLookup();
+	for (const stage of ["stored", "accepted"]) {
+		await renewedReceipt(stage, "read");
+		await renewedReceipt(stage, "lookup");
+		await renewedReceipt(stage, "expired", true);
+	}
 	await competingCommits();
 	await evidenceFilter("accepted");
 	await evidenceFilter("journal");

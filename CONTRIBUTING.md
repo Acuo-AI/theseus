@@ -65,7 +65,9 @@ Run `mise run test` for the [installed assignment replay](test/assignments.mjs).
 
 Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.
 
-Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. Only Moss should be unresolved without proof. After an inconclusive lookup, plain resume must add no service read. An explicit receipt retry checks Moss alone, counts once and must still allow a late receipt to arrive.
+Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. A rejected reply must leave Moss unresolved and Iris verified. After an inconclusive lookup, interrupt a plain resume at `resumed`, suspend and resume again. The service should still show one lookup and no user retries.
+
+Race the late receipt against several user retries and an error rechecking Iris. Keep the receipt, error and retry count. Expire a stored receipt and an already accepted result, then retry with fresh proof from local storage or the service. Check for one retry in the original batch, two total writes, an unchanged prior checkpoint and one corrected answer after verification.
 
 ## Session changes
 
