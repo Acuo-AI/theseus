@@ -57,7 +57,7 @@ The first command prints `Order 218 ships on May 12.` once on stdout. Progress a
 {"type":"result","outcome":"answered","effects":0,"answer":"Order 218 ships on May 12."}
 ```
 
-The last command needs approval. It exits with status 4 without sending the hold. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Keep stdout free for the command when implementing a host.
+The last command needs approval. It exits with status 4 without sending the hold. To decide later, run `npm exec --offline -- theseus resume --host ./orders.mjs "Put order 218 on hold"` and press Enter. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Unconfirmed writes stay out of the count. Keep stdout free for the command when implementing a host.
 
 | Exit | Outcome | Meaning |
 | --- | --- | --- |
@@ -75,6 +75,28 @@ Without a prompt, stdin supplies the entire request. With a prompt, piped conten
 Use `--model local` with a host that supports that name. The factory receives `modelName` and returns the selected `modelName` on the host. A different selection causes a configuration error. The host owns its credentials and decides which requests it can authorize without a person. Keep secrets and private reasoning out of public progress and answers.
 
 A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. The conversation keeps the checked reply, including an explanation if a change was denied or remains unconfirmed. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims. If shutdown fails, a denial or unconfirmed change keeps its original outcome. An otherwise successful answer exits with status 1. Inspect the host's saved records after interruption or a lost reply before sending a second request.
+
+## Chat in the terminal
+
+Start a conversation with a configured model or select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
+
+```sh
+npm exec --offline -- theseus --host ./orders.mjs
+```
+
+Enter sends your message. Ctrl+J adds a line. Use the arrow keys, Home, End, Backspace and Delete to edit. Pasting into a terminal with bracketed paste keeps line breaks and slash commands in your message. Review the text and press Enter to send it. Page Up and Page Down move through the transcript without changing your draft. In a short window the editor scrolls with the cursor to leave room for previous replies.
+
+While a reply is in progress, Ctrl+C stops the request. If an earlier action succeeded, Theseus reports the confirmed change. Stopping doesn't undo it. If the host reports a write before Theseus can verify it, the conversation marks that action as unconfirmed. Check the original record before retrying. For an approval, use Page Up and Page Down to read the details. The arrows move the selection between Decline and Allow once. Enter confirms the highlighted choice. Esc leaves the decision open. The conversation shows what was confirmed and which action still needs approval, including after a restart.
+
+| Command | Key | Action |
+| --- | --- | --- |
+| `/new` | Ctrl+N | Start another conversation and keep this one. |
+| `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
+| `/help` | F1 | See the installed commands and controls. |
+
+Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
+
+Run `theseus resume` to choose a conversation or `theseus resume notebook` to select one by name. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
 
 ## Try the standalone preview
 
@@ -188,7 +210,9 @@ If a result is missing, keep any available receipts with the caller. Check what 
 
 ### Use the same host from a terminal or an app
 
-Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. Everything here runs in memory.
+Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. The example runs in memory when you call it directly. With a CLI session, it keeps each conversation’s order records and receipts in a private SQLite file under `~/.theseus/orders`. This lets you leave a decision open with Esc and continue it after a restart.
+
+Give each tool a public description. If it's blank, Theseus looks for a title or description on the argument schema. The prompt uses the same tool definitions the harness received at the start of the request. It uses the titles or field names of declared scalar arguments to identify the target. Mark sensitive fields with `writeOnly: true` and keep credentials out of descriptions and public values. Theseus checks local references and matching schema branches before showing or saving those fields. A confirmed change keeps its public description and target together so the conversation picker can distinguish different actions on the same order.
 
 From the standalone preview folder, an app can import its host directly.
 
@@ -381,7 +405,7 @@ Only serializable messages and caller-managed state need to travel between proce
 
 ### Save and reopen a conversation
 
-Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Keep the selection explicit when several match.
+Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Use `previewSession(scope, id)` to read the saved requests, accepted replies and any stopped or unfinished work without opening a host. Keep the selection explicit when several match. In an open conversation, `session.transcript()` separates a pending `approval`, confirmed `changes` and `unconfirmed` actions. Each known action keeps its public description and target details. Use `session.history()` for the accepted exchanges sent to the model.
 
 Each project folder and host has its own records under `~/.theseus/sessions`. The project defaults to the current directory. Pass the same `project`, `host` and optional storage `directory` when listing or opening. Use the resolved module path as the host name. Pick a private local directory outside the source tree. The SQLite files contain readable conversation text and can include sensitive tool results and engine checkpoints.
 

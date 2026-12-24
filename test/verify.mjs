@@ -261,6 +261,7 @@ run("orders-host.mjs");
 run("pipeline.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
+run("terminal.mjs");
 run("reads.mjs");
 run("selection.mjs");
 run("mcp.mjs", resolve("mcp-server.mjs"));
