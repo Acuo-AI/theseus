@@ -54,6 +54,7 @@ const server = createServer(async (req, res) => {
 	const body = JSON.parse(await text(req));
 	observed.push({ source, body });
 	if (mode === "unknown") return res.writeHead(404).end(credential);
+	if (mode === "unreachable") return res.writeHead(503).end(credential);
 	if (mode === "duplicate" || mode === "wrong") {
 		const call = (name, args) => ({
 			id: "one",
@@ -290,6 +291,42 @@ try {
 		await run(["Use the saved connection."]),
 		"chat-only confirmed.\n",
 	);
+	for (const name of ["fresh", "restarted", "switched"]) {
+		let chat = launch();
+		await chat.see(idle);
+		const previous = settings();
+		await chat.see("doesn't list its models", add(name, "chat-only"));
+		await chat.see(idle);
+		mode = "unreachable";
+		await chat.see("Couldn't reach the model.", "Check the setup.\r");
+		await chat.see("Enter to continue.");
+		assert.equal(settings(), previous);
+		if (name === "restarted") {
+			await chat.leave();
+			chat = launch("resume", latest().last.id);
+			await chat.see("Enter to continue.");
+		}
+		if (name === "switched") {
+			await chat.see("The next request will use hosted.", "/model hosted\r");
+			await chat.see("Enter to continue.");
+		}
+		mode = "text";
+		await chat.see("chat-only confirmed.", "\r");
+		await chat.see(idle);
+		if (name === "switched") {
+			await chat.see("hosted confirmed.", "Try the new model.\r");
+			await chat.see(idle);
+		}
+		await chat.leave();
+		assert.equal(
+			JSON.parse(settings()).selected,
+			name === "switched" ? "hosted" : name,
+		);
+		assert.equal(
+			await run(["--model", name, "Test."]),
+			"chat-only confirmed.\n",
+		);
+	}
 	mode = "read";
 	for (const name of ["local", "hosted"]) {
 		const output = await run([
@@ -514,6 +551,38 @@ try {
 		assert.deepEqual(latest(true).history, []);
 		assert.equal(observed.length - before, failure === "rejected" ? 0 : 1);
 	}
+	mode = "hold";
+	const authorized = launch(...usingHost, "--model", "hosted");
+	await authorized.see(idle);
+	await authorized.see("> Decline", "Put order 218 on hold\r");
+	mode = "truncated";
+	await authorized.see("reached its token limit", "\x1b[B\r");
+	await authorized.see("Enter to continue.");
+	const authorizedCount = observed.length;
+	await authorized.see("Continue the unfinished request", "Replace it.\r");
+	await authorized.leave();
+	const interrupted = latest(true);
+	assert.equal(interrupted.turn.status, "running");
+	assert.deepEqual(interrupted.transcript.at(-1).changes, [holdLabel]);
+	mode = "hold";
+	const finish = launch(
+		"resume",
+		interrupted.last.id,
+		...usingHost,
+		"--model",
+		"local",
+	);
+	await finish.see("Enter to continue.");
+	await finish.see("Done.", "\r");
+	await finish.see(idle);
+	await finish.leave();
+	assert.equal(observed.length, authorizedCount + 1);
+	assert.equal(observed.at(-1).source, "hosted");
+	assert.equal(
+		observed.at(-1).body.messages.filter((m) => m.role === "tool").length,
+		1,
+	);
+	assert.deepEqual(latest(true).transcript.at(-1).changes, [holdLabel]);
 	const cancel = launch("--model", "hosted");
 	await cancel.see(idle);
 	const trusted = settings();
@@ -564,6 +633,17 @@ try {
 	await small.see("a".repeat(64));
 	await small.see(idle);
 	assert.equal(observed.length, sent);
+	small.send("\x03");
+	await small.see(
+		"The request exceeds the context window",
+		`\x1b[200~${"b".repeat(296)}\x1b[201~\r`,
+	);
+	await small.see("b".repeat(64));
+	await small.see(idle);
+	assert.equal(observed.length, sent);
+	small.send("\x03");
+	await small.see("local confirmed.", "Shorter.\r");
+	await small.see(idle);
 	await small.leave();
 	assert.ok(observed.length > start + 1);
 	for (const { body } of observed.slice(start)) {
@@ -575,7 +655,9 @@ try {
 			) <= 96,
 		);
 	}
-	assert.equal(observed.at(-1).body.messages.at(-1).content, "Recall it.");
+	assert.equal(observed[sent - 1].body.messages.at(-1).content, "Recall it.");
+	assert.equal(observed.at(-1).body.messages.at(-1).content, "Shorter.");
+	assert.equal(latest().transcript.length, 3);
 	assert.equal(latest().history[1].content, list);
 	const before = observed.length;
 	const huge = await run(
@@ -587,6 +669,36 @@ try {
 	assert.doesNotMatch(huge, /read this line/);
 	await run(["--model", "tiny", "Do this."], 1, credential);
 	assert.equal(observed.length, before);
+	const caps = launch("--model", "tiny");
+	await caps.see(idle);
+	mode = "truncated";
+	await caps.see("reached its token limit", "Explain.\r");
+	await caps.see("Enter to continue.");
+	await caps.see(
+		"The next request will use tiny.",
+		add("tiny", "local").replace("8192", "128").replace("512", "64"),
+	);
+	await caps.see("Enter to continue.");
+	mode = "text";
+	await caps.see("local confirmed.", "\r");
+	await caps.see(idle);
+	assert.deepEqual(
+		observed.slice(-2).map(({ body }) => body.max_tokens),
+		[32, 64],
+	);
+	assert.equal(observed.at(-1).body.messages.at(-1).content, "Explain.");
+	mode = "truncated";
+	await caps.see("reached its token limit", "Longer explanation.\r");
+	await caps.see("Enter to continue.");
+	mode = "text";
+	await caps.see("local confirmed.", "One line.\r");
+	await caps.see(idle);
+	await caps.leave();
+	assert.deepEqual(
+		latest().history.map((m) => m.content),
+		["Explain.", "local confirmed.", "One line.", "local confirmed."],
+	);
+	assert.equal(observed.at(-1).body.messages.at(-1).content, "One line.");
 	assert.doesNotMatch(JSON.stringify(observed), /private|MOCK_MODEL_KEY/);
 	console.log(
 		"Local and hosted model fixtures, switching, tool results and Stop passed.",

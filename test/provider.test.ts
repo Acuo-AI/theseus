@@ -961,3 +961,58 @@ for (const route of ["local", "hosted"] as const) {
 		},
 	);
 }
+
+for (const route of ["local", "hosted"] as const) {
+	test(
+		route +
+			" rejects duplicate response fields before dispatch in both formats",
+		async (t) => {
+			const changes = [
+				['"arguments":', '"arguments":"{\\"order\\":219}","arguments":'],
+				['"arguments":', '"\\u0061rguments":"{}","arguments":'],
+				['"finish_reason":', '"finish_reason":"length","finish_reason":'],
+				['"choices":', '"choices":[],"choices":'],
+				['"name":', '"name":"hold","name":'],
+				['"tool_calls":', '"tool_calls":[],"tool_calls":'],
+				['"index":', '"index":3,"index":'],
+				['"id":', '"id":"second","id":'],
+			];
+			const fixture = await endpoint(t, (res, i) => {
+				const stream = i >= changes.length;
+				const data = JSON.stringify({
+					choices: [
+						{
+							index: 0,
+							[stream ? "delta" : "message"]: {
+								role: "assistant",
+								tool_calls: [
+									{
+										index: 0,
+										id: call.id,
+										type: "function",
+										function: { name: call.name, arguments: '{"order":218}' },
+									},
+								],
+							},
+							finish_reason: "tool_calls",
+						},
+					],
+				});
+				const [from, to] = changes[i % changes.length];
+				const ambiguous = data.replace(from, to);
+				if (stream) sse(res, ambiguous, "[DONE]");
+				else
+					res
+						.writeHead(200, { "content-type": "application/json" })
+						.write(ambiguous);
+				res.end();
+			});
+			const provider = createProvider(fixture[route], { env });
+			for (let i = 0; i < changes.length * 2; i++)
+				await assert.rejects(collect(provider(turn, signal)), {
+					code: "invalid",
+				});
+			assert.equal(fixture.requests.length, changes.length * 2);
+		},
+	);
+}

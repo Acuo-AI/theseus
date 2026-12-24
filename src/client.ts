@@ -13,12 +13,7 @@ import {
 	type ModelOptions,
 	type Selection,
 } from "./connections.ts";
-import {
-	checkRequest,
-	connection,
-	ConnectionError,
-	type Usage,
-} from "./provider.ts";
+import { connection, ConnectionError, type Usage } from "./provider.ts";
 import { resultFor, type Evidence } from "./output.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 
@@ -26,6 +21,7 @@ export class SetupError extends Error {}
 export { ConnectionError };
 export type ClientOptions = ModelOptions & { project?: string };
 export type Conversation = ReturnType<typeof openSession>;
+type Preflight = ReturnType<typeof modelDriver>["preflight"];
 
 export function scope(options: ClientOptions) {
 	try {
@@ -51,7 +47,11 @@ export async function clientHost(
 	approve: HostOptions["approve"],
 	context?: string,
 	onUsage?: (usage: Usage) => void,
-	bind?: (selected: Selection, inspect: (value: unknown) => void) => void,
+	bind?: (
+		selected: Selection,
+		inspect: (value: unknown) => void,
+		prepare: Preflight,
+	) => void,
 ): Promise<Host> {
 	const profiles = connections();
 	const history = session.history();
@@ -69,8 +69,8 @@ export async function clientHost(
 				onUsage,
 				guard,
 			});
-			bind?.(selected, guard.inspect);
-			return { ...driver, store, journal };
+			bind?.(selected, guard.inspect, driver.preflight);
+			return { model: driver.model, engine: driver.engine, store, journal };
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
 			throw error;
@@ -163,6 +163,7 @@ export async function perform({
 	session,
 	options,
 	input,
+	replacePrompt,
 	context,
 	approve,
 	signal,
@@ -176,6 +177,7 @@ export async function perform({
 	evidence?: Evidence;
 	onUsage?: (usage: Usage) => void;
 	input?: string;
+	replacePrompt?: boolean;
 	context?: string;
 	approve: HostOptions["approve"];
 }) {
@@ -188,7 +190,11 @@ export async function perform({
 				selection:
 					saved.connection === undefined
 						? undefined
-						: { connection: connection(saved.connection) },
+						: connections().restore(
+								connection(saved.connection),
+								saved.deferred,
+								options,
+							),
 			}
 		: options;
 	if (input === undefined && !selected.host && !selected.selection)
@@ -197,14 +203,16 @@ export async function perform({
 		);
 	let active: Selection | undefined;
 	let check: ((value: unknown) => void) | undefined;
+	let preflight: Preflight | undefined;
 	const host = await clientHost(
 		selected,
 		session,
 		approve,
 		saved?.context ?? context,
 		onUsage,
-		(selection, inspect) => {
+		(selection, inspect, prepare) => {
 			inspect(input);
+			preflight = prepare;
 			check = inspect;
 			active = selection;
 		},
@@ -222,10 +230,11 @@ export async function perform({
 				(prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? [])),
 		);
 		const observed = observedHost(host, evidence);
-		if (active && input !== undefined) {
+		if (preflight && input !== undefined) {
 			const tools = observed.dispatcher.discover();
 			check?.([tools, evidence.expected]);
-			checkRequest(active.connection, input, tools, context);
+			await preflight(input, tools, signal ?? new AbortController().signal);
+			signal?.throwIfAborted();
 		}
 		const request =
 			input === undefined
@@ -237,9 +246,11 @@ export async function perform({
 							expected: evidence.expected,
 							model: host.modelName ?? active?.connection.name,
 							connection: active?.connection,
+							deferred: active?.deferred,
 							context,
 						},
 						checked,
+						replacePrompt,
 					);
 		if (request.kind === "resume") {
 			const state = await session.current(host);

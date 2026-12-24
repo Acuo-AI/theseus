@@ -34,9 +34,9 @@ The hosted route uses `https://api.openai.com/v1`. To select another compatible 
 
 ## Choose a connection
 
-A successful setup selects the connection. To change its settings, repeat the add command with the same name. Theseus checks the server's model list before saving. If a local server doesn't implement model listing, the new settings are saved after the first successful reply. A failed setup leaves the previously saved selection intact.
+A successful setup selects the connection. To change its settings, repeat the add command with the same name. Theseus checks the server's model list before saving. If a local server doesn't implement model listing, Theseus saves the new settings after the first successful reply. A successful retry still saves the connection after a restart. Choosing another connection in the meantime keeps your newer choice as the default. A failed setup leaves the previously saved selection intact.
 
-Use `/model local` or `/model hosted` to switch in a conversation. The next request includes conversation history. Theseus checks incoming replies and outgoing messages for credentials from your configured connections, including after removing terminal controls. Start a new conversation with `/new` before switching if you want to keep earlier messages off the new endpoint. An unfinished request keeps its original connection. A failed local request stays local.
+Use `/model local` or `/model hosted` to switch in a conversation. The next request includes conversation history. Theseus checks incoming replies and outgoing messages for credentials from your configured connections, including after removing terminal controls. Start a new conversation with `/new` before switching if you want to keep earlier messages off the new endpoint. An unfinished request keeps its original endpoint, model and credential reference. A failed local request stays local.
 
 From a shell, select a saved name for one request.
 
@@ -72,8 +72,8 @@ The default context window is 8,192 tokens with 1,024 reserved for output. Set `
 | A model isn't found | Check the exact ID and the API base URL. A saved name such as `local` can differ from the model ID. |
 | The model can't call a tool | Check that the model and server support streamed function calls and that the host offers the tool. |
 | Tool arguments are invalid | Theseus checks the entire proposal before it can run. Correct the request or the endpoint and resume the conversation to retry. |
-| The request exceeds the context window | Shorten your request or piped input, or select a larger window. Theseus keeps the current request and piped input intact. |
-| A reply reaches the token limit | Increase the output budget within the context window or ask for a shorter reply. |
+| The request exceeds the context window | Shorten the draft or piped input, or select a larger window. If the request won't fit with its history, the terminal keeps your unsent draft editable. |
+| A reply reaches the token limit | Use `/model add` with the same name, endpoint, model ID and credential reference to adjust the token budgets. Press Enter to retry. If no tool work has started, you can also type a shorter request in the same conversation. |
 | A stream ends early | Check the connection. Check any completed actions before retrying an interrupted request. |
 
 ## Test without an account

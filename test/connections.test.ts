@@ -27,6 +27,8 @@ async function fixture(t: TestContext) {
 	const server = createServer((req, res) => {
 		seen.push({ path: req.url, auth: req.headers.authorization });
 		if (req.url === "/unsupported/models") res.writeHead(405).end();
+		else if (req.url === "/ambiguous/models")
+			res.end('{"data":[{"id":"other","id":"local/id"}]}');
 		else if (req.url === "/redirect/models")
 			res.writeHead(307, { location: "/other/models" }).end();
 		else if (req.url === "/reject/models")
@@ -110,13 +112,14 @@ test("invalid or rejected setup preserves the previous selection and never follo
 		[`${addLocal} --output 1`, "usage"],
 		[`${addLocal} --key synthetic-value`, "usage"],
 		[addLocal.replace("local/id", "missing"), "model"],
+		[addLocal.replace("/v1/", "/ambiguous"), "invalid"],
 		[addHosted.replace("/hosted ", "/reject "), "credentials"],
 		[addHosted.replace("/hosted ", "/redirect "), "unreachable"],
 	]) {
 		await assert.rejects(read().select(argument, signal), { code });
 		assert.deepEqual(readFileSync(file), before);
 	}
-	assert.equal(seen.length, 4);
+	assert.equal(seen.length, 5);
 	assert.ok(!JSON.stringify(seen).includes("never-use-for-overrides"));
 	const stop = new AbortController();
 	const pending = read().select(addLocal.replace("/v1/", "/wait"), stop.signal);
@@ -228,4 +231,68 @@ test("saved credentials cannot appear in later settings or endpoint checks", asy
 	original.profiles[0].model = "synthetic-value";
 	writeFileSync(file, JSON.stringify(original));
 	assert.throws(() => read().list(), { code: "storage" });
+});
+
+test("retry restores a pending save and protects a newer selection across restarts", async (t) => {
+	const { read, addHosted, addLocal } = await fixture(t);
+	const fresh = addLocal
+		.replace("add local ", "add fresh ")
+		.replace("/v1/", "/unsupported");
+	await read().select(addHosted, signal);
+	const first = await read().select(fresh, signal);
+	assert.equal(read().resolve().name, "hosted");
+	read().restore(first.connection, first.deferred, {}).confirm?.();
+	assert.equal(read().resolve().name, "fresh");
+	const choice = await read().select(fresh.replace("fresh", "second"), signal);
+	await read().select(addHosted, signal);
+	read().restore(choice.connection, choice.deferred, {}).confirm?.();
+	assert.equal(read().resolve().name, "hosted");
+	assert.equal(read().resolve("second").url, first.connection.url);
+	const other = await read().select(fresh.replace("fresh", "third"), signal);
+	const updated = await read().select(
+		addLocal.replace("add local ", "add third "),
+		signal,
+	);
+	read().restore(other.connection, other.deferred, {}).confirm?.();
+	assert.deepEqual(read().resolve("third"), updated.connection);
+	const fourth = await read().select(fresh.replace("fresh", "fourth"), signal);
+	const fifth = await read().select(fresh.replace("fresh", "fifth"), signal);
+	read()
+		.restore(fourth.connection, fourth.deferred, {
+			selection: fifth,
+			model: "fifth",
+		})
+		.confirm?.();
+	assert.equal(read().resolve("fourth").name, "fourth");
+	assert.equal(read().resolve().name, "third");
+	fifth.confirm?.();
+	assert.equal(read().resolve().name, "fifth");
+});
+
+test("retry accepts budget corrections only for the original provider, model, URL and credential", async (t) => {
+	const { read, addLocal, addHosted } = await fixture(t);
+	const original = await read().select(addLocal, signal);
+	const edited = await read().select(
+		addLocal.replace("4096", "8192").replace("512", "768"),
+		signal,
+	);
+	assert.deepEqual(
+		read().restore(original.connection, undefined, {}).connection,
+		edited.connection,
+	);
+	for (const argument of [
+		addHosted.replace("add hosted ", "add local "),
+		addLocal.replace("/v1/", "/other/"),
+		addLocal.replace("local/id", "hosted-id"),
+		`${addLocal} --key-env HOST_TOKEN`,
+	]) {
+		const next = await read().select(argument, signal);
+		assert.deepEqual(
+			read().restore(original.connection, undefined, {
+				model: "local",
+				selection: next,
+			}).connection,
+			original.connection,
+		);
+	}
 });

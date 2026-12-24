@@ -53,6 +53,7 @@ type Activity = {
 type RequestSettings = {
 	model?: string;
 	connection?: Json;
+	deferred?: string;
 	context?: string;
 	expected: Pick<ToolCall, "name" | "arguments">[];
 };
@@ -347,6 +348,8 @@ export function openSession(options: SessionOptions = {}) {
 		check(
 			Array.isArray(settings?.expected) &&
 				(settings.model === undefined || typeof settings.model === "string") &&
+				(settings.deferred === undefined ||
+					typeof settings.deferred === "string") &&
 				(settings.context === undefined ||
 					typeof settings.context === "string"),
 			"Restore the original model settings before continuing.",
@@ -872,14 +875,49 @@ export function openSession(options: SessionOptions = {}) {
 		return read(owner);
 	}
 
+	function canReplacePrompt() {
+		const prior = last();
+		if (!prior || prior.external || !pendingSettings()?.connection)
+			return false;
+		const { runId, status, pending, results, checkpoint } = prior.state;
+		const binding = handoff(runId);
+		return (
+			status === "running" &&
+			!pending.length &&
+			!results.length &&
+			checkpoint === undefined &&
+			binding.source === "session" &&
+			binding.offset === -1 &&
+			!record(runId, 0)
+		);
+	}
+
 	async function start(
 		input: string,
 		owner?: Owner,
 		settings?: RequestSettings,
 		review?: Review,
+		replacePrompt = false,
 	) {
 		const previous = last();
-		if (previous && !finished(previous.state)) {
+		if (replacePrompt) {
+			const message = "Resume or cancel the unfinished request first.";
+			check(
+				previous &&
+					!previous.external &&
+					owner?.store === store &&
+					canReplacePrompt(),
+				message,
+			);
+			const { state } = previous;
+			check(
+				await store.commit(
+					{ ...state, status: "cancelled", revision: state.revision + 1 },
+					state.revision,
+				),
+				message,
+			);
+		} else if (previous && !finished(previous.state)) {
 			const state = await current(owner);
 			check(
 				state && finished(state),
@@ -956,6 +994,7 @@ export function openSession(options: SessionOptions = {}) {
 		recordActivity,
 		lastTurn,
 		pendingSettings,
+		canReplacePrompt,
 		current,
 		start,
 		resume,

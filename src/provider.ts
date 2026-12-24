@@ -238,7 +238,7 @@ async function request(
 			await res.body?.cancel();
 			return;
 		}
-		const payload = await res.json().catch(() => undefined);
+		const payload = await readPayload(res).catch(() => undefined);
 		signal.throwIfAborted();
 		onFailureUsage?.(payload?.usage);
 		throw rejection(payload?.error, res.status);
@@ -255,7 +255,7 @@ export async function checkConnection(
 	protect([current], env);
 	const response = await request(current, credential(current, env), signal);
 	if (!response) return false;
-	const value = await response.json().catch(() => undefined);
+	const value = await readPayload(response).catch(() => undefined);
 	signal.throwIfAborted();
 	const list = z.array(z.object({ id: z.string() })).safeParse(value?.data);
 	if (!list.success) throw new ConnectionError("invalid");
@@ -446,22 +446,6 @@ function prepare(
 	};
 }
 
-export function checkRequest(
-	config: Connection,
-	input: string,
-	tools: Material["tools"],
-	attachment?: string,
-) {
-	const required = prepare(
-		config,
-		{ input, tools, instructions: "", results: [] },
-		undefined,
-		[],
-		attachment,
-	);
-	if (required.remaining < 0) throw new ConnectionError("context");
-}
-
 const piece = z.string().nullish();
 const fragment = z.object({
 	index: count,
@@ -504,11 +488,7 @@ async function* events(body: ReadableStream<Uint8Array>) {
 			const payload = data.join("\n");
 			data = [];
 			if (payload.trim() === "[DONE]") return;
-			try {
-				yield JSON.parse(payload);
-			} catch {
-				throw new ConnectionError("invalid");
-			}
+			yield parsePayload(payload);
 		}
 	}
 	throw new ConnectionError("interrupted");
@@ -517,7 +497,7 @@ async function* events(body: ReadableStream<Uint8Array>) {
 async function* frames(response: Response) {
 	if (!response.body) throw new ConnectionError("interrupted");
 	if (response.headers.get("content-type")?.includes("application/json")) {
-		yield await response.json();
+		yield await readPayload(response);
 	} else yield* events(response.body);
 }
 
@@ -539,29 +519,33 @@ function append(
 	calls.set(index, call);
 }
 
-function parseArguments(raw: string): ToolCall["arguments"] {
+async function readPayload(response: Response) {
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	return parsePayload(decoder.decode(await response.arrayBuffer()));
+}
+
+function parsePayload(raw: string, code: "invalid" | "arguments" = "invalid") {
 	let fields = 0;
-	let value: unknown;
 	try {
-		value = JSON.parse(raw, (_name, part: unknown) => {
+		const value = JSON.parse(raw, (_name, part: unknown) => {
 			if (typeof part === "number" && !Number.isFinite(part))
-				throw new ConnectionError("arguments");
+				throw new ConnectionError(code);
 			if (part && typeof part === "object" && !Array.isArray(part))
 				fields += Object.keys(part).length;
 			return part;
 		});
-	} catch (error) {
-		if (error instanceof ConnectionError) throw error;
-		throw new ConnectionError("arguments");
+		for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"|:/g))
+			if (token === ":") fields--;
+		if (fields !== 0) throw new ConnectionError(code);
+		return value;
+	} catch {
+		throw new ConnectionError(code);
 	}
-	for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"|:/g))
-		if (token === ":") fields--;
-	if (
-		fields !== 0 ||
-		!value ||
-		Array.isArray(value) ||
-		typeof value !== "object"
-	)
+}
+
+function parseArguments(raw: string): ToolCall["arguments"] {
+	const value = parsePayload(raw, "arguments");
+	if (!value || Array.isArray(value) || typeof value !== "object")
 		throw new ConnectionError("arguments");
 	return value as ToolCall["arguments"];
 }
@@ -569,7 +553,7 @@ function parseArguments(raw: string): ToolCall["arguments"] {
 function complete(
 	calls: Map<number, PartialCall>,
 	available: Map<string, string>,
-	turn: Turn,
+	turn: Material,
 	guard: ReturnType<typeof protect>,
 ) {
 	const proposed = Array.from({ length: calls.size }, (_, index) => {
@@ -584,7 +568,7 @@ function complete(
 	return proposed;
 }
 
-export function createProvider(
+export function prepareProvider(
 	selected: Connection,
 	{
 		env = process.env,
@@ -593,16 +577,17 @@ export function createProvider(
 		context: attachment,
 		onUsage,
 	}: ProviderOptions = {},
-): Model {
+) {
 	const current = connection(selected);
 	const key = credential(current, env);
 	guard.inspect([history, attachment]);
 	let past = structuredClone(history);
-	const model: Model = async function* (
-		turn,
-		signal,
-		context,
-	): AsyncGenerator<ModelReply> {
+	async function plan(
+		turn: Material,
+		signal: AbortSignal,
+		context?: ModelContext,
+	) {
+		signal.throwIfAborted();
 		const prepareWith = (messages: ModelMessage[]) =>
 			prepare(current, turn, context, messages, attachment);
 		let prepared = prepareWith(past);
@@ -638,7 +623,23 @@ export function createProvider(
 			guard.inspect(prepared.body);
 			past = kept;
 		}
-		const { body, available, compact } = prepared;
+		return prepared;
+	}
+
+	async function preflight(
+		input: string,
+		tools: Material["tools"],
+		signal: AbortSignal,
+	) {
+		await plan({ input, tools, instructions: "", results: [] }, signal);
+	}
+
+	async function* model(
+		turn: Material,
+		signal: AbortSignal,
+		context?: ModelContext,
+	): AsyncGenerator<ModelReply> {
+		const { body, available, compact } = await plan(turn, signal, context);
 		const purpose = context?.purpose ?? "conversation";
 		const response = await request(current, key, signal, body, (value) => {
 			const stats = reported(value, purpose);
@@ -734,6 +735,13 @@ export function createProvider(
 		if (!compact && progress) yield { kind: "progress", text: progress };
 		signal.throwIfAborted();
 		yield { kind: "candidate", text };
-	};
-	return model;
+	}
+	return { model, preflight };
+}
+
+export function createProvider(
+	selected: Connection,
+	options?: ProviderOptions,
+): Model {
+	return prepareProvider(selected, options).model;
 }

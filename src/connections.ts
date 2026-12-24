@@ -16,7 +16,7 @@ import { createRecoverableDispatcher, type RecoveryOptions } from "./tools.ts";
 import {
 	type Connection,
 	type ProviderOptions,
-	createProvider,
+	prepareProvider,
 	ConnectionError,
 	checkConnection,
 	connection,
@@ -24,7 +24,11 @@ import {
 	protect,
 } from "./provider.ts";
 
-export type Selection = { connection: Connection; confirm?: () => void };
+export type Selection = {
+	connection: Connection;
+	deferred?: string;
+	confirm?: () => void;
+};
 export type ModelOptions = {
 	host?: string;
 	model?: string;
@@ -89,8 +93,12 @@ export function connections({
 	env = process.env,
 } = {}) {
 	const file = join(directory, "models.json");
-	function read(): { selected?: string; profiles: Connection[] } {
-		if (!existsSync(file)) return { profiles: [] };
+	function read(): {
+		selected?: string;
+		profiles: Connection[];
+		revision: string;
+	} {
+		if (!existsSync(file)) return { profiles: [], revision: "" };
 		try {
 			const value = JSON.parse(readFileSync(file, "utf8"));
 			const profiles: Connection[] = value.profiles.map(connection);
@@ -98,23 +106,35 @@ export function connections({
 			if (names.size !== profiles.length || !names.has(value.selected))
 				throw new Error();
 			protect(profiles, env);
-			return { profiles, selected: value.selected };
+			const revision = value.revision ?? "";
+			if (
+				typeof revision !== "string" ||
+				(revision && !/^[a-f0-9-]{36}$/.test(revision))
+			)
+				throw new Error();
+			return { profiles, selected: value.selected, revision };
 		} catch {
 			throw new ConnectionError("storage");
 		}
 	}
 
-	function save(value: Connection) {
+	function save(value: Connection, deferred?: string, preserve = false) {
 		const config = connection(value);
-		const { profiles } = read();
+		const state = read();
+		const { profiles } = state;
+		const newer = deferred !== undefined && state.revision !== deferred;
 		const index = profiles.findIndex((c) => c.name === config.name);
+		if (newer && index >= 0) return;
+		const passive = preserve || newer;
+		const selected = passive && state.selected ? state.selected : config.name;
+		const revision = passive ? state.revision : randomUUID();
 		profiles[index < 0 ? profiles.length : index] = config;
 		const staging = join(directory, randomUUID());
 		try {
 			mkdirSync(directory, { recursive: true, mode: 0o700 });
 			writeFileSync(
 				staging,
-				`${JSON.stringify({ selected: config.name, profiles })}\n`,
+				`${JSON.stringify({ selected, profiles, revision })}\n`,
 				{ flag: "wx", mode: 0o600, flush: true },
 			);
 			renameSync(staging, file);
@@ -131,6 +151,41 @@ export function connections({
 		return saved;
 	}
 
+	function defer(config: Connection, revision: string, preserve = false) {
+		const selection: Selection = { connection: config, deferred: revision };
+		selection.confirm = () => {
+			save(config, revision, preserve);
+			delete selection.deferred;
+			delete selection.confirm;
+		};
+		return selection;
+	}
+
+	function restore(
+		original: Connection,
+		deferred: string | undefined,
+		options: ModelOptions,
+	): Selection {
+		const matches = (other: Connection) =>
+			other.name === original.name &&
+			other.model === original.model &&
+			other.provider === original.provider &&
+			other.url === original.url &&
+			other.keyEnv === original.keyEnv;
+		const choice = options.selection;
+		if (choice?.confirm && matches(choice.connection)) return choice;
+		const { profiles, revision } = read();
+		const updated = profiles.find(matches);
+		if (updated && (deferred === undefined || revision !== deferred))
+			return { connection: updated };
+		if (deferred === undefined) return { connection: original };
+		return defer(
+			original,
+			deferred,
+			!!choice?.confirm || (!!options.model && options.model !== original.name),
+		);
+	}
+
 	async function select(
 		argument: string,
 		signal: AbortSignal,
@@ -139,23 +194,26 @@ export function connections({
 		const config = /^add\s/.test(argument)
 			? parse(argument)
 			: resolve(argument);
-		guard(config);
+		const previous = read();
+		protect([...previous.profiles, config], env);
 		const checked = await checkConnection(config, signal, env);
 		signal.throwIfAborted();
-		const selection: Selection = { connection: config };
-		if (checked) save(config);
-		else
-			selection.confirm = () => {
-				save(config);
-				delete selection.confirm;
-			};
-		return selection;
+		if (!checked) return defer(config, previous.revision);
+		save(config);
+		return { connection: config };
 	}
 
 	function guard(active: Connection) {
 		return protect([...read().profiles, active], env);
 	}
-	return { parse, list: () => read().profiles, resolve, select, guard };
+	return {
+		parse,
+		list: () => read().profiles,
+		resolve,
+		select,
+		guard,
+		restore,
+	};
 }
 
 export function modelAction(
@@ -268,7 +326,7 @@ export function modelDriver(
 	selected: Selection,
 	settings: ProviderOptions = {},
 ) {
-	const model = createProvider(selected.connection, settings);
+	const { model, preflight } = prepareProvider(selected.connection, settings);
 	const driver = createDshEngine(selected.connection);
 	const engine: Engine = async function* (turn, source, signal, session) {
 		let failure: ConnectionError | undefined;
@@ -299,5 +357,5 @@ export function modelDriver(
 		}
 	};
 	engine.validate = driver.validate;
-	return { engine, model };
+	return { engine, model, preflight };
 }
