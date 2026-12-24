@@ -149,12 +149,12 @@ async function advance(
 	try {
 		for await (const event of events(harness, command)) {
 			active = undefined;
-			if (stopping?.revision === event.revision) break;
+			if (stopping?.revision === event.revision) return await stopping.result;
 			await onEvent?.(structuredClone(event));
 			if (event.kind === "candidate") return event;
 			if (event.kind === "cancelled" || event.kind === "suspended")
 				return { ...event, kind: event.kind };
-			if (signal?.aborted) return cancel(harness, event, onEvent);
+			if (signal?.aborted) return await cancel(harness, event, onEvent);
 			if (
 				event.kind === "calls" ||
 				(event.kind === "resumed" && event.pending.length)

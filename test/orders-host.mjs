@@ -9,6 +9,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { createDshEngine } from "@acuo/theseus/dsh";
 import { loadHost, runHost } from "@acuo/theseus/host";
 import { createHost } from "./orders.mjs";
@@ -295,9 +296,60 @@ async function stopDuring(factory, step) {
 		assert.equal(host.journal.load(hold.runId, 0).entries[0].kind, "stored");
 }
 
-for (const factory of [createHost, open])
+async function stopAtProgress(factory, timing) {
+	const stop = new AbortController();
+	const events = [];
+	let delayed = false;
+	let modelSignal;
+	let abortedAtExit;
+	const host = await factory({
+		approve: permit,
+		async *model(_, signal) {
+			modelSignal = signal;
+			try {
+				if (timing === "before progress") stop.abort();
+				yield { kind: "progress", text: "Looking up the order." };
+				yield { kind: "candidate", text: "Late" };
+			} finally {
+				abortedAtExit = signal.aborted;
+			}
+		},
+	});
+	const { load } = host.store;
+	host.store.load = async (runId) => {
+		if (stop.signal.aborted && !delayed) {
+			delayed = true;
+			await setImmediate();
+		}
+		return load(runId);
+	};
+	const result = await runHost(host, read, {
+		signal: stop.signal,
+		onEvent(event) {
+			events.push(event.kind);
+			if (event.kind === "progress") stop.abort();
+		},
+	});
+	assert.ok(delayed);
+	assert.equal(result.kind, "cancelled");
+	assert.equal((await host.store.load(read.runId)).status, "cancelled");
+	assert.equal(abortedAtExit, true, timing);
+	assert.equal(modelSignal.aborted, true, timing);
+	assert.deepEqual(
+		events,
+		timing === "before progress"
+			? ["started", "cancelled"]
+			: ["started", "progress", "cancelled"],
+	);
+	assert.equal(getEventListeners(stop.signal, "abort").length, 0);
+}
+
+for (const factory of [createHost, open]) {
 	for (const step of ["model", "authorize", "execute", "after write"])
 		await stopDuring(factory, step);
+	for (const timing of ["before progress", "during progress"])
+		await stopAtProgress(factory, timing);
+}
 
 for (const engine of [
 	undefined,
