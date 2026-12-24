@@ -1,0 +1,68 @@
+# Connect a model
+
+Start `theseus` and enter `/model` to choose a saved connection. Use `/model add` to set one up. Each connection has a name you choose and a model ID the server recognizes.
+
+## Local server
+
+Run an OpenAI-compatible Chat Completions server. Replace `YOUR_MODEL_ID` and the example address with its model ID and API base URL. Include the API version if your server uses one. Theseus adds `/models` and `/chat/completions`.
+
+```text
+/model add local local YOUR_MODEL_ID --url http://127.0.0.1:8080/v1 --context 8192 --output 1024
+```
+
+If the server requires a bearer token, load it into an environment variable before starting Theseus. Add `--key-env LOCAL_MODEL_KEY` to the command if that's the variable you used. Keep credentials out of the URL, command line and conversation.
+
+## Hosted model
+
+Use an account with access to a model that supports [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/). Set `OPENAI_API_KEY` in the environment where you start Theseus. For example, Bash and Zsh can read a key without displaying it or including it in shell history.
+
+```sh
+read -rs OPENAI_API_KEY
+export OPENAI_API_KEY
+theseus
+```
+
+Enter the key when `read` waits for input. In Theseus, substitute your account's model ID and its supported budgets.
+
+```text
+/model add hosted openai YOUR_MODEL_ID --context 8192 --output 1024
+```
+
+The hosted route uses `https://api.openai.com/v1`. To select another compatible hosted endpoint, supply its HTTPS base URL with `--url` and explicitly name the credential variable with `--key-env`. Theseus saves the variable name in `~/.theseus/models.json`. Keep it available each time you launch the client. Hosted requests can incur charges.
+
+## Choose a connection
+
+A successful setup selects the connection. To change its settings, repeat the add command with the same name. Theseus checks the server's model list before saving. If a local server doesn't implement model listing, the new settings are saved after the first successful reply. A failed setup leaves the previously saved selection intact.
+
+Use `/model local` or `/model hosted` to switch in a conversation. The next request includes the conversation history. Start a new conversation with `/new` before switching if you want to keep earlier messages off the new endpoint. An unfinished request keeps its original connection. A failed local request stays local.
+
+From a shell, select a saved name for one request.
+
+```sh
+theseus run --model local "What is 12 times 8?"
+theseus run --model hosted "What is 12 times 8?"
+```
+
+With an explicit `--host`, choose a model that host supports. A model change preserves the host's tools and permissions.
+
+## Check a connection
+
+1. In a fresh conversation, ask the model to remember a short public phrase. Switch connections, ask it to repeat the phrase and check the reply. Try the same saved names with `theseus run --model` after restarting.
+2. To check [function calling](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat), choose a read the host offers. Ask for a value you can verify independently. Compare the answer with the source. Decline a request that needs permission and check that the service didn't execute it.
+3. Ask for a long reply and press Ctrl+C during generation. The draft should stay unfinished. Check that the server observed the interruption.
+
+The default context window is 8,192 tokens with 1,024 reserved for output. Set `--context` to the model's window and `--output` to a smaller positive token budget. Summaries can't invoke tools. Usage comes from the server when it supplies counts.
+
+| If this happens | What to check |
+| --- | --- |
+| The server can't be reached | Check the base URL, server process and network connection. Supply the final address directly. Theseus doesn't follow redirects. |
+| Credentials are rejected | Make sure the named variable exists in the launching shell and the account can use that model. |
+| A model isn't found | Check the exact ID and the API base URL. A saved name such as `local` can differ from the model ID. |
+| The model can't call a tool | Check that the model and server support streamed function calls and that the host offers the tool. |
+| Tool arguments are invalid | Check the tool's input requirements before asking the model to try again. |
+| A reply reaches the token limit | Increase the output budget within the context window or ask for a shorter reply. |
+| A stream ends early | Check the connection. Check any completed actions before retrying an interrupted request. |
+
+## Test without an account
+
+From the repository, use `mise exec -- node --test test/provider.test.ts test/connections.test.ts`. The tests use temporary settings, synthetic credentials and HTTP servers on the loopback interface for both routes. They check split text and arguments, verified reads, denial, summaries, usage, selection, cancellation and errors. A pass verifies the local fixtures. Run the connection checks above separately if you want to test a live service.

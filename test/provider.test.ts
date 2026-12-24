@@ -1,0 +1,698 @@
+import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { createModelHost, modelDriver } from "../src/connections.ts";
+import { runHost } from "../src/host.ts";
+import type { ToolResult } from "../src/index.ts";
+import type { RecoveryRecord } from "../src/tools.ts";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import { type TestContext, test } from "node:test";
+import {
+	createHarness,
+	type ModelContext,
+	type RunState,
+	type Turn,
+} from "../src/index.ts";
+import {
+	ConnectionError,
+	createProvider,
+	type Usage,
+} from "../src/provider.ts";
+
+async function collect<T>(stream: AsyncIterable<T>) {
+	const output: T[] = [];
+	for await (const value of stream) output.push(value);
+	return output;
+}
+
+const turn: Turn = {
+	version: 1,
+	runId: "order",
+	instructions: "Use the order record.",
+	input: "When does it ship?",
+	results: [],
+	tools: [
+		{
+			name: "shippingDate",
+			description: "Check the ship date.",
+			schema: {
+				type: "object",
+				properties: { order: { type: "integer" } },
+				required: ["order"],
+			},
+		},
+	],
+};
+
+const budget = { contextTokens: 8192, outputTokens: 1024 };
+const env = { MOCK_KEY: "test-value-only" };
+const call = { id: "read1", name: "shippingDate", arguments: { order: 218 } };
+const secret = "test-value-only";
+const signal = new AbortController().signal;
+
+async function endpoint(
+	t: TestContext,
+	respond: (res: ServerResponse, index: number) => void,
+) {
+	const requests: {
+		path?: string;
+		auth?: string;
+		body: Record<string, unknown>;
+	}[] = [];
+	const server = createServer(async (req, res) => {
+		let body = "";
+		req.setEncoding("utf8");
+		for await (const data of req) body += data;
+		requests.push({
+			path: req.url,
+			auth: req.headers.authorization,
+			body: body ? JSON.parse(body) : {},
+		});
+		respond(res, requests.length - 1);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	t.after(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const addr = server.address();
+	assert.ok(addr && typeof addr !== "string");
+	const url = `http://127.0.0.1:${addr.port}/v1`;
+	return {
+		requests,
+		server,
+		local: {
+			name: "local",
+			provider: "local" as const,
+			model: "custom/name",
+			url,
+			...budget,
+		},
+		hosted: {
+			name: "hosted",
+			provider: "openai" as const,
+			model: "chosen-model",
+			url,
+			keyEnv: "MOCK_KEY",
+			...budget,
+		},
+	};
+}
+
+function sse(res: ServerResponse, ...messages: unknown[]) {
+	res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+	res.write(": hello\r\n\r\n");
+	for (const message of messages) {
+		const event = Buffer.from(
+			"data: " +
+				(typeof message === "string" ? message : JSON.stringify(message)) +
+				"\r\n\r\n",
+		);
+		for (let i = 0; i < event.length; i += 3)
+			res.write(event.subarray(i, i + 3));
+	}
+}
+
+function chunk(delta: unknown, finish_reason: string | null = null) {
+	return { choices: [{ index: 0, delta, finish_reason }] };
+}
+
+const start = chunk({
+	tool_calls: [
+		{
+			index: 0,
+			type: "function",
+			id: "read1",
+			function: { name: call.name, arguments: '{"or' },
+		},
+	],
+});
+const end = chunk(
+	{
+		tool_calls: [
+			{
+				index: 0,
+				id: null,
+				type: null,
+				function: { name: null, arguments: 'der": 218}' },
+			},
+		],
+	},
+	"tool_calls",
+);
+const stats = {
+	choices: [],
+	usage: {
+		prompt_tokens: 54,
+		completion_tokens: 8,
+		total_tokens: 62,
+		prompt_tokens_details: { cached_tokens: 0 },
+	},
+};
+const answer = {
+	choices: [
+		{
+			index: 0,
+			message: { role: "assistant", content: "May 12" },
+			finish_reason: "stop",
+		},
+	],
+};
+
+for (const route of ["local", "hosted"] as const) {
+	test(
+		route +
+			" streams split calls and UTF-8, reports usage and replays the verified result in order",
+		async (t) => {
+			const fixture = await endpoint(t, (res, i) => {
+				if (!i) sse(res, start, end, stats, "[DONE]");
+				else
+					sse(
+						res,
+						chunk({ role: "assistant", reasoning_content: "private" }),
+						chunk({ content: "May " }),
+						chunk({ content: "12 🔎" }, "stop"),
+						"[DONE]",
+					);
+				res.end();
+			});
+			const usage: Usage[] = [];
+			const model = createProvider(fixture[route], {
+				env,
+				history: [
+					{ role: "user", content: "Order 218" },
+					{
+						role: "assistant",
+						content: "What about it?",
+						reasoning: "private",
+					},
+				],
+				context: "Piped details",
+				onUsage: (u) => usage.push(u),
+			});
+			const proposal = await collect(model(turn, signal));
+			assert.deepEqual(proposal, [{ kind: "calls", calls: [call] }]);
+			assert.deepEqual(usage, [
+				{
+					purpose: "conversation",
+					inputTokens: 54,
+					outputTokens: 8,
+					totalTokens: 62,
+					cachedTokens: 0,
+				},
+			]);
+			const results = [
+				{
+					runId: turn.runId,
+					call,
+					outcome: { kind: "value" as const, value: "May 12" },
+				},
+			];
+			const output = await collect(model({ ...turn, results }, signal));
+			assert.deepEqual(output, [
+				{ kind: "progress", text: "May " },
+				{ kind: "progress", text: "12 🔎" },
+				{ kind: "candidate", text: "May 12 🔎" },
+			]);
+			assert.equal(usage.length, 1);
+			assert.equal(fixture.requests.length, 2);
+			const [first, second] = fixture.requests;
+			assert.equal(
+				first.auth,
+				route === "local" ? undefined : `Bearer ${secret}`,
+			);
+			assert.equal(first.path, "/v1/chat/completions");
+			assert.equal(first.body.model, fixture[route].model);
+			assert.deepEqual(first.body.tools, [
+				{
+					type: "function",
+					function: {
+						name: call.name,
+						description: turn.tools[0].description,
+						parameters: turn.tools[0].schema,
+					},
+				},
+			]);
+			assert.equal(first.body.tool_choice, "auto");
+			assert.equal(first.body.stream, true);
+			assert.equal(
+				first.body[route === "local" ? "max_tokens" : "max_completion_tokens"],
+				1024,
+			);
+			assert.deepEqual(first.body.stream_options, { include_usage: true });
+			assert.deepEqual(second.body.messages, [
+				{ role: "system", content: turn.instructions },
+				{ role: "user", content: "Order 218" },
+				{ role: "assistant", content: "What about it?" },
+				{ role: "user", content: "Piped details" },
+				{ role: "user", content: turn.input },
+				{
+					role: "assistant",
+					content: null,
+					tool_calls: [
+						{
+							id: call.id,
+							type: "function",
+							function: {
+								name: call.name,
+								arguments: JSON.stringify(call.arguments),
+							},
+						},
+					],
+				},
+				{ role: "tool", tool_call_id: call.id, content: "May 12" },
+			]);
+			assert.doesNotMatch(
+				JSON.stringify([second.body, output, usage]),
+				/private|test-value-only/,
+			);
+		},
+	);
+}
+
+test("summary uses the supplied context without tools or visible partial text", async (t) => {
+	const fixture = await endpoint(t, (res, i) => {
+		if (!i) sse(res, chunk({ content: "Summary" }, "stop"), stats, "[DONE]");
+		else sse(res, start, end, "[DONE]");
+		res.end();
+	});
+	const usage: Usage[] = [];
+	const model = createProvider(fixture.hosted, {
+		env,
+		onUsage: (u) => usage.push(u),
+	});
+	const context: ModelContext = {
+		...budget,
+		outputTokens: 256,
+		toolChoice: "none",
+		purpose: "compaction",
+		messages: [
+			{ role: "user", content: "Read an order" },
+			{ role: "assistant", content: "", calls: [call] },
+			{ role: "tool", callId: call.id, content: "Permission denied" },
+			{ role: "user", content: "Summarize." },
+		],
+	};
+	assert.deepEqual(await collect(model(turn, signal, context)), [
+		{ kind: "candidate", text: "Summary" },
+	]);
+	assert.equal(usage[0].purpose, "compaction");
+	const { body } = fixture.requests[0];
+	assert.equal(body.tools, undefined);
+	assert.equal(body.tool_choice, undefined);
+	assert.equal(body.max_completion_tokens, 256);
+	assert.deepEqual((body.messages as unknown[]).slice(2), [
+		{ role: "tool", tool_call_id: call.id, content: "Permission denied" },
+		{ role: "user", content: "Summarize." },
+	]);
+	await assert.rejects(collect(model(turn, signal, context)), {
+		code: "tools",
+	});
+});
+
+test("a plain JSON reply and verified denial retain their meaning without inventing usage", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify(answer));
+	});
+	const model = createProvider(fixture.local, { onUsage: () => assert.fail() });
+	const result = await collect(
+		model(
+			{
+				...turn,
+				results: [
+					{
+						runId: turn.runId,
+						call,
+						outcome: { kind: "denied", reason: "Permission denied" },
+					},
+				],
+			},
+			signal,
+		),
+	);
+	assert.deepEqual(result, [{ kind: "candidate", text: "May 12" }]);
+	const messages = fixture.requests[0].body.messages as { content: string }[];
+	assert.match(messages.at(-1)?.content ?? "", /denied/);
+});
+
+test("bad responses never become finished answers or pending calls", async (t) => {
+	const failures: [string, (res: ServerResponse) => void][] = [
+		["credentials", (res) => res.writeHead(401).write(secret)],
+		["model", (res) => res.writeHead(404).write(secret)],
+		[
+			"tools",
+			(res) =>
+				res
+					.writeHead(400)
+					.write(
+						JSON.stringify({ error: { param: "tools", message: secret } }),
+					),
+		],
+		[
+			"tools",
+			(res) =>
+				sse(
+					res,
+					chunk(
+						{
+							tool_calls: [
+								{
+									index: 0,
+									id: "bad",
+									type: "function",
+									function: { name: "remove", arguments: "{}" },
+								},
+							],
+						},
+						"tool_calls",
+					),
+					"[DONE]",
+				),
+		],
+		["arguments", (res) => sse(res, start, chunk({}, "tool_calls"), "[DONE]")],
+		[
+			"arguments",
+			(res) =>
+				sse(
+					res,
+					start,
+					chunk(
+						{
+							tool_calls: [
+								{ index: 0, function: { arguments: 'der":218}' } },
+								{
+									index: 1,
+									id: "other",
+									type: "function",
+									function: { name: call.name, arguments: "[]" },
+								},
+							],
+						},
+						"tool_calls",
+					),
+					"[DONE]",
+				),
+		],
+		[
+			"truncated",
+			(res) => sse(res, chunk({ content: "Partial" }, "length"), "[DONE]"),
+		],
+		["interrupted", (res) => sse(res, start, end)],
+		["interrupted", (res) => sse(res, chunk({ content: "Partial" }), "[DONE]")],
+		["interrupted", (res) => sse(res, chunk({ content: "Partial" }, "stop"))],
+		["invalid", (res) => sse(res, "{", "[DONE]")],
+		[
+			"private",
+			(res) =>
+				sse(
+					res,
+					chunk({ content: "test-value" }),
+					chunk({ content: "-only" }, "stop"),
+					"[DONE]",
+				),
+		],
+	];
+	const fixture = await endpoint(t, (res, i) => {
+		failures[i][1](res);
+		res.end();
+	});
+	for (const [code] of failures) {
+		let state: RunState | undefined;
+		const events: unknown[] = [];
+		const harness = createHarness({
+			model: createProvider(fixture.hosted, { env }),
+			store: {
+				load: () => state,
+				commit(next) {
+					state = next;
+					return true;
+				},
+			},
+			verifyResult: () => assert.fail(),
+		});
+		await assert.rejects(
+			async () => {
+				for await (const event of harness.run({ ...turn, kind: "start" }))
+					events.push(event);
+			},
+			(e: unknown) => {
+				assert.ok(e instanceof ConnectionError);
+				assert.equal(e.code, code);
+				assert.ok(!e.message.includes(secret));
+				return true;
+			},
+		);
+		assert.equal(state?.status, "running");
+		assert.equal(state?.candidate, undefined);
+		assert.deepEqual(state?.pending, []);
+		assert.doesNotMatch(JSON.stringify(events), /test-value|private/);
+	}
+	assert.equal(fixture.requests.length, failures.length);
+});
+
+test("Stop reaches the active request and a new unreachable request cannot fall back", async (t) => {
+	const stopped = Promise.withResolvers<void>();
+	const fixture = await endpoint(t, (res) => {
+		res.once("close", () => stopped.resolve());
+		sse(res, chunk({ content: "Some progress" }));
+	});
+	const stop = new AbortController();
+	const model = createProvider(fixture.local);
+	const stream = model(turn, stop.signal)[Symbol.asyncIterator]();
+	assert.deepEqual((await stream.next()).value, {
+		kind: "progress",
+		text: "Some progress",
+	});
+	stop.abort();
+	await assert.rejects(stream.next(), { name: "AbortError" });
+	await stopped.promise;
+	fixture.server.closeAllConnections();
+	fixture.server.close();
+	await assert.rejects(collect(model(turn, signal)), {
+		code: "unreachable",
+	});
+	assert.equal(fixture.requests.length, 1);
+});
+
+for (const route of ["local", "hosted"] as const) {
+	test(`${route} returns only a verified order read and preserves a denial`, async (t) => {
+		const fixture = await endpoint(t, (res, i) => {
+			if (i % 2 === 0) sse(res, start, end, "[DONE]");
+			else
+				sse(
+					res,
+					chunk(
+						{
+							content: i === 1 ? "Ships May 12." : "I couldn't read the order.",
+						},
+						"stop",
+					),
+					"[DONE]",
+				);
+			res.end();
+		});
+		const { model, engine } = modelDriver(
+			{ connection: fixture[route] },
+			{ env },
+		);
+		let attempts = 0;
+		for (const permitted of [true, false]) {
+			let saved: RunState | undefined;
+			let record: RecoveryRecord | undefined;
+			let receipt: ToolResult | undefined;
+			const host = createModelHost(
+				{
+					engine,
+					store: {
+						load: () => saved,
+						commit(state, previous) {
+							if ((saved?.revision ?? 0) !== previous) return false;
+							saved = structuredClone(state);
+							return true;
+						},
+					},
+					journal: {
+						load: () => structuredClone(record),
+						commit(next, previous) {
+							if ((record?.revision ?? 0) !== previous) return false;
+							record = structuredClone(next);
+							return true;
+						},
+					},
+					handlers: () => handlers,
+					read: () => receipt,
+					verifyResult: (result) => isDeepStrictEqual(result, receipt),
+				},
+				model,
+			);
+			const handlers = [
+				{
+					tool: turn.tools[0],
+					authorize(request: Pick<ToolResult, "call" | "runId">) {
+						if (permitted) return signal;
+						receipt = {
+							...request,
+							outcome: { kind: "denied", reason: "Permission denied" },
+						};
+						return false as const;
+					},
+					execute(request: Pick<ToolResult, "call" | "runId">) {
+						attempts++;
+						receipt = {
+							...request,
+							outcome: { kind: "value", value: "May 12" },
+						};
+						return receipt;
+					},
+				},
+			];
+			const response = await runHost(host, {
+				kind: "start",
+				runId: turn.runId,
+				input: turn.input,
+			});
+			assert.equal(response.kind, "candidate");
+			assert.equal(
+				response.text,
+				permitted ? "Ships May 12." : "I couldn't read the order.",
+			);
+			assert.equal(attempts, 1);
+			assert.deepEqual(saved?.results, [receipt]);
+			const messages = fixture.requests.at(-1)?.body.messages as {
+				role: string;
+				content: string;
+			}[];
+			assert.match(
+				messages.find((m) => m.role === "tool")?.content ?? "",
+				permitted ? /May 12/ : /denied/,
+			);
+		}
+	});
+}
+
+test("the CLI engine preserves a provider failure and doesn't retry the request", async (t) => {
+	const fixture = await endpoint(t, (res) => res.writeHead(401).end(secret));
+	let saved: RunState | undefined;
+	const harness = createHarness({
+		...modelDriver(
+			{ connection: fixture.hosted, confirm: () => assert.fail() },
+			{ env },
+		),
+		store: {
+			load: () => saved,
+			commit(state) {
+				saved = state;
+				return true;
+			},
+		},
+		verifyResult: () => false,
+	});
+	await assert.rejects(collect(harness.run({ ...turn, kind: "start" })), {
+		code: "credentials",
+	});
+	assert.equal(fixture.requests.length, 1);
+	assert.equal(saved?.status, "running");
+	assert.doesNotMatch(JSON.stringify(saved), /test-value-only/);
+});
+
+test("ambiguous argument objects never reach a tool", async (t) => {
+	const tails = [
+		'der":219,"order":218}',
+		'der": {"id": 2, "id": 3}}',
+		'der":1e10000}',
+	];
+	const fixture = await endpoint(t, (res, index) => {
+		sse(
+			res,
+			start,
+			chunk(
+				{ tool_calls: [{ index: 0, function: { arguments: tails[index] } }] },
+				"tool_calls",
+			),
+			"[DONE]",
+		);
+		res.end();
+	});
+	for (const _ of tails) {
+		await assert.rejects(collect(createProvider(fixture.local)(turn, signal)), {
+			code: "arguments",
+		});
+	}
+});
+
+test("cost and partial token counts survive interruption without revealing raw diagnostics", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		sse(res, chunk({ content: "Draft" }), {
+			choices: [],
+			usage: { prompt_tokens: 8, cost: 0, private: secret },
+		});
+		res.end();
+	});
+	const usage: Usage[] = [];
+	const model = createProvider(fixture.hosted, {
+		env,
+		onUsage: (u) => usage.push(u),
+	});
+	await assert.rejects(collect(model(turn, signal)), { code: "interrupted" });
+	assert.deepEqual(usage, [
+		{ purpose: "conversation", inputTokens: 8, cost: 0 },
+	]);
+});
+
+test("a qualified name maps back to the original tool even when another tool uses its alias", async (t) => {
+	const tools = [
+		{ ...turn.tools[0], name: "orders/shippingDate" },
+		{ ...turn.tools[0], name: "tool_1" },
+	];
+	const fixture = await endpoint(t, (res) => {
+		sse(
+			res,
+			chunk(
+				{
+					tool_calls: [
+						{
+							index: 1,
+							id: "second",
+							function: { name: "tool_1", arguments: '{"value": "key:colon"}' },
+						},
+						{
+							index: 0,
+							id: "first",
+							function: { name: "tool_2", arguments: '{"order":218}' },
+						},
+					],
+				},
+				"tool_calls",
+			),
+			"[DONE]",
+		);
+		res.end();
+	});
+	const [reply] = await collect(
+		createProvider(fixture.local)({ ...turn, tools }, signal),
+	);
+	assert.equal(reply.kind, "calls");
+	assert.deepEqual(
+		reply.calls.map((c) => c.name),
+		tools.map((tool) => tool.name),
+	);
+});
+
+test("the count reported by a rejected request is attributed to the failure", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		res.writeHead(400).end(
+			JSON.stringify({
+				error: { message: "This model does not support tools." },
+				usage: { prompt_tokens: 10 },
+			}),
+		);
+	});
+	const usage: Usage[] = [];
+	const model = createProvider(fixture.local, {
+		onUsage: (u) => usage.push(u),
+	});
+	await assert.rejects(collect(model(turn, signal)), { code: "tools" });
+	assert.deepEqual(usage, [{ purpose: "conversation", inputTokens: 10 }]);
+});
