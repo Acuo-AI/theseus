@@ -30,6 +30,10 @@ function orders(t: TestContext) {
 	const grant = new AbortController();
 	const receipts: ToolResult[] = [];
 	const prompts: string[] = [];
+	const delegated = new WeakMap<
+		ToolRequest,
+		(signal: AbortSignal) => ReturnType<ApproveTool>
+	>();
 	const attempts: number[] = [];
 	const decisions: boolean[] = [];
 	const name = "hold";
@@ -110,6 +114,7 @@ function orders(t: TestContext) {
 			tools: () => tools,
 			settings: createToolSettings(scope),
 			approve,
+			prompts: delegated,
 		});
 	const host = (approve?: ApproveTool, recoverable = true) => {
 		const options = access(approve);
@@ -151,6 +156,7 @@ function orders(t: TestContext) {
 		hold,
 		tools,
 		prompts,
+		delegated,
 		attempts,
 		decisions,
 		receipts,
@@ -526,6 +532,38 @@ test("a grant applies only to the unchanged request in this run", async (t) => {
 		);
 		assert.equal(reply?.outcome.kind, "denied");
 	}
+	assert.deepEqual(f.attempts, []);
+});
+
+test("a forwarded prompt is scoped to one authorization and its reviewed target", async (t) => {
+	const f = orders(t);
+	const request = { runId: f.start.runId, call: f.call };
+	const signal = new AbortController().signal;
+	let target = 218;
+	let change = "none";
+	f.hold.describe = () => `Hold order ${target}?`;
+	f.hold.handler.authorize = async (operation, active) => {
+		const ask = f.delegated.get(operation);
+		assert.ok(ask);
+		await ask(active);
+		if (change === "target") target = 219;
+		if (change === "arguments") operation.call.arguments.order = 219;
+		return f.grant.signal;
+	};
+	const [handler] = f.access().handlers();
+	f.decisions.push(true, true, true);
+	assert.ok(await handler.authorize(request, signal));
+	assert.equal(f.delegated.has(request), false);
+	change = "target";
+	assert.equal(await handler.authorize(request, signal), false);
+	target = 218;
+	change = "arguments";
+	assert.equal(await handler.authorize(request, signal), false);
+	request.call.arguments.order = 218;
+	assert.equal(f.delegated.has(request), false);
+	assert.deepEqual(f.prompts, Array(3).fill("Hold order 218?"));
+	const reply = await handler.execute(request, { signal, progress() {} });
+	assert.equal(reply?.outcome.kind, "denied");
 	assert.deepEqual(f.attempts, []);
 });
 

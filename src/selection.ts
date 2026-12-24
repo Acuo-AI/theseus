@@ -71,20 +71,22 @@ function sameRequest(a: ToolCall, b: ToolCall) {
 function delegate(
 	turn: Turn,
 	{ tool, argument }: Extract<Selection, { kind: "background" }>,
+	originalTools: readonly Tool[],
 ): ModelReply {
 	const call = {
 		id: randomUUID(),
 		name: tool.name,
 		arguments: { [argument]: turn.input },
 	};
-	const available = turn.tools.some((entry) => isDeepStrictEqual(entry, tool));
 	const result = turn.results.find((result) => sameRequest(result.call, call));
-	if (!result && available && validateBatch(turn, [call]))
+	const tools = result ? originalTools : turn.tools;
+	const matches = tools.some((entry) => isDeepStrictEqual(entry, tool));
+	if (!result && matches && validateBatch(turn, [call]))
 		return { kind: "calls", calls: [call] };
 	return {
 		kind: "candidate",
 		text:
-			available && result?.outcome.kind === "effect"
+			matches && result?.outcome.kind === "effect"
 				? "I submitted the request for background research."
 				: "I couldn’t start background research.",
 	};
@@ -481,6 +483,7 @@ function modelInput(
 
 async function selectedModel(
 	turn: Turn,
+	originalTools: readonly Tool[],
 	model: Model,
 	choose: Choose,
 	signal: AbortSignal,
@@ -517,7 +520,7 @@ async function selectedModel(
 			return;
 		}
 		if (options.kind === "background") {
-			yield delegate(turn, options);
+			yield delegate(turn, options, originalTools);
 			return;
 		}
 		let next = prepared;
@@ -572,7 +575,14 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			repeated: [],
 			grants: [],
 		};
-		const next = await selectedModel(turn, model, choose, signal, plan);
+		const next = await selectedModel(
+			turn,
+			original.tools,
+			model,
+			choose,
+			signal,
+			plan,
+		);
 		for (;;) {
 			let saved: Json | undefined;
 			const inner: EngineSession = {

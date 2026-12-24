@@ -27,9 +27,13 @@ import type { ManagedTool, ToolChoice } from "./permissions.js";
 export type { ManagedTool, ToolChoice } from "./permissions.js";
 
 export interface HostOptions {
-	manageTools?(
-		tools: () => readonly ManagedTool[],
-	): Omit<RecoveryOptions, "store" | "journal"> & { inventory(): ToolChoice[] };
+	manageTools?(tools: () => readonly ManagedTool[]): Omit<
+		RecoveryOptions,
+		"store" | "journal"
+	> & {
+		inventory(): ToolChoice[];
+		approve?: HostOptions["approve"];
+	};
 	approve(
 		request: ToolRequest,
 		signal: AbortSignal,

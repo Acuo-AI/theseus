@@ -178,7 +178,7 @@ async function* scripted({ input, results, tools }) {
 export function createHost({
 	approve,
 	manageTools,
-	holdAccess = () => "ask",
+	holdAccess,
 	orders,
 	sessionId,
 	model,
@@ -200,6 +200,13 @@ export function createHost({
 	const { read } = orders;
 	const lifetime = new AbortController();
 	const verifyResult = (result) => isDeepStrictEqual(read(result), result);
+	function access(request) {
+		if (orders.grant.signal.aborted) return "denied";
+		if (holdAccess) return holdAccess(request);
+		return request && ownerApproval ? "allowed" : "ask";
+	}
+	const denied = (request) =>
+		access() === "denied" || access(request) === "denied";
 	const schema = {
 		type: "object",
 		properties: { order: { type: "integer", const: 218 } },
@@ -220,10 +227,12 @@ export function createHost({
 			tool: { name: "hold", description: "Put the order on hold.", schema },
 			async authorize(request, signal) {
 				const grant = orders.grant.signal;
-				if (grant.aborted) return orders.deny(request);
-				if (managed) return grant;
-				const decision = await approve(request, signal);
-				if (grant.aborted || decision === false) return orders.deny(request);
+				if (denied(request)) return orders.deny(request);
+				if (!ownerApproval && managed) return grant;
+				const decision = ownerApproval
+					? await ownerApproval(request, signal)
+					: access(request) === "allowed" || undefined;
+				if (denied(request) || decision === false) return orders.deny(request);
 				if (decision !== true) return;
 				grant.addEventListener("abort", () => orders.deny(request), {
 					once: true,
@@ -231,7 +240,11 @@ export function createHost({
 				});
 				return grant;
 			},
-			execute: (request, { signal }) => orders.execute(request, signal),
+			execute(request, { signal }) {
+				if (!denied(request)) return orders.execute(request, signal);
+				orders.deny(request);
+				return read(request);
+			},
 		},
 	];
 	const tools = handlers.map((handler) => {
@@ -239,12 +252,7 @@ export function createHost({
 		return {
 			handler,
 			title: hold ? "Hold an order" : "Check the ship date",
-			access: (request) =>
-				!hold
-					? "allowed"
-					: orders.grant.signal.aborted
-						? "denied"
-						: holdAccess(request),
+			access: hold ? access : () => "allowed",
 			describe: ({ call }) =>
 				`${handler.tool.description}\norder ${call.arguments.order}`,
 			read,
@@ -253,6 +261,7 @@ export function createHost({
 		};
 	});
 	const managed = manageTools?.(() => tools);
+	const ownerApproval = approve === managed?.approve ? undefined : approve;
 	const options = managed ?? {
 		handlers: () => handlers,
 		verifyResult,

@@ -42,6 +42,10 @@ interface ToolPolicy {
 	tools(): readonly ManagedTool[];
 	settings: ToolSettings;
 	approve?: ApproveTool;
+	prompts?: WeakMap<
+		ToolRequest,
+		(signal: AbortSignal) => ReturnType<ApproveTool>
+	>;
 }
 
 interface Options extends ToolPolicy {
@@ -68,7 +72,12 @@ export function createToolAccess({ store, journal, ...policy }: Options) {
 	return { store, journal, ...createToolPolicy(policy) };
 }
 
-export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
+export function createToolPolicy({
+	tools,
+	settings,
+	approve,
+	prompts,
+}: ToolPolicy) {
 	const adapters = new WeakMap<ManagedTool, ReturnType<typeof bind>>();
 	const owners = new Map<
 		string,
@@ -144,6 +153,7 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 				return handler.tool;
 			},
 			async authorize(request, signal) {
+				approved.delete(request);
 				if (notify) denials.set(request, notify.bind(tool));
 				const { name } = request.call;
 				const saved = settings.read(name);
@@ -161,12 +171,29 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 					return false;
 				const definition = structuredClone(handler.tool);
 				const operation = structuredClone(request);
-				const grant = await handler.authorize(request, signal);
+				let reviewed: string | undefined;
+				let answer: Promise<boolean | undefined> | undefined;
+				prompts?.set(request, (active) => {
+					if (answer) return answer;
+					reviewed = tool.describe(request);
+					answer = Promise.resolve(
+						reviewed?.trim() && approve
+							? approve(request, active, reviewed)
+							: undefined,
+					);
+					return answer;
+				});
+				let grant: AbortSignal | false | undefined;
+				try {
+					grant = await handler.authorize(request, signal);
+				} finally {
+					prompts?.delete(request);
+				}
 				if (grant === undefined) return;
 				if (!(grant instanceof AbortSignal)) return false;
 				const active = AbortSignal.any([signal, grant]);
 				if (active.aborted) return false;
-				const target = tool.describe(request);
+				const target = answer ? reviewed : tool.describe(request);
 				const valid = () =>
 					!active.aborted &&
 					current() &&
@@ -178,12 +205,12 @@ export function createToolPolicy({ tools, settings, approve }: ToolPolicy) {
 					permitted() === decision &&
 					target === tool.describe(request);
 				if (!valid()) return false;
-				if (decision === "ask") {
+				if (decision === "ask" || answer) {
 					if (!target?.trim() || !approve) return;
-					const answer = await approve(request, active, target);
-					if (answer === false) settings.deny(request);
+					const allowed = await (answer ?? approve(request, active, target));
+					if (allowed === false) settings.deny(request);
 					if (!valid()) return false;
-					if (answer !== true) return;
+					if (allowed !== true) return;
 				}
 				approved.set(request, valid);
 				return active;

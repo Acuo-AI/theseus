@@ -153,17 +153,26 @@ export async function clientHost(
 	}
 	let host: Host;
 	try {
+		const prompts = new WeakMap<
+			ToolRequest,
+			(signal: AbortSignal) => ReturnType<Decision>
+		>();
+		function prompt(request: ToolRequest, signal: AbortSignal) {
+			const ask = prompts.get(request);
+			return ask ? ask(signal) : approve(request, signal);
+		}
 		host = await loadHost(options.host, {
 			sessionId: session.id,
 			history,
-			approve: (request, signal) => approve(request, signal),
+			approve: prompt,
 			manageTools(tools) {
 				managed = createToolPolicy({
 					tools,
 					settings: createToolSettings(scope(options)),
 					approve,
+					prompts,
 				});
-				return managed;
+				return { ...managed, approve: prompt };
 			},
 			context,
 			modelName: options.model,

@@ -215,6 +215,71 @@ test("a hidden read stays verifiable across a selection checkpoint", async () =>
 	assert.deepEqual(f.state().results, [denial]);
 });
 
+test("hiding a background tool preserves its verified handoff but prevents another", async () => {
+	const tool = {
+		name: "research",
+		description: "Start background research.",
+		schema: { type: "object" },
+	};
+	const request = { ...start, tools: [tool], input: "Compare two telescopes." };
+	const success = "I submitted the request for background research.";
+	const failure = "I couldn’t start background research.";
+	for (const mode of ["hidden", "completed", "replaced"]) {
+		const f = fixture();
+		let visible = mode !== "hidden";
+		let selected = tool;
+		let accepted: ToolResult | undefined;
+		const run = (command: Command) =>
+			read(
+				createHarness(
+					selectTools(
+						{
+							store: f.store,
+							model: () => assert.fail(),
+							verifyResult(result) {
+								assert.deepEqual(result, accepted);
+								return true;
+							},
+						},
+						({ tools }) => {
+							assert.deepEqual(tools, visible ? [tool] : []);
+							return { kind: "background", tool: selected, argument: "task" };
+						},
+					),
+				).run(command, () => new Set(visible ? [tool.name] : [])),
+			);
+		const first = (await run(request)).at(-1);
+		if (!visible) {
+			assert.equal(first?.kind, "candidate");
+			assert.equal(first.text, failure);
+			assert.deepEqual(f.state().results, []);
+			continue;
+		}
+		assert.equal(first?.kind, "calls");
+		const [call] = first.calls;
+		assert.deepEqual(call.arguments, { task: request.input });
+		accepted = {
+			runId: header.runId,
+			call,
+			outcome: { kind: "effect", receipt: { submitted: true } },
+		};
+		visible = false;
+		if (mode === "replaced") selected = { ...tool, description: "Other job." };
+		const events = await run({
+			...header,
+			kind: "results",
+			revision: first.revision,
+			results: [accepted],
+		});
+		assert.deepEqual(
+			events.map(({ kind }) => kind),
+			["accepted", "candidate"],
+		);
+		assert.deepEqual(f.state().results, [accepted]);
+		assert.equal(f.state().candidate, mode === "completed" ? success : failure);
+	}
+});
+
 test("a saved pair resumes without dispatch and returns to the model in order", async () => {
 	const f = fixture();
 	const events = await read(f.connect().run(start));

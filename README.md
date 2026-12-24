@@ -361,6 +361,8 @@ const dispatcher = createRecoverableDispatcher({ store, journal, ...policy });
 return { store, journal, harness, dispatcher, inventory: policy.inventory };
 ```
 
+The CLI returns its original `approve` callback on the policy. The orders example uses it to recognize a host override such as `orders({ ...options, approve: checkOrder })`. The host can preauthorize a specific hold, deny it or forward the request to the CLI for one prompt. A denial from `holdAccess` or a saved revocation still blocks the hold.
+
 The CLI checks visibility before each turn and each model request, including when the host supplies the model. If you wrap `harness.run`, forward both the command and its optional visibility callback. The callback returns the set of visible tool names. The saved definitions stay available for checking earlier calls and receipts. Engines that bind a checkpoint to those definitions can use `session.originalTools ?? turn.tools`.
 
 Each entry pairs a public `title` and `handler` with the owner's checks.

@@ -291,6 +291,60 @@ await attempted.see("Unconfirmed");
 await attempted.see("order 218");
 await attempted.see(idle);
 await attempted.leave();
+
+unlinkSync(path("ordinary"));
+unlinkSync(path("stop-after"));
+unlinkSync(path("unsafe-description"));
+write("log");
+write("legacy");
+policy("denied");
+pipe(5, "denied");
+assert.deepEqual(services(), []);
+policy("allowed");
+pipe(0, "answered", 1);
+assert.equal(services().length, 1);
+write("restricted");
+pipe(5, "denied");
+unlinkSync(path("restricted"));
+const preferences = terminal();
+await preferences.see(idle);
+await preferences.see("Needs approval  Hold an order", "/permissions\r");
+await preferences.see("> Revoke access", "\x1b[B\r");
+await preferences.see("Access revoked", "\r");
+await preferences.see(idle);
+pipe(5, "denied");
+await preferences.see("Access revoked  Hold an order", "/permissions\r");
+await preferences.see("> Ask every time", "\x1b[B\r");
+await preferences.see("Needs approval  Hold an order", "\r");
+await preferences.see(idle);
+await preferences.leave();
+pipe(4, "needs_approval");
+assert.equal(services().length, 1);
+for (const mode of ["veto", "defer"]) {
+	policy(mode);
+	const legacy = terminal();
+	await legacy.see(idle);
+	await legacy.see("order 218", `${hold}\r`);
+	await legacy.see("> Allow once", "\x1b[B");
+	if (mode === "defer") {
+		await legacy.see("Enter to continue.", "\r");
+		policy("ask");
+		await legacy.see("order 218", "\r");
+		await legacy.see("> Allow once", "\x1b[B");
+	}
+	await legacy.see(
+		mode === "veto" ? "Permission was denied." : "Order 218 is on hold.",
+		"\r",
+	);
+	await legacy.see(idle);
+	await legacy.leave();
+	assert.equal(services().length, mode === "veto" ? 1 : 2);
+	assert.equal(latest().turn.changes.length, Number(mode !== "veto"));
+}
+assert.deepEqual(
+	logged().filter(({ event }) => event === "owner"),
+	Array(6).fill({ event: "owner", order: 218 }),
+);
 console.log(
 	"Tool visibility, scoped approvals, withdrawal and independent order evidence passed.",
 );

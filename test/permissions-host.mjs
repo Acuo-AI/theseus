@@ -61,9 +61,21 @@ export function createHost(options) {
 			};
 		}
 	}
+	const owner = { holdAccess: access };
+	if (existsSync("legacy")) {
+		owner.holdAccess = existsSync("restricted") ? () => "denied" : undefined;
+		owner.approve = async (request, signal) => {
+			record({ event: "owner", order: request.call.arguments.order });
+			if (access() === "denied") return false;
+			if (access() === "allowed") return true;
+			const answer = await options.approve(request, signal);
+			if (access() === "defer") return;
+			return access() === "veto" ? false : answer;
+		};
+	}
 	const host = orders({
 		...options,
-		holdAccess: access,
+		...owner,
 		manageTools(tools) {
 			if (existsSync("unsafe-description")) {
 				const hold = tools()[1];
