@@ -46,6 +46,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 			".build/index.js",
 			".build/mcp.d.ts",
 			".build/mcp.js",
+			".build/recovery.d.ts",
+			".build/recovery.js",
 			".build/tools.d.ts",
 			".build/tools.js",
 			"LICENSE",
@@ -135,6 +137,9 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		"examples/calculator.mjs",
 		"examples/dispatch.mjs",
 		"examples/dsh.mjs",
+		"examples/recovery.mjs",
+		"test/recovery-host.mjs",
+		"test/restart.mjs",
 		"test/engine.mjs",
 		"test/mcp.mjs",
 		"test/placement.mjs",
@@ -166,6 +171,17 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		"12",
 	);
 	execFileSync(process.execPath, ["engine.mjs"], { cwd: consumer });
+	assert.equal(
+		execFileSync(process.execPath, ["recovery.mjs"], {
+			cwd: consumer,
+			encoding: "utf8",
+		}).trim(),
+		"Iris and Moss. 2 writes.",
+	);
+	execFileSync(process.execPath, ["restart.mjs"], {
+		cwd: consumer,
+		stdio: "inherit",
+	});
 	execFileSync(
 		process.execPath,
 		["mcp.mjs", join(process.cwd(), "test", "mcp-server.mjs")],
@@ -177,7 +193,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		join(consumer, "host.mts"),
 		`
 import {createHarness, protocolVersion, type Command, type Event, type RunState} from "@acuo/theseus";
-import {createDispatcher, type DispatchReport, type ToolHandler} from "@acuo/theseus/tools";
+import {createDispatcher, createRecoverableDispatcher, type RecoveryJournal, type RecoveryReport, type PendingEvent, type DispatchReport, type ToolHandler} from "@acuo/theseus/tools";
 import {connectMcpTool, type McpToolOptions} from "@acuo/theseus/mcp";
 import {StdioClientTransport} from "@modelcontextprotocol/client/stdio";
 import {createDshEngine, type DshOptions} from "@acuo/theseus/dsh";
@@ -193,6 +209,15 @@ progress();
 return {...request,outcome:{kind:"value",value:12}};
 }};
 const dispatcher=createDispatcher({store:{load:()=>saved},handlers:()=>[handler]});
+async function recover(journal:RecoveryJournal,event:PendingEvent){
+const owner=createRecoverableDispatcher({
+store:{load:()=>saved},handlers:()=>[handler],journal,
+read:()=>undefined,verifyResult:()=>false
+});
+const report:RecoveryReport=await owner.dispatch(event);
+if(report.unresolved)await owner.confirm(event,{...report.unresolved,occurred:true});
+return owner.retryDelivery(event);
+}
 async function connect(){
 const transport:McpToolOptions["transport"]=new StdioClientTransport({command:"node"});
 const connection=await connectMcpTool({
