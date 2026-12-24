@@ -5,6 +5,9 @@
 	"description": "Standalone TypeScript harness for running agents inside an application or on its own.",
 	"private": true,
 	"type": "module",
+	"bin": {
+		"theseus": ".build/cli.js"
+	},
 	"exports": {
 		".": {
 			"types": "./.build/index.d.ts",
@@ -18,6 +21,14 @@
 			"types": "./.build/assignments.d.ts",
 			"import": "./.build/assignments.js"
 		},
+		"./sessions": {
+			"types": "./.build/sessions.d.ts",
+			"import": "./.build/sessions.js"
+		},
+		"./host": {
+			"types": "./.build/host.d.ts",
+			"import": "./.build/host.js"
+		},
 		"./mcp": {
 			"types": "./.build/mcp.d.ts",
 			"import": "./.build/mcp.js"
@@ -28,19 +39,28 @@
 		}
 	},
 	"files": [
+		".build/cli.js",
+		".build/commands.js",
 		".build/index.js",
 		".build/index.d.ts",
 		".build/assignments.js",
 		".build/assignments.d.ts",
 		".build/tools.js",
 		".build/tools.d.ts",
+		".build/host.js",
+		".build/host.d.ts",
 		".build/recovery.js",
 		".build/recovery.d.ts",
+		".build/sessions.js",
+		".build/sessions.d.ts",
 		".build/mcp.js",
 		".build/mcp.d.ts",
 		".build/dsh.js",
 		".build/dsh.d.ts",
-		"THIRD-PARTY-NOTICES.md"
+		"THIRD-PARTY-NOTICES.md",
+		".build/client.js",
+		".build/run.js",
+		".build/output.js"
 	],
 	"scripts": {
 		"fmt": "biome format src test examples scripts package.json tsconfig.json tsconfig.build.json",
@@ -49,7 +69,7 @@
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
 		"preview": "node scripts/preview.ts",
-		"test": "node --test test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts",
+		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts test/run.test.ts",
 		"example": "node examples/collect.mjs"
 	},
 	"devDependencies": {

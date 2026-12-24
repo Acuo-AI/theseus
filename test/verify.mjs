@@ -1,14 +1,26 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	cpSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmdirSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 const npm = process.env.npm_execpath;
 assert.ok(npm, "Run npm run verify with both expected SHA-512 values");
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
-const { original, upgrade, dependencies, devDependencies } =
+const { original, upgrade, bin, dependencies, devDependencies } =
 	read("preview.json");
+assert.deepEqual(bin, { theseus: ".build/cli.js" });
 const name = "@acuo/theseus";
 const installed = `node_modules/${name}`;
 const [expected, expectedUpgrade] = process.argv.slice(2);
@@ -56,6 +68,7 @@ function checkPin(record) {
 	assert.equal(entry.version, record.version);
 	assert.equal(entry.license, "Apache-2.0");
 	assert.equal(entry.integrity, record.integrity);
+	assert.deepEqual(entry.bin, bin);
 	assert.deepEqual(entry.dependencies, dependencies);
 	assert.ok(!entry.link && !entry.dev);
 }
@@ -80,6 +93,77 @@ function example(file, expected) {
 	console.log(observed);
 }
 
+function checkCommand(record) {
+	const windows = process.platform === "win32";
+	const launcher = join("node_modules", ".bin", "theseus");
+	const target = join(installed, bin.theseus);
+	assert.ok(readFileSync(target, "utf8").startsWith("#!/usr/bin/env node\n"));
+	if (windows) {
+		for (const extension of ["", ".cmd", ".ps1"]) {
+			const shim = readFileSync(launcher + extension, "utf8").replaceAll(
+				"\\",
+				"/",
+			);
+			assert.ok(shim.includes(`../${name}/${bin.theseus}`));
+		}
+	} else {
+		assert.equal(realpathSync(launcher), realpathSync(target));
+	}
+
+	const profile = mkdtempSync(resolve("empty profile "));
+	const options = {
+		cwd: profile,
+		encoding: "utf8",
+		timeout: 15000,
+		input: "untouched input",
+		env: {
+			PATH: process.env.PATH,
+			SystemRoot: process.env.SystemRoot,
+			ComSpec: process.env.ComSpec,
+			PATHEXT: process.env.PATHEXT,
+			USERPROFILE: profile,
+			HOME: profile,
+			APPDATA: profile,
+			LOCALAPPDATA: profile,
+			XDG_CONFIG_HOME: profile,
+			XDG_STATE_HOME: profile,
+		},
+	};
+	const local = join("..", launcher);
+	const invoke = (...args) =>
+		windows
+			? spawnSync("cmd.exe", ["/d", "/c", `${local}.cmd`, ...args], options)
+			: spawnSync(local, args, options);
+	const help = invoke("--help");
+	assert.ifError(help.error);
+	assert.equal(help.status, 0, help.stderr);
+	assert.equal(help.stderr, "");
+	assert.ok(help.stdout.includes(`Theseus ${record.version}\n`));
+	assert.match(help.stdout, /theseus --help/);
+	assert.ok(!help.stdout.includes("\x1b"));
+	const invalid = invoke("unknown-command", "private-argument");
+	assert.ifError(invalid.error);
+	assert.equal(invalid.status, 2);
+	assert.equal(invalid.stdout, "");
+	assert.match(invalid.stderr, /theseus --help/);
+	assert.doesNotMatch(invalid.stderr, /private-argument/);
+	assert.ok(!invalid.stderr.includes("\x1b"));
+	const imports = spawnSync(
+		process.execPath,
+		[resolve("imports.mjs")],
+		options,
+	);
+	assert.ifError(imports.error);
+	assert.equal(imports.status, 0, imports.stderr);
+	assert.equal(imports.stdout, "");
+	assert.equal(imports.stderr, "");
+	assert.deepEqual(readdirSync(profile), []);
+	rmdirSync(profile);
+	console.log(
+		`theseus --help, invalid input and quiet imports passed for ${record.version}`,
+	);
+}
+
 function install(record, step) {
 	checkArchive(record);
 	checkPin(record);
@@ -94,6 +178,7 @@ function install(record, step) {
 	assert.equal(manifest.name, name);
 	assert.equal(manifest.version, record.version);
 	assert.equal(manifest.license, "Apache-2.0");
+	assert.deepEqual(manifest.bin, bin);
 	assert.deepEqual(manifest.dependencies, dependencies);
 	assert.equal(manifest.scripts, undefined);
 	assert.equal(manifest.devDependencies, undefined);
@@ -116,11 +201,32 @@ function install(record, step) {
 		);
 	}
 	console.log(step, record.name, record.version, record.integrity);
+	checkCommand(record);
 	example("collect.mjs", "red kite");
+	if (step === "original") run("answers.mjs");
 	if (runtimeOnly) {
 		assert.ok(!existsSync("node_modules/typescript"));
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
+		run("sessions.mjs");
+		run("session-handoffs.mjs");
+		const project = mkdtempSync(resolve("other host "));
+		try {
+			writeFileSync(
+				join(project, "package.json"),
+				JSON.stringify({ private: true }),
+			);
+			cpSync(installed, join(project, installed), { recursive: true });
+			for (const file of ["session-host.mjs", "recovery-host.mjs"])
+				copyFileSync(file, join(project, file));
+			run(
+				"session-handoffs.mjs",
+				"installed",
+				join(project, "session-host.mjs"),
+			);
+		} finally {
+			rmSync(project, { recursive: true, force: true });
+		}
 		example("dispatch.mjs", "12");
 	}
 }
@@ -151,8 +257,12 @@ for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
 run("assignments.mjs");
+example("orders.mjs", "Order 218 ships on May 12.");
+run("orders-host.mjs");
+run("pipeline.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
+run("reads.mjs");
 run("mcp.mjs", resolve("mcp-server.mjs"));
 
 for (const [file, bytes] of manifests)

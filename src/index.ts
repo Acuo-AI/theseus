@@ -90,7 +90,33 @@ export interface Engine {
 	): AsyncIterable<Proposal>;
 	validate?(state: RunState): void;
 }
+export type FactSource =
+	{ document: string; value: string } | { callId: string; path?: string[] };
+export type AnswerSubject =
+	| { kind: "fact"; label: string; sources: FactSource[] }
+	| { kind: "action"; label: string; callId?: string };
+export type AnswerClaim =
+	| { kind: "value"; label: string; value: string }
+	| {
+			kind:
+				| "conflict"
+				| "missing"
+				| "completed"
+				| "failed"
+				| "denied"
+				| "unconfirmed";
+			label: string;
+	  };
+export interface AnswerPolicy {
+	subjects(turn: Turn): AnswerSubject[];
+	claims(text: string, turn: Turn): AnswerClaim[] | undefined;
+	correct?(
+		input: { turn: Turn; draft: string; evidence: AnswerClaim[] },
+		signal: AbortSignal,
+	): Awaitable<string | undefined>;
+}
 export interface Adapters {
+	answers?: AnswerPolicy;
 	store: Store;
 	model: Model;
 	engine?: Engine;
@@ -317,6 +343,119 @@ async function transition(
 	}
 }
 
+function factValue(source: FactSource, results: ToolResult[]) {
+	if ("document" in source) {
+		requireValid(identifier(source.document), "Identify the supplied document");
+		return source.value;
+	}
+	const result = results.find((r) => r.call.id === source.callId);
+	if (result?.outcome.kind !== "value") return;
+	let value: Json = result.outcome.value;
+	for (const key of source.path ?? []) {
+		if (
+			value === null ||
+			typeof value !== "object" ||
+			!Object.hasOwn(value, key)
+		)
+			return;
+		if (Array.isArray(value)) {
+			if (!/^(0|[1-9][0-9]*)$/.test(key)) return;
+			value = value[Number(key)];
+		} else value = value[key];
+	}
+	if (["string", "boolean", "number"].includes(typeof value))
+		return String(value);
+}
+
+function establish(subject: AnswerSubject, results: ToolResult[]): AnswerClaim {
+	const { label } = subject;
+	requireValid(identifier(label), "Name the subject of the answer");
+	if (subject.kind === "action") {
+		const outcome = results.find((r) => r.call.id === subject.callId)?.outcome;
+		switch (outcome?.kind) {
+			case "effect":
+				return { label, kind: "completed" };
+			case "denied":
+			case "failed":
+				return { label, kind: outcome.kind };
+			default:
+				return { label, kind: "unconfirmed" };
+		}
+	}
+	const values = new Set(
+		subject.sources
+			.map((s) => factValue(s, results))
+			.filter((v): v is string => identifier(v)),
+	);
+	if (values.size === 1) return { label, kind: "value", value: [...values][0] };
+	return { label, kind: values.size ? "conflict" : "missing" };
+}
+
+function describeClaim(claim: AnswerClaim) {
+	const { label } = claim;
+	const subject = label.replace(/^The /, "the ");
+	switch (claim.kind) {
+		case "value":
+			return `${label} is ${claim.value}.`;
+		case "conflict":
+			return `The sources disagree about ${subject}.`;
+		case "missing":
+			return `I can’t determine ${subject}.`;
+		case "completed":
+			return `The request to ${label} succeeded.`;
+		case "denied":
+			return `Permission to ${label} was denied.`;
+		case "failed":
+			return `The request to ${label} failed.`;
+		case "unconfirmed":
+			return `I can’t confirm the request to ${label}.`;
+	}
+}
+
+async function reconcile(
+	policy: AnswerPolicy,
+	turn: Turn,
+	draft: string,
+	signal: AbortSignal,
+) {
+	const evidence = policy
+		.subjects(copy(turn))
+		.map((s) => establish(s, turn.results));
+	if (!evidence.length) return draft;
+	function supported(text: string) {
+		try {
+			const claims = policy.claims(text, copy(turn));
+			if (claims?.length !== evidence.length) return false;
+			const remaining = [...evidence];
+			for (const claim of claims) {
+				const index = remaining.findIndex((entry) =>
+					isDeepStrictEqual(entry, claim),
+				);
+				if (index < 0) return false;
+				remaining.splice(index, 1);
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	if (supported(draft)) return draft;
+	if (policy.correct) {
+		signal.throwIfAborted();
+		try {
+			const revised = await policy.correct(
+				copy({ turn, draft, evidence }),
+				signal,
+			);
+			if (typeof revised === "string" && revised.trim() && supported(revised))
+				return revised;
+		} catch {
+			signal.throwIfAborted();
+		}
+	}
+	return evidence.map(describeClaim).join(" ");
+}
+
 function finish(
 	state: RunState,
 	proposal: Exclude<Proposal, { kind: "progress" }>,
@@ -359,6 +498,7 @@ const direct: Engine = async function* (turn, model, signal) {
 };
 
 export function createHarness({
+	answers,
 	store,
 	model,
 	engine = direct,
@@ -368,15 +508,6 @@ export function createHarness({
 		string,
 		{ revision: number; controller: AbortController }
 	>();
-
-	async function current(position: Position) {
-		const latest = await store.load(position.runId);
-		if (latest === undefined) return false;
-		checkVersion(latest);
-		return (
-			latest.runId === position.runId && latest.revision === position.revision
-		);
-	}
 
 	function commit(state: RunState) {
 		return store.commit(copy(state), state.revision - 1);
@@ -400,6 +531,15 @@ export function createHarness({
 		if (prior && prior.revision >= state.revision) return;
 		const controller = new AbortController();
 		const { signal } = controller;
+		async function current(position: Position) {
+			const latest = await store.load(position.runId);
+			if (latest !== undefined) checkVersion(latest);
+			const matches =
+				latest?.runId === position.runId &&
+				latest.revision === position.revision;
+			if (!matches) controller.abort();
+			return matches;
+		}
 		const { revision, input: prompt, instructions, tools, results } = state;
 		active.set(runId, { revision, controller });
 		prior?.controller.abort();
@@ -446,12 +586,32 @@ export function createHarness({
 					if (!(await current(state)) || signal.aborted) return;
 					continue;
 				}
+				if (
+					answers &&
+					proposal.kind === "candidate" &&
+					typeof proposal.text === "string"
+				) {
+					proposal.text = await reconcile(
+						answers,
+						{
+							version,
+							runId,
+							input: state.input,
+							instructions: state.instructions,
+							tools: state.tools,
+							results: state.results,
+						},
+						proposal.text,
+						signal,
+					);
+					if (signal.aborted || !(await current(state))) return;
+				}
 				const [next, update] = finish(state, proposal);
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;
 				else delete next.checkpoint;
-				if ((await commit(next)) && (await current(next)) && !signal.aborted)
-					yield update;
+				if (!(await commit(next))) controller.abort();
+				else if ((await current(next)) && !signal.aborted) yield update;
 				return;
 			}
 			if (await current(state))

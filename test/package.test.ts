@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	appendFileSync,
+	copyFileSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -24,7 +25,9 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.equal(source.private, true);
 	assert.equal(source.name, "@acuo/theseus");
 	assert.equal(source.license, "Apache-2.0");
+	assert.deepEqual(source.bin, { theseus: ".build/cli.js" });
 	const lock = readJSON("package-lock.json");
+	assert.deepEqual(lock.packages[""].bin, source.bin);
 	assert.equal(lock.version, source.version);
 	for (const field of ["name", "version", "license"]) {
 		assert.equal(lock.packages[""][field], source[field]);
@@ -35,17 +38,27 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.equal(original.version, source.version);
 	assert.notEqual(original.version, upgrade.version);
 	assert.notEqual(original.integrity, upgrade.integrity);
+	assert.match(upgrade.version, /-test-upgrade$/);
 	const files = [
 		".build/assignments.d.ts",
 		".build/assignments.js",
+		".build/cli.js",
+		".build/client.js",
+		".build/commands.js",
 		".build/dsh.d.ts",
 		".build/dsh.js",
+		".build/host.d.ts",
+		".build/host.js",
 		".build/index.d.ts",
 		".build/index.js",
 		".build/mcp.d.ts",
 		".build/mcp.js",
+		".build/output.js",
 		".build/recovery.d.ts",
 		".build/recovery.js",
+		".build/run.js",
+		".build/sessions.d.ts",
+		".build/sessions.js",
 		".build/tools.d.ts",
 		".build/tools.js",
 		"LICENSE",
@@ -55,6 +68,12 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	];
 	for (const artifact of [original, upgrade]) {
 		assert.deepEqual(artifact.files.map((file) => file.path).sort(), files);
+		const executable = artifact.files.find(
+			(file) => file.path === source.bin.theseus,
+		);
+		assert.ok(executable);
+		if (process.platform !== "win32")
+			assert.equal(executable.mode & 0o111, 0o111);
 	}
 
 	const verify = () =>
@@ -88,9 +107,20 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	);
 	const installed = join(consumer, "node_modules", source.name);
 	const manifest = readJSON(join(installed, "package.json"));
+	assert.deepEqual(manifest.bin, source.bin);
 	assert.deepEqual(manifest.exports, source.exports);
 	assert.deepEqual(manifest.dependencies, source.dependencies);
 	for (const file of files.filter((f) => f !== "package.json")) {
 		assert.deepEqual(readFileSync(join(installed, file)), readFileSync(file));
 	}
+	const incomplete = join(consumer, "incomplete installation.mjs");
+	copyFileSync(join(installed, manifest.bin.theseus), incomplete);
+	const failure = spawnSync(process.execPath, [incomplete, "--help"], {
+		encoding: "utf8",
+	});
+	assert.ifError(failure.error);
+	assert.equal(failure.status, 1);
+	assert.equal(failure.stdout, "");
+	assert.match(failure.stderr, /Check the local installation/);
+	assert.doesNotMatch(failure.stderr, /incomplete installation|ERR_MODULE/);
 });
