@@ -42,6 +42,8 @@ async function exercise(engine, test) {
 	let invoked = 0;
 	let proposed = 0;
 	let revised = 0;
+	let aborted = false;
+	const correctionsSeen = [];
 	const store = {
 		load: () => structuredClone(saved),
 		commit(next, revision) {
@@ -121,11 +123,21 @@ async function exercise(engine, test) {
 				);
 			},
 			claims,
-			async correct({ turn, draft: original }, signal) {
+			async correct({ turn, draft: original, evidence }, signal) {
 				signal.throwIfAborted();
-				assert.deepEqual(turn.results, verified);
-				assert.equal(original, draft);
+				correctionsSeen.push({
+					original,
+					results: structuredClone(turn.results),
+				});
 				revised++;
+				if (test.stop) {
+					await send({ kind: "cancel", revision: saved.revision });
+					aborted = signal.aborted;
+				}
+				if (test.mutate) {
+					turn.results.length = 0;
+					evidence[0].kind = "completed";
+				}
 				if (fix instanceof Error) throw fix;
 				return fix;
 			},
@@ -166,6 +178,17 @@ async function exercise(engine, test) {
 		return;
 	}
 	assert.equal(revised, corrections);
+	for (const seen of correctionsSeen) {
+		assert.deepEqual(seen.results, verified);
+		assert.equal(seen.original, draft);
+	}
+	if (test.stop) {
+		assert.ok(aborted);
+		assert.equal(record.status, "cancelled");
+		assert.deepEqual(answers, []);
+		assert.equal(record.candidate, undefined);
+		return;
+	}
 	if (operation === "lost") {
 		assert.equal(record.status, "waiting");
 		assert.equal(record.pending[0].id, "request");
@@ -229,6 +252,7 @@ for (const engine of [
 	await run({
 		...request,
 		operation: "denied",
+		mutate: true,
 		fix: "Done.",
 		corrections: 1,
 		expected: "Permission to turn on the porch light was denied.",
@@ -283,8 +307,16 @@ for (const engine of [
 			corrections: 1,
 			expected: "The sources disagree about the train departure.",
 		});
-	if (!process.argv.includes("--original"))
+	if (!process.argv.includes("--original")) {
 		await run({ ...request, operation: "lost" });
+		await run({
+			document: "Departure 08:45",
+			draft: "09:30",
+			fix: "08:45",
+			corrections: 1,
+			stop: true,
+		});
+	}
 	await run({
 		document: "Departure 08:45",
 		input: "When and where?",
