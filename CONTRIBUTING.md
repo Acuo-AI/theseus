@@ -61,6 +61,18 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## Tool selection
+
+Run `mise run test` to replay [the installed selection cases](test/selection.mjs) with and without selection. Both engines use the same local and separate-process [service](test/selection-host.mjs). The service records attempts, assignments and writes independently. Reversing tool order and reordering argument keys must preserve the result.
+
+Compare the model's proposals with the calls the harness saved. Then compare the calls with service attempts and the ordered results accepted by the harness. A denial is an accepted result with no execution. A failed sensor read needs a new observation. Check that a repeated question can use a current value, a changed or expired value requires a read and a revoked grant cannot supply an answer. A background handoff needs the full assignment and a verified receipt. An inline search supplies neither.
+
+Request a group together and one member at a time. Have the model choose the next member from DSH messages alone. Repeat an observation before asking for the next one. For known targets, propose discovery by itself and check that it never reaches the service.
+
+For a partially known group, mix discovery with a reading in both orders. Supply a current reading and check that only discovery and the missing reads run. Put a write between two requests for the same observation, first in one batch and then in separate turns. Check authorization and receipt order, including refusal and a pause for approval. Expiring an earlier value must refresh only that reading and leave the write count unchanged.
+
+Restart the harness before and after accepting the last result. Change a pending or reused target or remove the checkpoint's engine name and verify the run rejects it before another handoff. Expire the first value while the second call runs. Revoke a grant during dispatch, the final store read and answer correction. Verify that only affected calls need fresh authorization, a denial never restores the earlier value and superseded readings stay out of the next model input. Keep a reading stale across attempts and check that the run ends without claiming its value.
+
 ## Check supported answers
 
 Run `mise run test`. The [installed answer cases](test/answers.mjs) compare the saved candidate with the actual reply for both engines. Check the read-only time with a supplied document and with a verified lookup. Neither needs a user retry. Denying the switch must leave the attempt count at zero even after a second false claim. Verify the success case against the host ledger. A missing reply must keep the original pending call.

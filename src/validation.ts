@@ -2,7 +2,7 @@ import { Ajv } from "ajv";
 import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { fullFormats } from "ajv-formats/dist/formats.js";
-import type { ToolCall, Turn } from "./index.js";
+import type { Turn, ToolCall } from "./index.js";
 
 export function fields(value: unknown) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
