@@ -13,6 +13,10 @@
 			"types": "./.build/index.d.ts",
 			"import": "./.build/index.js"
 		},
+		"./selection": {
+			"types": "./.build/selection.d.ts",
+			"import": "./.build/selection.js"
+		},
 		"./tools": {
 			"types": "./.build/tools.d.ts",
 			"import": "./.build/tools.js"
@@ -43,6 +47,10 @@
 		".build/approval.js",
 		".build/index.js",
 		".build/index.d.ts",
+		".build/selection.js",
+		".build/selection.d.ts",
+		".build/validation.js",
+		".build/validation.d.ts",
 		".build/tools.js",
 		".build/tools.d.ts",
 		".build/host.js",

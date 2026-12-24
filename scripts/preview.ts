@@ -101,6 +101,8 @@ export function preparePreview(directory: string) {
 		"test/pipeline-host.mjs",
 		"test/pipeline.mjs",
 		"test/placement.mjs",
+		"test/selection.mjs",
+		"test/selection-host.mjs",
 		"test/recovery-host.mjs",
 		"test/restart.mjs",
 		"test/sessions.mjs",
