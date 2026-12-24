@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	copyFileSync,
+	cpSync,
 	existsSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmdirSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -207,6 +210,23 @@ function install(record, step) {
 		run("interrupt.mjs");
 		run("sessions.mjs");
 		run("session-handoffs.mjs");
+		const project = mkdtempSync(resolve("other host "));
+		try {
+			writeFileSync(
+				join(project, "package.json"),
+				JSON.stringify({ private: true }),
+			);
+			cpSync(installed, join(project, installed), { recursive: true });
+			for (const file of ["session-host.mjs", "recovery-host.mjs"])
+				copyFileSync(file, join(project, file));
+			run(
+				"session-handoffs.mjs",
+				"installed",
+				join(project, "session-host.mjs"),
+			);
+		} finally {
+			rmSync(project, { recursive: true, force: true });
+		}
 		example("dispatch.mjs", "12");
 	}
 }

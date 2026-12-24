@@ -103,6 +103,7 @@ export function preparePreview(directory: string) {
 		"test/restart.mjs",
 		"test/sessions.mjs",
 		"test/session-handoffs.mjs",
+		"test/session-host.mjs",
 		"test/tool-host.mjs",
 		"test/verify.mjs",
 		"test/worker.mjs",

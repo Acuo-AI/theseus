@@ -1,78 +1,21 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness, protocolVersion } from "@acuo/theseus";
+import { loadHost } from "@acuo/theseus/host";
 import { listSessions, openSession } from "@acuo/theseus/sessions";
 import {
 	createDispatcher,
 	createRecoverableDispatcher,
 } from "@acuo/theseus/tools";
 import { load, notebook, save } from "./recovery-host.mjs";
+import { adapter, call, handler, hostFor, input } from "./session-host.mjs";
 
 const options = { directory: "sessions" };
 const exit = 23;
-const input = "Add Iris";
-const call = { id: "a", name: "append", arguments: { text: "Iris" } };
-const handler = {
-	tool: {
-		name: "append",
-		description: "Append a line",
-		schema: { type: "object" },
-	},
-	authorize: (_request, signal) => signal,
-	execute(request) {
-		const lines = load("lines.json") ?? [];
-		lines.push(request.call.arguments.text);
-		save("lines.json", lines);
-		const result = {
-			...request,
-			outcome: { kind: "effect", receipt: { line: lines.length } },
-		};
-		save("receipt.json", result);
-		return result;
-	},
-};
-
-function adapter(file) {
-	return {
-		async load(runId, offset) {
-			const item = load(file);
-			if (item?.runId === runId && item.offset === offset) return item;
-		},
-		async commit(next, previous) {
-			if ((load(file)?.revision ?? 0) !== previous) return false;
-			save(file, next);
-			if (next.offset === 0 && next.revision === 1)
-				save(join(dirname(file), "ready.json"), next);
-			return true;
-		},
-	};
-}
-
-function hostFor(store, journal) {
-	const verifyResult = (result) =>
-		isDeepStrictEqual(load("receipt.json"), result);
-	const harness = createHarness({
-		store,
-		verifyResult,
-		async *model(turn) {
-			if (turn.input === input && !turn.results.length)
-				yield { kind: "calls", calls: [call] };
-			else yield { kind: "candidate", text: "Done" };
-		},
-	});
-	const dispatcher = createRecoverableDispatcher({
-		store,
-		journal,
-		handlers: () => [handler],
-		verifyResult,
-		read: () => load("receipt.json"),
-	});
-	return { store, journal, harness, dispatcher };
-}
 
 async function send(session, host, request) {
 	const command = { version: protocolVersion, ...request };
@@ -88,15 +31,26 @@ async function send(session, host, request) {
 	return last;
 }
 
-async function effects(sources, scenario, stage) {
+async function effects(sources, scenario, stage, path) {
 	const [summary] = listSessions(options);
 	const session = openSession({ ...options, id: summary?.id });
 	const externalStore = sources[0] === "h";
 	const externalJournal = sources[1] === "h";
-	const store = externalStore ? adapter("run.json") : session.store;
-	const journal = externalJournal ? adapter("journal.json") : session.journal;
-	const host = hostFor(store, journal);
 	try {
+		const host = path
+			? await loadHost(path, { approve: () => true, sessionId: session.id })
+			: hostFor(
+					externalStore ? adapter("run.json") : session.store,
+					externalJournal ? adapter("journal.json") : session.journal,
+				);
+		const { store, journal } = host;
+		if (path) {
+			assert.equal(typeof host.toolsPath, "string");
+			assert.notEqual(
+				host.toolsPath,
+				import.meta.resolve("@acuo/theseus/tools"),
+			);
+		}
 		if (stage === "launch") {
 			assert.equal(session.lastTurn(), undefined);
 			const launch = await session.start(
@@ -121,6 +75,17 @@ async function effects(sources, scenario, stage) {
 		const before = await session.current(host);
 		assert.equal(before.runId, launch.runId);
 		assert.equal(before.status, "waiting");
+		if (path && scenario === "after") {
+			assert.equal(load("journal.json").entries[0].kind, "stored");
+			assert.equal(load("ready.json").entries[0].kind, "ready");
+			renameSync("journal.json", "original.json");
+			await assert.rejects(session.resume(host), /journal/i);
+			save("journal.json", load("ready.json"));
+			await assert.rejects(session.resume(host), /journal/i);
+			save("journal.json", load("original.json"));
+			assert.deepEqual(await session.current(host), before);
+			assert.deepEqual(load("lines.json"), ["Iris"]);
+		}
 		if (externalStore) {
 			const wrong = {
 				...host,
@@ -536,7 +501,7 @@ async function progress(scenario, stage) {
 	}
 }
 
-function exercise(sources, scenario) {
+function exercise(sources, scenario, path) {
 	const cwd = mkdtempSync(join(tmpdir(), "session-handoff "));
 	try {
 		const stages =
@@ -546,7 +511,7 @@ function exercise(sources, scenario) {
 		for (const stage of stages) {
 			const result = spawnSync(
 				process.execPath,
-				[process.argv[1], sources, scenario, stage],
+				[process.argv[1], sources, scenario, stage, ...(path ? [path] : [])],
 				{ cwd, encoding: "utf8" },
 			);
 			assert.ifError(result.error);
@@ -565,10 +530,12 @@ function exercise(sources, scenario) {
 	}
 }
 
-const [sources, scenario, stage] = process.argv.slice(2);
-if (sources === "first") await firstSave(scenario, stage);
+const [sources, scenario, stage, path] = process.argv.slice(2);
+if (sources === "installed") {
+	for (const point of ["after", "before"]) exercise("hh", point, scenario);
+} else if (sources === "first") await firstSave(scenario, stage);
 else if (sources === "progress") await progress(scenario, stage);
-else if (sources) await effects(sources, scenario, stage);
+else if (sources) await effects(sources, scenario, stage, path);
 else {
 	for (const point of [
 		"uncertain",

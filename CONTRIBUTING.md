@@ -65,6 +65,8 @@ Cover a second process trying to resume the same session, a missing journal, a f
 
 The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch, during a reservation and after a write. Advance a copy of the untouched journal with delivery retries. Even a higher revision must preserve evidence for each call in a partial batch. Check that a worker interrupted while releasing an unused reservation can finish the release and ask permission again. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
 
+The installed test also loads a [host](test/session-host.mjs) from a second project with its own copy of the package. Remove its journal after a write, then put back the copy from before dispatch. Both attempts to resume must stop. Restore the original journal and check that the notebook still contains Iris exactly once.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

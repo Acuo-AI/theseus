@@ -70,7 +70,11 @@ type JournalGuard = (
 	record?: RecoveryRecord,
 	releasing?: Release,
 ) => Release | undefined;
-const guards = new WeakMap<object, Map<string, JournalGuard>>();
+
+const journalGuards = Symbol.for("@acuo/theseus/journal-guards/v1");
+const shared = globalThis as {
+	[journalGuards]?: WeakMap<object, Map<string, JournalGuard>>;
+};
 
 export function watchJournal(
 	store: DispatchOptions["store"],
@@ -78,6 +82,8 @@ export function watchJournal(
 	runId: string,
 	guard: JournalGuard,
 ) {
+	shared[journalGuards] ??= new WeakMap();
+	const guards = shared[journalGuards];
 	const adapters = journal ? [store, journal] : [store];
 	if (adapters.some((adapter) => guards.get(adapter)?.has(runId)))
 		throw new Error("This request already has an active worker.");
@@ -89,7 +95,9 @@ export function watchJournal(
 	return () => {
 		for (const adapter of adapters) {
 			const runs = guards.get(adapter);
-			if (runs?.get(runId) === guard) runs.delete(runId);
+			if (runs?.get(runId) !== guard) continue;
+			runs.delete(runId);
+			if (!runs.size) guards.delete(adapter);
 		}
 	};
 }
@@ -99,6 +107,8 @@ export function journalGuard(
 	runId: string,
 	journal?: RecoveryJournal,
 ) {
+	const guards = shared[journalGuards];
+	if (!guards) return;
 	return (
 		guards.get(store)?.get(runId) ??
 		(journal && guards.get(journal)?.get(runId))
