@@ -4,6 +4,19 @@ import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { fullFormats } from "ajv-formats/dist/formats.js";
 import { protocolVersion } from "./index.ts";
+import { recoverySession } from "./recovery.ts";
+import type {
+	Confirmation,
+	RecoveryOptions,
+	RecoveryReport,
+} from "./recovery.js";
+export type {
+	Confirmation,
+	RecoveryJournal,
+	RecoveryOptions,
+	RecoveryRecord,
+	RecoveryReport,
+} from "./recovery.js";
 import type {
 	Event,
 	RunState,
@@ -211,7 +224,10 @@ function interrupted(
 		return "stale";
 }
 
-export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
+function dispatcher(
+	{ store, handlers, trace }: DispatchOptions,
+	recovery?: ReturnType<typeof recoverySession>,
+) {
 	type Batch = { revision: number; first?: string };
 	const started = new Map<string, Batch>();
 
@@ -253,6 +269,7 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 		if (!event) return finish("invalid");
 		let batch: Batch | undefined;
 		let attempted = false;
+		let phase: "checking" | "reserved" | "invoked" = "checking";
 		try {
 			const { runId, revision, version } = event;
 			const calls =
@@ -274,6 +291,20 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 			if (stopped || !saved) return finish(stopped ?? "stale");
 			const state = copy(saved);
 			if (!state || !validateBatch(state, calls)) return finish("invalid");
+			const current = async () => {
+				return interrupted(
+					await store.load(runId),
+					event,
+					calls,
+					signal,
+					state.tools,
+				);
+			};
+			if (recovery) {
+				const status = await recovery.open(state, current);
+				if (status === "confirmed") return { status: "complete", results };
+				if (status) return finish(status);
+			}
 			const prior = started.get(runId);
 			if (prior && (prior.revision >= revision || prior.first === calls[0].id))
 				return finish("stale");
@@ -281,10 +312,30 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 			started.set(runId, batch);
 			for (const [offset, call] of calls.entries()) {
 				index = offset;
+				phase = "checking";
 				const tool = state.tools.find((entry) => entry.name === call.name);
 				if (!tool) return finish("invalid");
 				const request = freeze({ runId, call });
 				report("checking");
+				if (recovery) {
+					stopped = await current();
+					if (stopped) return finish(stopped);
+					const restored = await recovery.evidence(
+						index,
+						request,
+						signal,
+						current,
+					);
+					if (restored) {
+						if (typeof restored === "string")
+							return finish((await current()) ?? restored);
+						results.push(restored);
+						report(restored.outcome.kind);
+						stopped = await current();
+						if (stopped) return finish(stopped);
+						continue;
+					}
+				}
 				const handler = lookup(tool);
 				const execute = handler?.execute;
 				const authorize = handler?.authorize;
@@ -293,68 +344,100 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 					? await handler.authorize(request, signal)
 					: false;
 				if (signal.aborted) return finish("cancelled");
-				stopped = interrupted(
-					await store.load(runId),
-					event,
-					calls,
-					signal,
-					state.tools,
-				);
+				stopped = await current();
 				if (stopped) return finish(stopped);
-				const available = lookup(tool);
-				if (signal.aborted) return finish("cancelled");
-				if (
-					!handler ||
-					handler !== available ||
-					handler.authorize !== authorize ||
-					handler.execute !== execute ||
-					!(grant instanceof AbortSignal) ||
-					grant.aborted
-				) {
-					results.push({
+				const permitted = () =>
+					!!handler &&
+					handler === lookup(tool) &&
+					handler.authorize === authorize &&
+					handler.execute === execute &&
+					grant instanceof AbortSignal &&
+					!grant.aborted;
+				let authorized = permitted();
+				if (recovery && authorized && !signal.aborted) {
+					if (!(await recovery.claim(index))) return finish("stale");
+					phase = "reserved";
+					stopped = await current();
+					if (stopped) {
+						await recovery.release(index);
+						return finish(stopped);
+					}
+					authorized = permitted();
+				}
+				if (signal.aborted) {
+					if (recovery && phase === "reserved") await recovery.release(index);
+					return finish("cancelled");
+				}
+				let result: ToolResult;
+				if (!handler || !grant || !authorized) {
+					result = {
 						...request,
 						outcome: { kind: "denied", reason: "Permission denied" },
-					});
+					};
 				} else {
+					const active = AbortSignal.any([signal, grant]);
 					attempted = true;
-					const reply = await invoke(
-						handler,
-						request,
-						AbortSignal.any([signal, grant]),
-						report,
-					);
-					const result = copy(reply);
-					if (!result || !matches(result, request)) {
-						const status = interrupted(
-							await store.load(runId),
-							event,
-							calls,
-							signal,
-							state.tools,
-						);
-						return finish(
-							status ?? (reply === undefined ? "missing" : "unexpected"),
-						);
+					phase = "invoked";
+					const reply = await invoke(handler, request, active, report);
+					const response = copy(reply);
+					if (!response || !matches(response, request)) {
+						const reason = reply === undefined ? "missing" : "unexpected";
+						if (recovery && !(await recovery.lost(index, reason)))
+							return finish("stale");
+						return finish((await current()) ?? reason);
 					}
-					results.push(result);
+					result = response;
 				}
+				if (recovery) {
+					const status = await recovery.accept(index, result, authorized);
+					if (status) return finish(status);
+				}
+				results.push(result);
 				report(results[index].outcome.kind);
 				if (signal.aborted) return finish("cancelled");
-				stopped = interrupted(
-					await store.load(runId),
-					event,
-					calls,
-					signal,
-					state.tools,
-				);
+				stopped = await current();
 				if (stopped) return finish(stopped);
 			}
 			return finish("complete");
 		} catch {
+			if (recovery && batch)
+				await recovery.failure(index, phase).catch(() => undefined);
 			return finish(signal.aborted ? "cancelled" : "error");
 		} finally {
 			if (batch && !attempted) batch.first = undefined;
 		}
 	}
 	return { discover, dispatch };
+}
+
+export function createDispatcher(options: DispatchOptions) {
+	return dispatcher(options);
+}
+
+export function createRecoverableDispatcher(options: RecoveryOptions) {
+	async function run(
+		event: PendingEvent,
+		mode: "dispatch" | "retry" | Confirmation,
+		signal?: AbortSignal,
+	): Promise<RecoveryReport> {
+		const recovery = recoverySession(options, mode, copy, matches);
+		const driver = dispatcher(options, recovery);
+		return recovery.finish(await driver.dispatch(event, signal));
+	}
+	return {
+		discover: createDispatcher(options).discover,
+		dispatch: (event: PendingEvent, signal?: AbortSignal) =>
+			run(event, "dispatch", signal),
+		retryDelivery: (event: PendingEvent, signal?: AbortSignal) =>
+			run(event, "retry", signal),
+		async confirm(
+			event: PendingEvent,
+			confirmation: Confirmation,
+			signal?: AbortSignal,
+		) {
+			const answer = copy(confirmation);
+			if (!answer || typeof answer !== "object") return false;
+			return (await run(event, answer, signal)).status === "complete";
+		},
+	};
 }

@@ -27,6 +27,12 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## Recovery changes
+
+Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests cover permission changes, stale evidence, Stop and concurrent delivery. `mise run test` also runs [the restart cases](test/restart.mjs) through the installed package with the DSH engine. The fixture uses one writer per file and exits at specific handoffs. Production journal implementations need atomic durable writes. The real process exits cover a local handler and a separate host.
+
+Check the independent notebook history as well as the model's answer. Iris and Moss require exactly two attempts and two effects across all restarts. Saved receipts need no service reads. A missing receipt may require one lookup. If there's no proof, keep Iris and ask about Moss. A user decision must survive another restart and stay separate from the receipts. Stop after Iris must leave one line.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

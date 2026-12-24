@@ -21,9 +21,12 @@ mise run example
 mise exec -- node examples/calculator.mjs
 mise exec -- node examples/dispatch.mjs
 mise exec -- node examples/dsh.mjs
+mise exec -- node examples/recovery.mjs
 ```
 
 The [text example](examples/collect.mjs) prints `red kite`. The [calculator](examples/calculator.mjs), [registered handler](examples/dispatch.mjs) and [DSH engine](examples/dsh.mjs) all add 7 and 5 and print `12`. They run without credentials, an application or a model server.
+
+The [recovery example](examples/recovery.mjs) saves two receipts, drops the second reply and replaces the worker. It prints `Iris and Moss. 2 writes.`
 
 ## Drive a run
 
@@ -121,6 +124,30 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 | `missing`, `unexpected` or `error` | A handler returned no result, sent a mismatched response or an adapter threw. Check with the resource owner before continuing. |
 
 For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. If you suspend during authorization, wait for the dispatcher to settle. Pass the new `resumed` event for fresh authorization only after checking the pending calls haven't run.
+
+### Recover interrupted work
+
+Use `createRecoverableDispatcher` from the first handoff if a worker might exit between a write and its reply. Keep the run, recovery journal and host receipts across restarts. The [example](examples/recovery.mjs) uses maps to show the handoff in one process. The [restart test](test/restart.mjs) replaces the process and reloads the records from disk.
+
+```js
+import { createRecoverableDispatcher } from "@acuo/theseus/tools";
+
+const dispatcher = createRecoverableDispatcher({
+  store, handlers, journal, read, lookup, verifyResult
+});
+const report = await dispatcher.dispatch(event, signal);
+```
+
+The journal belongs to the caller. `load(runId, offset)` returns the saved `RecoveryRecord` for that batch. The offset is the number of results already accepted by the harness. Return `undefined` only when you know there's no prior reservation. Throw if storage is unavailable. `commit(next, previousRevision)` must atomically compare the revision at that key and durably save the whole replacement before returning true. Zero means the record must be new. A conflicting update returns false. Keep the journal and receipts until the run can no longer need them. Protect them like the run itself.
+
+Theseus records that a call may have started before handing it to a handler. If a final permission or run check throws before execution, the worker can release its own reservation while the journal is available. If the worker exits or can't save that change, the reservation remains uncertain. After the previous worker stops, suspend and resume the run. Give the new `resumed` event to the recoverable dispatcher. It checks the original calls and tools, verifies saved results and requests fresh permission for any untouched work. A reservation alone proves neither success nor failure.
+
+* `read(request, signal)` retrieves the host's saved reply. If it returns `undefined`, an optional `lookup(request, signal)` can check the original operation with the service. The host checks current permission for each read, honors cancellation and saves any new evidence. A lookup never repeats the operation.
+* Use the same `verifyResult` as the harness. Check the run, call, arguments and outcome against independent evidence. Only a `complete` report can be submitted as a results batch. A known failure stays in the results. The first failure category for each affected call stays in `failures` across retries. A permission check that throws leaves the operation untouched. A failed check of a saved reply keeps that reply available for verification.
+* If `report.unresolved` is present, keep the verified prefix and ask only about that request. After the user answers, save their decision and call `await dispatcher.confirm(event, { ...report.unresolved, occurred }, signal)` with the current event and their boolean answer. Check that it returns true. This records a user decision separately. Delivery represents it as a value containing `{ confirmedBy: "user", occurred }`. Verify that value against the saved decision and attribute the answer to the user. It supplies no service receipt.
+* Use `dispatch` to continue. While waiting for an answer, a restart checks for a newly saved receipt without repeating the service lookup. For a user-requested retry of delivery, use `retryDelivery(event, signal)`. It can look for evidence again and never starts another operation. The report counts `userConfirmations` and `userRetries` separately and marks recovery as `assisted` after either.
+
+Keep one owner for the run and journal. If you lose the journal or are switching from ordinary dispatch mid-run, reconcile outstanding effects with the host before continuing. Starting with an empty journal in either case can repeat a write.
 
 ### Connect an MCP tool
 

@@ -1,0 +1,393 @@
+import { isDeepStrictEqual } from "node:util";
+import type {
+	Adapters,
+	RunState,
+	Tool,
+	ToolCall,
+	ToolResult,
+} from "./index.js";
+import type { DispatchOptions, DispatchReport, ToolRequest } from "./tools.js";
+
+type Awaitable<T> = T | Promise<T>;
+type Failure = {
+	index: number;
+	reason:
+		| "missing"
+		| "unexpected"
+		| "error"
+		| "failed"
+		| "interrupted"
+		| "authorization";
+};
+type Entry = { call: ToolCall } & (
+	| { kind: "ready" }
+	| { kind: "started" | "uncertain" | "waiting"; runRevision: number }
+	| { kind: "stored"; result: ToolResult }
+	| { kind: "confirmed"; occurred: boolean }
+);
+export interface RecoveryRecord {
+	version: 1;
+	runId: string;
+	offset: number;
+	revision: number;
+	tools: Tool[];
+	entries: Entry[];
+	userRetries: number;
+	failures: Failure[];
+}
+export interface RecoveryJournal {
+	load(runId: string, offset: number): Awaitable<RecoveryRecord | undefined>;
+	commit(next: RecoveryRecord, previousRevision: number): Awaitable<boolean>;
+}
+type Evidence = (
+	request: ToolRequest,
+	signal: AbortSignal,
+) => Awaitable<ToolResult | undefined>;
+export interface RecoveryOptions extends DispatchOptions {
+	journal: RecoveryJournal;
+	read: Evidence;
+	lookup?: Evidence;
+	verifyResult: Adapters["verifyResult"];
+}
+export type Confirmation = ToolRequest & { occurred: boolean };
+export interface RecoveryReport extends DispatchReport {
+	unresolved?: ToolRequest;
+	assisted: boolean;
+	userConfirmations: number;
+	userRetries: number;
+	failures: Failure[];
+}
+
+type Check = (result: ToolResult, request: ToolRequest) => boolean;
+type Halt = "cancelled" | "stale" | "unexpected" | "missing";
+type Status = () => Promise<"cancelled" | "stale" | undefined>;
+type Copy = <T>(value: T) => T | undefined;
+
+function compatible(record: RecoveryRecord, state: RunState, matches: Check) {
+	if (
+		record.version !== state.version ||
+		record.runId !== state.runId ||
+		record.offset !== state.results.length ||
+		!Number.isSafeInteger(record.revision) ||
+		record.revision < 1 ||
+		!Number.isSafeInteger(record.userRetries) ||
+		record.userRetries < 0 ||
+		!Array.isArray(record.failures) ||
+		!Array.isArray(record.entries) ||
+		record.entries.length !== state.pending.length ||
+		!isDeepStrictEqual(record.tools, state.tools)
+	)
+		return false;
+	let pending = false;
+	for (const [i, entry] of record.entries.entries()) {
+		const call = state.pending[i];
+		if (
+			!entry ||
+			Object.keys(entry).length !== (entry.kind === "ready" ? 2 : 3) ||
+			!isDeepStrictEqual(entry.call, call) ||
+			(pending && entry.kind !== "ready")
+		)
+			return false;
+		switch (entry.kind) {
+			case "stored":
+				if (!matches(entry.result, { runId: state.runId, call })) return false;
+				break;
+			case "confirmed":
+				if (typeof entry.occurred !== "boolean") return false;
+				break;
+			case "ready":
+				pending = true;
+				break;
+			case "started":
+			case "uncertain":
+			case "waiting":
+				if (
+					!Number.isSafeInteger(entry.runRevision) ||
+					entry.runRevision < 1 ||
+					entry.runRevision > state.revision
+				)
+					return false;
+				pending = true;
+				break;
+			default:
+				return false;
+		}
+	}
+	return record.failures.every(
+		(f) =>
+			!!f &&
+			Object.keys(f).length === 2 &&
+			Number.isSafeInteger(f.index) &&
+			f.index >= 0 &&
+			f.index < record.entries.length &&
+			(f.reason === "authorization" ||
+				(record.entries[f.index].kind !== "ready" &&
+					["missing", "unexpected", "error", "failed", "interrupted"].includes(
+						f.reason,
+					))),
+	);
+}
+
+export function recoverySession(
+	options: RecoveryOptions,
+	mode: "dispatch" | "retry" | Confirmation,
+	copy: Copy,
+	matches: Check,
+) {
+	let record: RecoveryRecord;
+	let runRevision: number;
+	let unresolved: ToolRequest | undefined;
+	const { journal } = options;
+
+	async function save(next: RecoveryRecord) {
+		const previous = next.revision;
+		const updated = { ...next, revision: previous + 1 };
+		if ((await journal.commit(structuredClone(updated), previous)) !== true)
+			return false;
+		record = updated;
+		return true;
+	}
+
+	function update(index: number, entry: Entry, reason?: Failure["reason"]) {
+		const failures =
+			reason && !record.failures.some((f) => f.index === index)
+				? [...record.failures, { index, reason }]
+				: record.failures;
+		return save({
+			...record,
+			entries: record.entries.with(index, entry),
+			failures,
+		});
+	}
+
+	async function open(
+		state: RunState,
+		current: Status,
+	): Promise<Halt | "confirmed" | undefined> {
+		runRevision = state.revision;
+		const { runId, tools, version } = state;
+		const offset = state.results.length;
+		const saved = await journal.load(runId, offset);
+		const stopped = await current();
+		if (stopped) return stopped;
+		if (saved === undefined) {
+			if (mode !== "dispatch") return "stale";
+			if (
+				!(await save({
+					version,
+					runId,
+					offset,
+					tools,
+					revision: 0,
+					entries: state.pending.map((call) => ({ kind: "ready", call })),
+					failures: [],
+					userRetries: 0,
+				}))
+			)
+				return "stale";
+		} else {
+			const snapshot = copy(saved);
+			if (!snapshot || !compatible(snapshot, state, matches))
+				return "unexpected";
+			record = snapshot;
+		}
+		if (typeof mode === "object") {
+			const i = record.entries.findIndex((e) => e.kind === "waiting");
+			const entry = record.entries[i];
+			if (
+				entry?.kind !== "waiting" ||
+				entry.runRevision !== runRevision ||
+				mode.runId !== runId ||
+				typeof mode.occurred !== "boolean" ||
+				!isDeepStrictEqual(mode.call, entry.call)
+			)
+				return "stale";
+			if (
+				!(await update(i, {
+					kind: "confirmed",
+					call: entry.call,
+					occurred: mode.occurred,
+				}))
+			)
+				return "stale";
+			return (await current()) ?? "confirmed";
+		}
+		if (mode === "retry") {
+			if (
+				record.entries.some(
+					(e) => e.kind === "started" && e.runRevision === runRevision,
+				)
+			)
+				return "stale";
+			if (!(await save({ ...record, userRetries: record.userRetries + 1 })))
+				return "stale";
+		}
+	}
+
+	function claim(index: number) {
+		return update(
+			index,
+			{
+				kind: "started",
+				call: record.entries[index].call,
+				runRevision,
+			},
+			record.entries[index].kind === "started" ? "interrupted" : undefined,
+		);
+	}
+
+	function release(index: number, reason?: "authorization") {
+		return update(
+			index,
+			{ kind: "ready", call: record.entries[index].call },
+			reason,
+		);
+	}
+
+	async function remember(
+		index: number,
+		reason: "authorization" | "error" | "unexpected",
+	) {
+		if (record.failures.some((f) => f.index === index)) return true;
+		return update(index, record.entries[index], reason);
+	}
+
+	async function recheck(
+		index: number,
+		result: ToolResult,
+	): Promise<Halt | undefined> {
+		if (await verify(result)) return;
+		return (await remember(index, "unexpected")) ? "unexpected" : "stale";
+	}
+
+	async function failure(
+		index: number,
+		phase: "checking" | "reserved" | "invoked",
+	) {
+		const entry = record.entries[index];
+		if (entry.kind === "started") {
+			if (phase === "reserved") await release(index, "authorization");
+			if (phase === "invoked") await lost(index, "error");
+			return;
+		}
+		await remember(index, entry.kind === "ready" ? "authorization" : "error");
+	}
+
+	function lost(index: number, reason: Failure["reason"]) {
+		return update(
+			index,
+			{ kind: "uncertain", call: record.entries[index].call, runRevision },
+			reason,
+		);
+	}
+
+	async function store(
+		index: number,
+		result: ToolResult,
+	): Promise<Halt | undefined> {
+		if (
+			!(await update(
+				index,
+				{ kind: "stored", call: record.entries[index].call, result },
+				result.outcome.kind === "failed" ? "failed" : undefined,
+			))
+		)
+			return "stale";
+	}
+
+	async function accept(
+		index: number,
+		result: ToolResult,
+		attempted: boolean,
+	): Promise<Halt | undefined> {
+		if (!attempted) {
+			const status = await store(index, result);
+			if (status) return status;
+			return recheck(index, result);
+		}
+		if (!(await verify(result)))
+			return (await lost(index, "unexpected")) ? "unexpected" : "stale";
+		return store(index, result);
+	}
+
+	async function evidence(
+		index: number,
+		request: ToolRequest,
+		signal: AbortSignal,
+		current: Status,
+	): Promise<ToolResult | Halt | undefined> {
+		const entry = record.entries[index];
+		if (entry.kind === "ready") return mode === "retry" ? "missing" : undefined;
+		if (entry.kind === "stored")
+			return (await recheck(index, entry.result)) ?? entry.result;
+		if (entry.kind === "confirmed") {
+			const result: ToolResult = {
+				...request,
+				outcome: {
+					kind: "value",
+					value: { confirmedBy: "user", occurred: entry.occurred },
+				},
+			};
+			return (await recheck(index, result)) ?? result;
+		}
+		if (entry.kind === "started" && entry.runRevision === runRevision)
+			return "stale";
+		const waiting = entry.kind === "waiting" && mode !== "retry";
+		if (waiting && entry.runRevision === runRevision) {
+			unresolved = request;
+			return "missing";
+		}
+		if (!waiting && !(await claim(index))) return "stale";
+		try {
+			const before = await current();
+			if (before) return before;
+			let receipt = await options.read(request, signal);
+			if (!waiting && receipt === undefined && options.lookup) {
+				const stopped = await current();
+				if (stopped) return stopped;
+				receipt = await options.lookup(request, signal);
+			}
+			if (receipt === undefined) {
+				if (
+					!(await update(
+						index,
+						{ kind: "waiting", call: entry.call, runRevision },
+						"missing",
+					))
+				)
+					return "stale";
+				unresolved = request;
+				return "missing";
+			}
+			const result = copy(receipt);
+			if (!result || !matches(result, request) || !(await verify(result))) {
+				return waiting || (await lost(index, "unexpected"))
+					? "unexpected"
+					: "stale";
+			}
+			return (await store(index, result)) ?? result;
+		} catch (error) {
+			if (!waiting) await lost(index, "error");
+			throw error;
+		}
+	}
+
+	function finish(report: DispatchReport): RecoveryReport {
+		const userRetries = record?.userRetries ?? 0;
+		const userConfirmations =
+			record?.entries.filter((e) => e.kind === "confirmed").length ?? 0;
+		return {
+			...report,
+			userRetries,
+			userConfirmations,
+			assisted: userRetries > 0 || userConfirmations > 0,
+			failures: structuredClone(record?.failures ?? []),
+			...(unresolved && report.status === "missing" ? { unresolved } : {}),
+		};
+	}
+
+	async function verify(result: ToolResult) {
+		return (await options.verifyResult(structuredClone(result))) === true;
+	}
+	return { open, claim, release, lost, failure, accept, evidence, finish };
+}
