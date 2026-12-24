@@ -77,6 +77,11 @@ export type Model = (
 	signal: AbortSignal,
 	context?: ModelContext,
 ) => AsyncIterable<ModelReply>;
+export interface Compaction {
+	contextTokens: number;
+	outputTokens: number;
+	summarize(messages: ModelMessage[], signal: AbortSignal): Promise<string>;
+}
 export interface EngineSession {
 	checkpoint?: Json;
 	save(checkpoint: Json): void;
@@ -89,6 +94,7 @@ export interface Engine {
 		session?: EngineSession,
 	): AsyncIterable<Proposal>;
 	validate?(state: RunState): void;
+	compaction?(model: Model): Compaction;
 }
 export type FactSource =
 	{ document: string; value: string } | { callId: string; path?: string[] };
@@ -622,5 +628,8 @@ export function createHarness({
 			if (active.get(runId)?.controller === controller) active.delete(runId);
 		}
 	}
-	return { run };
+	return {
+		run,
+		...(engine.compaction && { compaction: engine.compaction(model) }),
+	};
 }
