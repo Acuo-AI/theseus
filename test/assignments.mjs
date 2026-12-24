@@ -749,7 +749,12 @@ async function localSupersession(stage) {
 		assert.deepEqual(journal.load("notes", 0).entries[0].result, receipts[0]);
 }
 
-async function correctedNotebook(stage, split = false, negative) {
+async function correctedNotebook(
+	stage,
+	split = false,
+	negative,
+	extraTools = [],
+) {
 	const store = assignments();
 	const journal = records((s) => [s.runId, s.offset]);
 	const ledger = [];
@@ -835,7 +840,10 @@ async function correctedNotebook(stage, split = false, negative) {
 		},
 	};
 	const owner = createAssignment(options);
-	let calls = await send(owner, notebook);
+	let calls = await send(owner, {
+		...notebook,
+		tools: [...notebook.tools, ...extraTools],
+	});
 	if (split) {
 		const { results } = await owner.dispatcher.dispatch(calls);
 		calls = await send(owner, { ...position(calls), kind: "results", results });
@@ -2303,7 +2311,315 @@ async function stopSelection(stage, cancel, engine) {
 	if (!cancel) assert.equal(next.text, answer);
 }
 
+async function mixedRecovery(split, direct, stage) {
+	const read = { id: "check", name: "read", arguments: { line: 3 } };
+	const tool = {
+		name: read.name,
+		description: "Check a line",
+		schema: { type: "object" },
+	};
+	const value = {
+		runId: "replacement",
+		call: read,
+		outcome: { kind: "value", value: "empty" },
+	};
+	const fern = { ...lines[0], id: "3", arguments: { text: "Fern" } };
+	const written = stage === "written" || stage === "receipt";
+	const append = written || stage === "before" || stage === "authorization";
+	const f = await correctedNotebook("delay", split, undefined, [tool]);
+	if (direct) delete f.options.engine;
+	f.host.failed = true;
+	f.host.saved = {
+		...f.ledger[1],
+		outcome: { kind: "failed", reason: "No receipt" },
+	};
+	f.host.alternate = value;
+	const expire = () => {
+		f.host.alternate = undefined;
+	};
+	const handler = f.options.recovery.handlers()[0];
+	let reads = 0;
+	const reader = {
+		tool,
+		authorize: (_, signal) => signal,
+		execute() {
+			reads++;
+			return value;
+		},
+	};
+	f.options.recovery.handlers = () => [handler, reader];
+	handler.authorize = async ({ call }, signal) => {
+		if (call.id === lines[1].id) {
+			f.host.failed = false;
+			f.host.saved = undefined;
+			if (stage === "before" || written) expire();
+			f.release.resolve();
+			await f.running;
+		} else if (stage === "authorization") expire();
+		return signal;
+	};
+	const commit = f.store.commit;
+	f.store.commit = (next, prior) => {
+		if (stage === "saving" && next.current.status === "answered") expire();
+		return commit(next, prior);
+	};
+	const figures = (results) =>
+		results
+			.filter((r) => r.outcome.kind === "effect")
+			.map((r) => `${r.call.arguments.text} ${r.outcome.receipt.line}`)
+			.join(", ");
+	const baseline = "Iris 1, Moss 2";
+	const full = `${baseline}, Fern 3`;
+	const observed = `${baseline}, 3 empty`;
+	f.options.model = async function* (turn, _, context) {
+		if (turn.evidence[1].outcome.kind !== "effect") {
+			yield {
+				kind: "calls",
+				calls: written ? [read, fern, lines[1]] : [read, lines[1]],
+			};
+			return;
+		}
+		const hasRead = turn.results.some((result) =>
+			isDeepStrictEqual(result, value),
+		);
+		if (turn.runId === "replacement") {
+			assert.deepEqual(turn.evidence, f.ledger.slice(0, 2));
+			assert.deepEqual(
+				turn.results.filter((r) => r.outcome.kind === "effect"),
+				f.ledger.slice(2),
+			);
+			assert.equal(hasRead, !!f.host.alternate);
+			if (context)
+				assert.equal(
+					JSON.stringify(context.messages).includes("empty"),
+					hasRead,
+				);
+			if (
+				append &&
+				!turn.results.some((result) => result.call.id === fern.id)
+			) {
+				yield { kind: "calls", calls: [fern] };
+				return;
+			}
+			if (stage === "candidate" && hasRead) expire();
+			if (stage === "progress" && hasRead) {
+				expire();
+				yield { kind: "progress", text: "Checking the third line." };
+			}
+		}
+		yield {
+			kind: "candidate",
+			text:
+				figures([...turn.evidence, ...turn.results]) +
+				(hasRead ? ", 3 empty" : ""),
+		};
+	};
+	f.options.answers = {
+		subjects: (turn) =>
+			turn.runId !== "replacement"
+				? []
+				: append
+					? [{ kind: "action", label: "Append Fern", callId: fern.id }]
+					: [{ kind: "fact", label: "Line 3", sources: [{ callId: read.id }] }],
+		claims: (text) =>
+			append
+				? [{ kind: "completed", label: "Append Fern" }]
+				: text === observed
+					? [{ kind: "value", label: "Line 3", value: "empty" }]
+					: [{ kind: "missing", label: "Line 3" }],
+	};
+	const original = await f.correct();
+	const owner = createAssignment(f.options);
+	assert.equal((await owner.dispatcher.dispatch(original)).status, "cancelled");
+	await f.suspend();
+	let event = await f.resume();
+	assert.deepEqual(
+		f.current().results,
+		written ? [value, f.ledger[2]] : [value],
+	);
+	if (stage === "authorization") {
+		assert.equal((await owner.dispatcher.dispatch(event)).status, "stale");
+		assert.equal(await owner.isCurrent(event), false);
+		event = await f.resume();
+	}
+	if (append && !written) {
+		assert.deepEqual(event.calls, [fern]);
+		await f.suspend();
+		event = await f.resume();
+		assert.equal(await owner.isCurrent(event), true);
+		const report = await owner.dispatcher.dispatch(event);
+		assert.equal(report.status, "complete");
+		assert.deepEqual(
+			f.journal.load("replacement", 1).entries[0].result,
+			f.ledger[2],
+		);
+		event = await send(owner, {
+			...position(event),
+			kind: "results",
+			results: report.results,
+		});
+	}
+	if (stage === "delivery") {
+		assert.equal(event.text, observed);
+		expire();
+		assert.equal(await owner.isCurrent(event), false);
+		assert.equal(await owner.retryDelivery(event.runId), undefined);
+		event = await f.resume();
+	}
+	if (stage === "receipt") {
+		f.ledger[2] = renewed(f.ledger[2]);
+		assert.equal(await owner.isCurrent(event), false);
+		assert.equal(await owner.retryDelivery(event.runId), undefined);
+		const waiting = await f.resume();
+		assert.equal(waiting.kind, "unresolved");
+		assert.deepEqual(waiting.request.call, fern);
+		f.host.proof = f.ledger[2];
+		event = await send(owner, {
+			...position(waiting),
+			kind: "retryReceipt",
+			request: waiting.request,
+		});
+		assert.equal(f.journal.load("replacement", 0).userRetries, 1);
+		assert.deepEqual(f.lookups, [fern.id]);
+	}
+	const expected = append ? full : stage === "fresh" ? observed : baseline;
+	assert.equal(event.text, expected);
+	assert.equal((await owner.retryDelivery(event.runId)).text, expected);
+	assert.equal(await owner.isCurrent(event), true);
+	const again = await send(createAssignment(f.options), {
+		...replace(event, "List only the lines we have."),
+		nextRunId: "again",
+	});
+	assert.equal(again.text, append ? full : baseline);
+	assert.deepEqual(
+		f.ledger.map((result) => result.call),
+		append ? [...lines, fern] : lines,
+	);
+	assert.equal(reads, 1);
+}
+
+async function pendingStop(kind, outcome, engine) {
+	const store = assignments();
+	const journal = records((record) => [record.runId, record.offset]);
+	const commit = store.commit;
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const saving = Promise.withResolvers();
+	const ack = Promise.withResolvers();
+	const rejected = outcome === "rejected" || outcome === "failed";
+	const after = outcome === "failed";
+	store.commit = (next, prior) => {
+		if (!["suspended", "cancelled"].includes(next.current.status))
+			return commit(next, prior);
+		if (!rejected) assert.equal(commit(next, prior), true);
+		saving.resolve();
+		return ack.promise.then(() => {
+			if (outcome === "lost" || after) throw new Error("No acknowledgement");
+			return !rejected;
+		});
+	};
+	const fern = { ...lines[0], arguments: { text: "Fern" } };
+	const ledger = [];
+	let grants = 0;
+	const pause = async (signal) => {
+		entered.resolve(AbortSignal.any([signal]));
+		await release.promise;
+	};
+	const handler = {
+		tool: notebook.tools[0],
+		async authorize(_, signal) {
+			grants++;
+			if (outcome === "rejected" && grants === 1) await pause(signal);
+			return signal;
+		},
+		async execute(request, { signal }) {
+			if (!after) await pause(signal);
+			signal.throwIfAborted();
+			const receipt = {
+				...request,
+				outcome: { kind: "effect", receipt: { line: ledger.length + 1 } },
+			};
+			ledger.push(receipt);
+			if (after) await pause(signal);
+			return receipt;
+		},
+	};
+	const owner = createAssignment({
+		assignmentId: "book",
+		store,
+		engine,
+		recovery: { journal, handlers: () => [handler], read: () => ledger[0] },
+		applies: () => false,
+		verifyResult: (result) => isDeepStrictEqual(result, ledger[0]),
+		async *model(turn) {
+			if (turn.results.length) yield { kind: "candidate", text: "Fern 1" };
+			else
+				yield { kind: "calls", calls: turn.runId === "notes" ? lines : [fern] };
+		},
+	});
+	const calls = await send(owner, notebook);
+	const event = await send(owner, replace(calls, "Only append Fern."));
+	const original = store.load("book");
+	const running = owner.dispatcher.dispatch(event);
+	const signal = await entered.promise;
+	const stop = send(owner, { ...position(event), kind });
+	await saving.promise;
+	assert.equal(signal.aborted, true);
+	release.resolve();
+	assert.equal((await running).status, "cancelled");
+	assert.equal(ledger.length, after ? 1 : 0);
+	ack.resolve();
+	if (rejected) {
+		await assert.rejects(stop);
+		assert.deepEqual(store.load("book"), original);
+		const report = await owner.dispatcher.dispatch(event);
+		assert.equal(report.status, "complete");
+		assert.equal(grants, after ? 1 : 2);
+		assert.deepEqual(
+			ledger.map((item) => item.call),
+			[fern],
+		);
+		assert.equal(
+			(
+				await send(owner, {
+					...position(event),
+					kind: "results",
+					results: report.results,
+				})
+			).text,
+			"Fern 1",
+		);
+	} else {
+		assert.equal(
+			(await stop).kind,
+			kind === "cancel" ? "cancelled" : "suspended",
+		);
+		assert.equal(await owner.isCurrent(event), false);
+		assert.equal(grants, 1);
+	}
+}
+
 if (!process.argv[2]) {
+	for (const kind of ["suspend", "cancel"])
+		for (const outcome of ["saved", "lost", "rejected", "failed"]) {
+			await pendingStop(kind, outcome);
+			await pendingStop(kind, outcome, dsh());
+		}
+	for (const split of [false, true])
+		for (const stage of [
+			"before",
+			"written",
+			"authorization",
+			"fresh",
+			"candidate",
+			"progress",
+			"saving",
+			"delivery",
+			"receipt",
+		]) {
+			await mixedRecovery(split, false, stage);
+			await mixedRecovery(split, true, stage);
+		}
 	for (const stage of ["current", "answer", "correction"])
 		for (const cancel of [false, true]) {
 			await stopSelection(stage, cancel);

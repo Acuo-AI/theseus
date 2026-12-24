@@ -105,6 +105,8 @@ Hold the journal acknowledgement while another worker checks its signal before w
 
 Pause tool selection while checking a trail fact, preparing an answer and correcting an unsupported draft. Cancel or correct the assignment. Check that the paused callback receives cancellation and the old answer cannot become current.
 
+Interrupt a replacement batch with a read before a completed append and again before an untouched append. Expire the read before resume, while answering and before delivery. Verify that the next append runs once, any completed receipt survives another correction and the answer uses only current facts. Hold a cancellation or suspension acknowledgement while a handler waits to write. Check the service ledger before and after releasing it. Reject the save and verify that the prior request can recover.
+
 ## Session changes
 
 Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.

@@ -30,7 +30,11 @@ export type AssignmentState = {
 	previous: RunState[];
 	unresolved?: ToolRequest;
 	deferred?: ToolRequest[];
-	proposal?: { evidence: ToolResult[]; checkpoint?: RunState["checkpoint"] };
+	proposal?: {
+		evidence: ToolResult[];
+		retained?: ToolResult[];
+		checkpoint?: RunState["checkpoint"];
+	};
 	restored?: number;
 	replaced?: RunState["pending"];
 };
@@ -82,6 +86,19 @@ function outstanding(record: AssignmentState) {
 		: [record.unresolved, ...(record.deferred ?? [])];
 }
 
+function restoredResults(record: AssignmentState) {
+	return record.current.results.slice(0, record.restored ?? 0);
+}
+
+function proposalEvidence(record: AssignmentState) {
+	const { proposal } = record;
+	if (!proposal) return [];
+	return [
+		...proposal.evidence,
+		...(proposal.retained ?? restoredResults(record)),
+	];
+}
+
 function checkRecord(record: AssignmentState, id: string) {
 	if (
 		record.assignmentId !== id ||
@@ -128,7 +145,16 @@ function checkRecord(record: AssignmentState, id: string) {
 	if (record.proposal) {
 		if (
 			!Array.isArray(record.proposal.evidence) ||
-			!record.proposal.evidence.length ||
+			(!record.proposal.evidence.length && !record.restored) ||
+			(record.proposal.retained !== undefined &&
+				(!Array.isArray(record.proposal.retained) ||
+					!record.proposal.retained.every(
+						(result) =>
+							result.runId === record.current.runId &&
+							restoredResults(record).some((prior) =>
+								isDeepStrictEqual(prior.call, result.call),
+							),
+					))) ||
 			(!record.current.pending.length &&
 				record.current.status !== "answered") ||
 			!record.proposal.evidence.every((result) =>
@@ -165,7 +191,7 @@ function withEvidence(
 function assignmentEngine(
 	engine: Engine | undefined,
 	local: AbortSignal,
-	restored = 0,
+	restored: number,
 ) {
 	if (!engine) return;
 	const continued: Engine = (turn, model, signal, session) => {
@@ -463,7 +489,7 @@ export function createAssignment(options: AssignmentOptions) {
 		if (!saved?.proposal || saved.current.runId !== event.runId)
 			return connected[method](event, local);
 		const revoke = new AbortController();
-		const evidence = saved.proposal.evidence;
+		const evidence = proposalEvidence(saved);
 		const release = observeReceipts(recovery.journal, (proof) => {
 			if (
 				evidence.some(
@@ -652,7 +678,14 @@ export function createAssignment(options: AssignmentOptions) {
 				}
 				return { evidence, request };
 			}
-			for (const previous of saved.previous) {
+			const attempts = [...saved.previous];
+			if (saved.restored)
+				attempts.push({
+					...saved.current,
+					results: restoredResults(saved),
+					pending: [],
+				});
+			for (const previous of attempts) {
 				const { runId, pending } = previous;
 				for (const [index, result] of previous.results.entries()) {
 					const request = { runId, call: result.call };
@@ -663,7 +696,8 @@ export function createAssignment(options: AssignmentOptions) {
 						evidence.push(...checked.results);
 						continue;
 					}
-					if (!(await relevant(request))) continue;
+					if (runId !== saved.current.runId && !(await relevant(request)))
+						continue;
 					const batch = await acceptedBatch(previous, index);
 					if (batch) {
 						const report = await reconcile(batch, new Set([result.call.id]));
@@ -753,15 +787,13 @@ export function createAssignment(options: AssignmentOptions) {
 	async function validProposal(saved: AssignmentState) {
 		if (!saved.proposal) return true;
 		try {
+			const evidence = proposalEvidence(saved);
 			const checked = await review(
 				saved,
-				saved.proposal.evidence,
+				evidence,
 				new AbortController().signal,
 			);
-			if (
-				checked.request ||
-				!isDeepStrictEqual(checked.evidence, saved.proposal.evidence)
-			)
+			if (checked.request || !isDeepStrictEqual(checked.evidence, evidence))
 				return false;
 		} catch (error) {
 			if (
@@ -774,6 +806,32 @@ export function createAssignment(options: AssignmentOptions) {
 		return (
 			(await current(saved.current.runId))?.revision === saved.current.revision
 		);
+	}
+
+	async function completedPrefix(prior: RunState, verified: ToolResult[]) {
+		if (!recovery || verified.length === prior.pending.length) return verified;
+		const batch = await recovery.journal.load(
+			prior.runId,
+			prior.results.length,
+		);
+		if (!batch) return verified;
+		const results = new Map(verified.map((result) => [result.call.id, result]));
+		const prefix: ToolResult[] = [];
+		for (const entry of batch.entries) {
+			if (entry.kind === "ready") break;
+			const result =
+				results.get(entry.call.id) ??
+				(entry.kind === "stored" && entry.result.outcome.kind === "value"
+					? entry.result
+					: undefined);
+			if (
+				!result ||
+				!isDeepStrictEqual(result.call, prior.pending[prefix.length])
+			)
+				throw new Error("Invalid saved operation batch");
+			prefix.push(result);
+		}
+		return prefix;
 	}
 
 	async function* rewind(
@@ -807,7 +865,10 @@ export function createAssignment(options: AssignmentOptions) {
 			if (report.unresolved) {
 				updated.proposal = saved.proposal;
 				updated.unresolved = report.unresolved;
-			} else if (!retained.length) updated.replaced = prior.pending;
+			} else {
+				retained = await completedPrefix(prior, retained);
+				if (!retained.length) updated.replaced = prior.pending;
+			}
 		}
 		if (!updated.unresolved) {
 			delete next.candidate;
@@ -881,7 +942,12 @@ export function createAssignment(options: AssignmentOptions) {
 				throw new Error(
 					"Retry the outstanding operation on the current assignment",
 				);
-			if (original.unresolved.runId === original.current.runId) {
+			if (
+				original.unresolved.runId === original.current.runId &&
+				original.current.pending.some((call) =>
+					isDeepStrictEqual(call, command.request.call),
+				)
+			) {
 				yield* rewind(original, false, command.request);
 				return;
 			}
@@ -911,14 +977,31 @@ export function createAssignment(options: AssignmentOptions) {
 			};
 		} else action = command;
 		const { runId } = action;
+		const prefix =
+			original?.current.runId === runId ? restoredResults(original) : [];
 		let evidence: ToolResult[] = [];
+		const previousEvidence = () =>
+			evidence.filter((item) => item.runId !== runId);
+		const retained = () => evidence.filter((item) => item.runId === runId);
 		let modelRevision: number;
 		let unresolved = original?.unresolved;
 		let deferred = original?.deferred;
 		const controller = new AbortController();
+		const visible =
+			original &&
+			prefix.length &&
+			(action.kind === "resume" || action.kind === "results")
+				? (
+						await inspection(
+							{ ...original, previous: [] },
+							controller.signal,
+							"journal",
+						).collect()
+					).evidence
+				: prefix;
 		let interrupted: AssignmentState | undefined;
 		async function changed(saved: AssignmentState) {
-			if (!evidence.length) return false;
+			if (!evidence.length && !prefix.length) return false;
 			const checked = await review(saved, evidence, controller.signal);
 			if (!checked.request && isDeepStrictEqual(checked.evidence, evidence))
 				return false;
@@ -933,7 +1016,7 @@ export function createAssignment(options: AssignmentOptions) {
 			engine: assignmentEngine(
 				adapters.engine,
 				controller.signal,
-				original?.current.runId === runId ? original.restored : undefined,
+				visible.length,
 			),
 			answers: answers?.correct
 				? {
@@ -947,8 +1030,28 @@ export function createAssignment(options: AssignmentOptions) {
 					}
 				: answers,
 			store: {
-				load: current,
+				async load(id) {
+					const state = await current(id);
+					return state && prefix.length
+						? {
+								...state,
+								results: [...visible, ...state.results.slice(prefix.length)],
+							}
+						: state;
+				},
 				async commit(next, previous) {
+					if (prefix.length) {
+						if (
+							next.pending.some((call) =>
+								prefix.some((item) => item.call.id === call.id),
+							)
+						)
+							throw new Error("Each call needs a unique ID");
+						next = {
+							...next,
+							results: [...prefix, ...next.results.slice(visible.length)],
+						};
+					}
 					const saved = await load();
 					const revision = saved?.revision ?? 0;
 					if (previous) {
@@ -958,6 +1061,7 @@ export function createAssignment(options: AssignmentOptions) {
 						)
 							return false;
 						if (
+							saved.current.status === "running" &&
 							(next.status === "waiting" || next.status === "answered") &&
 							(await changed(saved))
 						)
@@ -981,9 +1085,10 @@ export function createAssignment(options: AssignmentOptions) {
 						proposal = saved.proposal;
 					else if (
 						(next.status === "waiting" || next.status === "answered") &&
-						evidence.length
+						(evidence.length || prefix.length)
 					) {
-						proposal = { evidence };
+						proposal = { evidence: previousEvidence() };
+						if (prefix.length) proposal.retained = retained();
 						if (saved?.current.checkpoint !== undefined)
 							proposal.checkpoint = saved.current.checkpoint;
 					}
@@ -1011,7 +1116,9 @@ export function createAssignment(options: AssignmentOptions) {
 					return persist(
 						state,
 						controller,
-						command.kind === "correct" && !previous,
+						(command.kind === "correct" && !previous) ||
+							next.status === "cancelled" ||
+							next.status === "suspended",
 					);
 				},
 			},
@@ -1024,9 +1131,13 @@ export function createAssignment(options: AssignmentOptions) {
 				)
 					return;
 				yield* model(
-					{ ...turn, assignmentId, evidence: structuredClone(evidence) },
+					{
+						...turn,
+						assignmentId,
+						evidence: structuredClone(previousEvidence()),
+					},
 					AbortSignal.any([signal, controller.signal]),
-					withEvidence(context, evidence),
+					withEvidence(context, previousEvidence()),
 				);
 			},
 		});
@@ -1071,7 +1182,7 @@ export function createAssignment(options: AssignmentOptions) {
 				const checked = await inspect.collect(requested);
 				evidence = checked.evidence;
 				unresolved = checked.request;
-				if (unresolved) {
+				if (unresolved || !isDeepStrictEqual(visible, retained())) {
 					interrupted = saved;
 					break;
 				}

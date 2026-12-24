@@ -208,7 +208,7 @@ Return true from `applies({ runId, call }, correctedInput)` for operations whose
 
 For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Correcting or cancelling the assignment aborts local selection, answer checks, authorization and execution on that instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
 
-Storage can publish a correction before acknowledging it. While an asynchronous save is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
+Storage can publish a correction, cancellation or suspension before acknowledging it. While an asynchronous save for any of these commands is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
 
 If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. A reply that fails verification leaves the attempt unresolved, even if the reply claims the write failed. A plain `resume` checks for a newly saved receipt without repeating an inconclusive service lookup.
 
@@ -231,6 +231,8 @@ A late receipt can also change an answer or action that was already saved. For e
 If the current proposal is stale, `retryDelivery` has no answer to return. Reload the current assignment and send `resume` with its latest position, even if the store still shows the old answer or pending calls. Theseus keeps the input and run ID, checks for work already attempted and resumes with the current evidence. A partly completed batch keeps verified results. A missing receipt still needs reconciliation. A new operation requires a fresh grant.
 
 Keep the optional `proposal`, `restored` and `replaced` fields when saving or copying the record. They preserve the earlier evidence and checkpoint, the number of results kept after an interrupted batch, and any unused calls that a fresh decision can replace. Existing records still load.
+
+For an interrupted batch, `current.results` keeps each completed call in order, including a read that later expired. This keeps the next call aligned with its journal entry. The model and answer checks receive only the restored results that still verify. Theseus records that subset in `proposal.retained` and checks it again before dispatch or delivery. A later correction can still recover a write made after the expired read.
 
 If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
 
