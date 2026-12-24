@@ -4,7 +4,7 @@ import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { fullFormats } from "ajv-formats/dist/formats.js";
 import { protocolVersion } from "./index.ts";
-import { recoverySession } from "./recovery.ts";
+import { journalGuard, recoverySession } from "./recovery.ts";
 import type {
 	Confirmation,
 	RecoveryOptions,
@@ -304,7 +304,7 @@ function dispatcher(
 				const status = await recovery.open(state, current);
 				if (status === "confirmed") return { status: "complete", results };
 				if (status) return finish(status);
-			}
+			} else journalGuard(store, runId)?.(undefined, state.results.length);
 			const prior = started.get(runId);
 			if (prior && (prior.revision >= revision || prior.first === calls[0].id))
 				return finish("stale");

@@ -41,6 +41,8 @@ Run `mise run test` to exercise [installed session storage](test/sessions.mjs) i
 
 Cover a second process trying to resume the same session, a missing journal, a failed commit and an incompatible checkpoint. Check that a copy can recover while the original remains readable. For host-owned storage, interrupt after the host commits its answer and before the session sees it. Reopen from the original store and verify that the local conversation records the answer once.
 
+The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch and after a confirmed write. A missing, switched or older journal must never repeat the write. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

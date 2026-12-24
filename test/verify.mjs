@@ -122,6 +122,7 @@ function install(record, step) {
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
 		run("sessions.mjs");
+		run("session-handoffs.mjs");
 		example("dispatch.mjs", "12");
 	}
 }

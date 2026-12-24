@@ -9,7 +9,9 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { protocolVersion } from "./index.ts";
+import { watchJournal } from "./recovery.ts";
 import type {
 	Command,
 	Engine,
@@ -28,6 +30,7 @@ export type SessionScope = {
 export type SessionOptions = SessionScope & { id?: string; title?: string };
 export type SessionSummary = { id: string; title: string; lastInput: string };
 type Owner = { store?: Store; journal?: RecoveryJournal; engine?: Engine };
+type Source = "session" | "host" | "untracked";
 type Turn = Pick<
 	RunState,
 	"runId" | "revision" | "input" | "status" | "candidate"
@@ -74,6 +77,16 @@ function database(path: string) {
 				offset INTEGER NOT NULL,
 				record TEXT NOT NULL CHECK(json_valid(record)),
 				PRIMARY KEY (session, run, offset),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS handoffs (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				source TEXT NOT NULL,
+				offset INTEGER NOT NULL DEFAULT -1,
+				revision INTEGER NOT NULL DEFAULT 0,
+				stages TEXT,
+				PRIMARY KEY (session, run),
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 		`);
@@ -178,7 +191,16 @@ export function openSession(options: SessionOptions = {}) {
 		throw error;
 	}
 
+	const active = new Map<string, { source: Source; release(): void }>();
+
+	function release(runId: string) {
+		active.get(runId)?.release();
+		active.delete(runId);
+	}
+
 	function close() {
+		for (const binding of active.values()) binding.release();
+		active.clear();
 		if (db.isOpen) db.close();
 		if (lock.isOpen) lock.close();
 	}
@@ -208,6 +230,11 @@ export function openSession(options: SessionOptions = {}) {
 		db.prepare(
 			"INSERT INTO turns(session,run,title,external,state) VALUES (?,?,?,?,?)",
 		).run(id, state.runId, title, Number(external), JSON.stringify(state));
+		db.prepare("INSERT INTO handoffs(session,run,source) VALUES (?,?,?)").run(
+			id,
+			state.runId,
+			active.get(state.runId)?.source ?? "session",
+		);
 	}
 
 	function replace(state: Turn) {
@@ -235,35 +262,151 @@ export function openSession(options: SessionOptions = {}) {
 			)
 			.get(id, runId, offset);
 		if (!row) return;
-		const data: RecoveryRecord = JSON.parse(String(row.record));
-		check(
-			data?.runId === runId &&
-				data.offset === offset &&
-				data.version === protocolVersion &&
-				Number.isSafeInteger(data.revision) &&
-				data.revision > 0,
-			"Restore the original recovery journal before continuing.",
-		);
-		return data;
+		return JSON.parse(String(row.record)) as RecoveryRecord;
 	}
 
 	const missing =
 		"The recovery journal is missing. Check the outstanding operation with its host before continuing.";
+	const mismatch = "Restore the original recovery journal before continuing.";
+
+	function handoff(runId: string) {
+		const row = db
+			.prepare(
+				"SELECT source,offset,revision,stages FROM handoffs WHERE session=? AND run=?",
+			)
+			.get(id, runId);
+		check(row, mismatch);
+		return {
+			source: row.source,
+			offset: Number(row.offset),
+			revision: Number(row.revision),
+			stages: row.stages,
+		};
+	}
+
+	function stages(batch: RecoveryRecord) {
+		return JSON.stringify(batch.entries.map((entry) => entry.kind));
+	}
+
+	function verify(
+		runId: string,
+		offset: number,
+		batch: RecoveryRecord | undefined,
+	) {
+		const prior = handoff(runId);
+		check(prior.source !== "untracked", mismatch);
+		if (batch)
+			check(
+				batch.version === protocolVersion &&
+					batch.runId === runId &&
+					batch.offset === offset &&
+					Number.isSafeInteger(batch.revision) &&
+					batch.revision > 0 &&
+					Array.isArray(batch.entries) &&
+					batch.entries.every((entry) => typeof entry?.kind === "string"),
+				mismatch,
+			);
+		if (prior.offset === offset) {
+			check(batch, missing);
+			check(batch.revision >= prior.revision, mismatch);
+			if (batch.revision === prior.revision)
+				check(stages(batch) === prior.stages, mismatch);
+			else {
+				const known: string[] = JSON.parse(String(prior.stages));
+				check(
+					known.every(
+						(stage, index) =>
+							(stage !== "stored" && stage !== "confirmed") ||
+							batch.entries[index]?.kind === stage,
+					),
+					mismatch,
+				);
+			}
+		}
+		return prior;
+	}
+
+	function remember(batch: RecoveryRecord) {
+		db.prepare(
+			"UPDATE handoffs SET offset=?,revision=?,stages=? WHERE session=? AND run=?",
+		).run(batch.offset, batch.revision, stages(batch), id, batch.runId);
+	}
+
+	function selected(owner?: Owner) {
+		return (
+			owner?.journal ??
+			(!owner?.store || owner.store === store ? journal : undefined)
+		);
+	}
+
+	function sourceOf(target: RecoveryJournal | undefined): Source {
+		return target === journal ? "session" : target ? "host" : "untracked";
+	}
+
+	function watch(runId: string, owner?: Owner, pending = false) {
+		const target = selected(owner);
+		const source = sourceOf(target);
+		release(runId);
+		const detach = watchJournal(
+			owner?.store ?? store,
+			target,
+			runId,
+			(actual, offset, batch) => {
+				if (!actual && !owner?.journal && !pending) {
+					const prior = handoff(runId);
+					check(
+						prior.offset < offset ||
+							(prior.offset === offset && prior.revision === 1),
+						mismatch,
+					);
+					save(() =>
+						db
+							.prepare(
+								"UPDATE handoffs SET source='untracked',offset=?,revision=0,stages=NULL WHERE session=? AND run=?",
+							)
+							.run(offset, id, runId),
+					);
+					return;
+				}
+				check(target === actual, mismatch);
+				const prior = verify(runId, offset, batch);
+				check(prior.source === source && prior.offset <= offset, mismatch);
+				if (
+					batch &&
+					(prior.offset !== offset || prior.revision < batch.revision)
+				)
+					save(() => remember(batch));
+			},
+		);
+		active.set(runId, { source, release: detach });
+	}
+
+	function original(runId: string, owner: Owner) {
+		const target = selected(owner);
+		const { source } = handoff(runId);
+		if (source === "untracked" && !owner.journal) return;
+		check(source === sourceOf(target), mismatch);
+		return target;
+	}
 
 	function load(runId: string) {
 		const saved = entry(runId);
 		if (!saved) return;
 		check(!saved.external, "Open this conversation with its original host.");
 		const { state } = saved;
-		if (state.pending.length)
-			check(record(runId, state.results.length), missing);
+		if (state.pending.length && handoff(runId).source === "session") {
+			const offset = state.results.length;
+			const batch = record(runId, offset);
+			check(batch, missing);
+			verify(runId, offset, batch);
+		}
 		return state;
 	}
 
 	const store: Store = {
 		load,
 		commit(next, previous) {
-			return save(() => {
+			const committed = save(() => {
 				const prior = load(next.runId);
 				if (
 					(prior?.revision ?? 0) !== previous ||
@@ -273,7 +416,11 @@ export function openSession(options: SessionOptions = {}) {
 					return false;
 				if (prior) replace(next);
 				else add(next, false);
-				if (next.pending.length && !prior?.pending.length) {
+				if (
+					next.pending.length &&
+					!prior?.pending.length &&
+					handoff(next.runId).source === "session"
+				) {
 					const batch: RecoveryRecord = {
 						version: next.version,
 						runId: next.runId,
@@ -287,29 +434,46 @@ export function openSession(options: SessionOptions = {}) {
 					db.prepare(
 						"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
 					).run(id, next.runId, batch.offset, JSON.stringify(batch));
+					remember(batch);
 				}
 				return true;
 			});
+			if (committed && finished(next)) release(next.runId);
+			return committed;
 		},
 	};
 
 	const journal: RecoveryJournal = {
 		load(runId, offset) {
-			load(runId);
-			return record(runId, offset);
+			if (!entry(runId)) return;
+			const batch = record(runId, offset);
+			check(verify(runId, offset, batch).source === "session", mismatch);
+			return batch;
 		},
 		commit(next, previous) {
 			return save(() => {
+				const turn = entry(next.runId);
+				if (!turn) return false;
 				const prior = record(next.runId, next.offset);
+				const binding = verify(next.runId, next.offset, prior);
 				if (
-					!prior ||
-					prior.revision !== previous ||
+					binding.source !== "session" ||
+					next.offset < binding.offset ||
+					(prior?.revision ?? 0) !== previous ||
 					next.revision !== previous + 1
 				)
 					return false;
-				db.prepare(
-					"UPDATE journal SET record=? WHERE session=? AND run=? AND offset=?",
-				).run(JSON.stringify(next), id, next.runId, next.offset);
+				verify(next.runId, next.offset, next);
+				if (!prior) {
+					if (!turn.external) return false;
+					db.prepare(
+						"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
+					).run(id, next.runId, next.offset, JSON.stringify(next));
+				} else
+					db.prepare(
+						"UPDATE journal SET record=? WHERE session=? AND run=? AND offset=?",
+					).run(JSON.stringify(next), id, next.runId, next.offset);
+				remember(next);
 				return true;
 			});
 		},
@@ -334,18 +498,34 @@ export function openSession(options: SessionOptions = {}) {
 		return messages;
 	}
 
-	function observe(event: Event) {
+	function reflect(
+		runId: string,
+		revision: number,
+		status: Turn["status"],
+		candidate?: string,
+	) {
 		const prior = last();
 		if (
 			!prior?.external ||
 			finished(prior.state) ||
-			prior.state.runId !== event.runId ||
-			event.revision <= prior.state.revision ||
-			event.kind === "progress"
+			prior.state.runId !== runId ||
+			revision <= prior.state.revision
 		)
 			return;
-		const { input, runId } = prior.state;
-		const { revision } = event;
+		save(() =>
+			replace({
+				runId,
+				input: prior.state.input,
+				revision,
+				status,
+				...(status === "answered" ? { candidate } : {}),
+			}),
+		);
+		if (status === "answered" || status === "cancelled") release(runId);
+	}
+
+	function observe(event: Event) {
+		if (event.kind === "progress") return;
 		const status =
 			event.kind === "candidate"
 				? "answered"
@@ -355,14 +535,11 @@ export function openSession(options: SessionOptions = {}) {
 							(event.kind === "resumed" && event.pending.length)
 						? "waiting"
 						: "running";
-		save(() =>
-			replace({
-				runId,
-				input,
-				revision,
-				status,
-				...(event.kind === "candidate" ? { candidate: event.text } : {}),
-			}),
+		reflect(
+			event.runId,
+			event.revision,
+			status,
+			event.kind === "candidate" ? event.text : undefined,
 		);
 	}
 
@@ -370,33 +547,35 @@ export function openSession(options: SessionOptions = {}) {
 		const prior = last();
 		if (!prior) return;
 		const { runId } = prior.state;
-		if (!prior.external) return load(runId);
-		const state = await owner?.store?.load(runId);
+		const restore = "Restore the original host's saved run before continuing.";
+		if (!prior.external) {
+			check(!owner?.store || owner.store === store, restore);
+			return load(runId);
+		}
+		check(owner?.store && owner.store !== store, restore);
+		const state = await owner.store.load(runId);
+		if (state === undefined && prior.state.revision === 0) {
+			const target = original(runId, owner);
+			check(
+				handoff(runId).offset === -1 &&
+					(await target?.load(runId, 0)) === undefined,
+				mismatch,
+			);
+			return;
+		}
 		check(
 			state &&
 				state.runId === runId &&
 				state.version === protocolVersion &&
+				Number.isSafeInteger(state.revision) &&
+				state.revision > 0 &&
 				state.revision >= prior.state.revision &&
 				(!finished(prior.state) || state.status === prior.state.status) &&
 				(state.status !== "answered" || typeof state.candidate === "string") &&
 				state.input === prior.state.input,
-			"Restore the original host's saved run before continuing.",
+			restore,
 		);
-		if (state.status === "answered" && state.candidate !== undefined) {
-			const position = {
-				version: state.version,
-				runId,
-				revision: state.revision,
-			};
-			observe({ ...position, kind: "candidate", text: state.candidate });
-		} else if (state.status === "cancelled") {
-			observe({
-				version: state.version,
-				runId,
-				revision: state.revision,
-				kind: "cancelled",
-			});
-		}
+		reflect(runId, state.revision, state.status, state.candidate);
 		return state;
 	}
 
@@ -410,20 +589,32 @@ export function openSession(options: SessionOptions = {}) {
 			);
 		}
 		const request = { kind: "start" as const, runId: randomUUID(), input };
-		if (owner && owner.store !== store)
-			save(() =>
-				add(
-					{ runId: request.runId, input, status: "running", revision: 0 },
-					true,
-				),
-			);
-		return request;
+		watch(request.runId, owner);
+		try {
+			if (owner && owner.store !== store)
+				save(() =>
+					add(
+						{ runId: request.runId, input, status: "running", revision: 0 },
+						true,
+					),
+				);
+			return request;
+		} catch (error) {
+			release(request.runId);
+			throw error;
+		}
 	}
 
 	async function resume(
 		owner: Owner & { harness: { run(command: Command): AsyncIterable<Event> } },
 	) {
+		const prior = last();
 		const saved = await current(owner);
+		if (!saved && prior?.external && prior.state.revision === 0) {
+			const { runId, input } = prior.state;
+			watch(runId, owner);
+			return { kind: "start" as const, runId, input };
+		}
 		check(saved, "Choose a conversation with unfinished work.");
 		check(saved.status !== "cancelled", "This request was cancelled.");
 		check(
@@ -431,13 +622,29 @@ export function openSession(options: SessionOptions = {}) {
 			"This request was answered. Start a follow-up.",
 		);
 		const { runId, version } = saved;
-		if (saved.pending.length && last()?.external)
-			check(await owner.journal?.load(runId, saved.results.length), missing);
+		const target = original(runId, owner);
+		if (saved.pending.length) {
+			check(target, missing);
+			const offset = saved.results.length;
+			const batch = await target.load(runId, offset);
+			const known = verify(runId, offset, batch);
+			check(known.offset <= offset, mismatch);
+			if (batch)
+				check(
+					isDeepStrictEqual(batch.tools, saved.tools) &&
+						isDeepStrictEqual(
+							batch.entries.map((item) => item?.call),
+							saved.pending,
+						),
+					mismatch,
+				);
+		}
 		check(
 			saved.checkpoint === undefined || owner.engine,
 			"Use the original engine to resume this checkpoint.",
 		);
 		owner.engine?.validate?.(structuredClone(saved));
+		watch(runId, owner, saved.pending.length > 0);
 		let revision = saved.revision;
 		if (saved.status !== "suspended") {
 			let event: Event | undefined;
