@@ -97,16 +97,27 @@ async function competingCommits() {
 	);
 }
 
-async function evidenceFilter() {
+async function evidenceFilter(source) {
 	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
 	const irrelevant = { ...fact, call: { ...fact.call, id: "gear" } };
 	const expired = { ...fact, call: { ...fact.call, id: "forecast" } };
-	const results = [fact, irrelevant, expired];
+	const results = [irrelevant, expired, fact];
+	const verified = [];
+	const handler = {
+		tool: guide.tools[0],
+		authorize: (_, signal) => signal,
+		execute: ({ call }) => results.find((r) => r.call.id === call.id),
+	};
 	const options = {
 		store,
 		assignmentId: "hike",
-		verifyResult: (result) =>
-			!store.load("hike").previous.length || result.call.id !== "forecast",
+		recovery: { journal, handlers: () => [handler], read: () => undefined },
+		verifyResult(result) {
+			if (!store.load("hike").previous.length) return true;
+			verified.push(result.call.id);
+			return result.call.id === "map";
+		},
 		applies: ({ call }) => call.id !== "gear",
 		async *model(turn) {
 			if (turn.runId === guide.runId) {
@@ -119,6 +130,15 @@ async function evidenceFilter() {
 	};
 	const owner = createAssignment(options);
 	const initial = await send(owner, guide);
+	if (source === "journal") {
+		const report = await owner.dispatcher.dispatch(initial);
+		assert.equal(report.status, "complete");
+		const saved = journal.load(guide.runId, 0);
+		assert.equal((await send(owner, replace(initial))).text, answer);
+		assert.deepEqual(verified, ["forecast", "map"]);
+		assert.deepEqual(journal.load(guide.runId, 0), saved);
+		return;
+	}
 	const original = owner.run({
 		...position(initial),
 		kind: "results",
@@ -130,6 +150,7 @@ async function evidenceFilter() {
 	assert.equal(corrected.text, answer);
 	assert.equal((await original.next()).value.kind, "superseded");
 	assert.deepEqual(store.load("hike").previous[0].results, results);
+	assert.deepEqual(verified, ["forecast", "map"]);
 }
 
 async function race(first, engine) {
@@ -393,6 +414,25 @@ async function notebookRace(stage) {
 	const calls = await send(original, notebook);
 	const running = original.dispatcher.dispatch(calls);
 	await start.promise;
+	if (stage === "expired") {
+		proceed.resolve();
+		assert.equal((await running).status, "complete");
+		const owner = createAssignment({
+			...options,
+			verifyResult: (r) => r.call.id === lines[0].id && options.verifyResult(r),
+		});
+		const paused = await send(owner, replace(current(), lineNumbers));
+		assert.equal(paused.kind, "unresolved");
+		assert.deepEqual(paused.request, { runId: "notes", call: lines[1] });
+		assert.deepEqual(paused.evidence, [receipts[0]]);
+		assert.equal(models, 1);
+		assert.deepEqual(attempts, lines);
+		assert.deepEqual(
+			journal.load("notes", 0).entries.map((e) => e.result),
+			receipts,
+		);
+		return;
+	}
 	const next = createAssignment(options);
 	const correction = replace(
 		current(),
@@ -427,6 +467,15 @@ async function notebookRace(stage) {
 	assert.equal(current().status, "suspended");
 	assert.equal(current().candidate, undefined);
 	assert.equal(models, 1);
+	if (stage === "retry") {
+		const stillWaiting = await send(next, {
+			...position(result),
+			kind: "retryReceipt",
+			request: result.request,
+		});
+		assert.deepEqual(stillWaiting.request, result.request);
+		assert.equal(journal.load("notes", 0).userRetries, 1);
+	}
 	proceed.resolve();
 	assert.equal((await running).status, "stale");
 	assert.equal((await original.dispatcher.dispatch(calls)).status, "stale");
@@ -485,16 +534,198 @@ async function notebookRace(stage) {
 	);
 }
 
+async function waitingRetry() {
+	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
+	const attempts = [];
+	const receipts = [];
+	const lookups = [];
+	let available = false;
+	const handler = {
+		tool: notebook.tools[0],
+		authorize: (_, signal) => signal,
+		execute(request) {
+			const line = attempts.push(request.call);
+			const result = {
+				...request,
+				outcome: { kind: "effect", receipt: { line } },
+			};
+			receipts.push(result);
+			if (line === 1) return result;
+		},
+	};
+	const options = {
+		assignmentId: "book",
+		store,
+		engine: dsh(),
+		applies: () => true,
+		verifyResult: (r) => receipts.some((item) => isDeepStrictEqual(item, r)),
+		recovery: {
+			journal,
+			handlers: () => [handler],
+			read: () => undefined,
+			lookup({ call }) {
+				lookups.push(call);
+				if (available) return receipts[1];
+			},
+		},
+		async *model(turn) {
+			if (turn.runId === "notes") yield { kind: "calls", calls: lines };
+			else {
+				assert.deepEqual(turn.evidence, receipts);
+				yield { kind: "candidate", text: "Iris on line 1, Moss on line 2" };
+			}
+		},
+	};
+	const original = createAssignment(options);
+	const calls = await send(original, notebook);
+	assert.equal((await original.dispatcher.dispatch(calls)).status, "missing");
+	const waiting = await original.dispatcher.dispatch(calls);
+	assert.deepEqual(waiting.unresolved, { runId: "notes", call: lines[1] });
+	assert.equal(journal.load("notes", 0).entries[1].kind, "waiting");
+	const corrected = await send(original, replace(calls, lineNumbers));
+	assert.equal(corrected.kind, "unresolved");
+	available = true;
+	const restarted = createAssignment(options);
+	const resumed = await send(restarted, {
+		...position(corrected),
+		kind: "resume",
+	});
+	assert.equal(resumed.kind, "unresolved");
+	assert.deepEqual(resumed.evidence, [receipts[0]]);
+	assert.deepEqual(resumed.request, waiting.unresolved);
+	assert.equal(await restarted.isCurrent(resumed), true);
+	assert.equal(
+		await restarted.isCurrent({
+			...resumed,
+			request: { runId: "notes", call: lines[0] },
+		}),
+		false,
+	);
+	assert.equal(
+		(await original.dispatcher.retryDelivery(calls)).status,
+		"stale",
+	);
+	assert.deepEqual(lookups, [lines[1]]);
+	const retry = {
+		...position(resumed),
+		kind: "retryReceipt",
+		request: resumed.request,
+	};
+	await assert.rejects(
+		send(restarted, { ...retry, request: { runId: "notes", call: lines[0] } }),
+	);
+	assert.equal(journal.load("notes", 0).userRetries, 0);
+	const result = await send(createAssignment(options), retry);
+	assert.equal(result.text, "Iris on line 1, Moss on line 2");
+	await assert.rejects(send(restarted, retry));
+	assert.deepEqual(lookups, [lines[1], lines[1]]);
+	assert.deepEqual(attempts, lines);
+	const record = journal.load("notes", 0);
+	assert.equal(record.userRetries, 1);
+	assert.deepEqual(
+		record.entries.map((e) => e.result),
+		receipts,
+	);
+	assert.deepEqual(record.failures, [{ index: 1, reason: "missing" }]);
+}
+
+async function localSupersession(stage) {
+	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
+	const writes = [];
+	const receipts = [];
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const replacement = { ...lines[0], arguments: { text: "Fern" } };
+	const pause = async (signal) => {
+		entered.resolve(signal);
+		await release.promise;
+	};
+	const handler = {
+		tool: notebook.tools[0],
+		async authorize({ runId }, signal) {
+			if (runId === "notes" && stage === "permission") await pause(signal);
+			signal.throwIfAborted();
+			return new AbortController().signal;
+		},
+		async execute(request, { signal }) {
+			if (request.runId === "notes" && stage === "before") await pause(signal);
+			signal.throwIfAborted();
+			const line = writes.push(request.call.arguments.text);
+			const receipt = {
+				...request,
+				outcome: { kind: "effect", receipt: { line } },
+			};
+			receipts.push(receipt);
+			if (request.runId === "notes" && stage === "after") await pause(signal);
+			return receipt;
+		},
+	};
+	const options = {
+		assignmentId: "book",
+		store,
+		applies: () => false,
+		verifyResult: (r) => receipts.some((item) => isDeepStrictEqual(item, r)),
+		recovery: { journal, handlers: () => [handler], read: () => undefined },
+		async *model(turn) {
+			if (turn.results.length) yield { kind: "candidate", text: "Fern added." };
+			else
+				yield {
+					kind: "calls",
+					calls: turn.runId === "notes" ? lines : [replacement],
+				};
+		},
+	};
+	const original = createAssignment(options);
+	const calls = await send(original, notebook);
+	const owner = stage === "permission" ? createAssignment(options) : original;
+	const running = owner.dispatcher.dispatch(calls);
+	const signal = await entered.promise;
+	const corrected = await send(owner, replace(calls, "Append Fern instead."));
+	const report = await owner.dispatcher.dispatch(corrected);
+	assert.equal(report.status, "complete");
+	assert.equal(
+		(
+			await send(owner, {
+				...position(corrected),
+				kind: "results",
+				results: report.results,
+			})
+		).text,
+		"Fern added.",
+	);
+	release.resolve();
+	const stopped = await running;
+	assert.deepEqual(writes, stage === "after" ? ["Iris", "Fern"] : ["Fern"]);
+	assert.equal(signal.aborted, true);
+	assert.equal(stopped.status, "cancelled");
+	if (stage === "after")
+		assert.deepEqual(journal.load("notes", 0).entries[0].result, receipts[0]);
+}
+
 if (!process.argv[2]) {
 	await competingCommits();
-	await evidenceFilter();
+	await evidenceFilter("accepted");
+	await evidenceFilter("journal");
+	await waitingRetry();
+	for (const stage of ["permission", "before", "after"])
+		await localSupersession(stage);
 	for (const first of ["original", "replacement"]) {
 		await race(first);
 		await race(first, dsh());
 	}
 	await independent(false);
 	await independent(true);
-	for (const stage of ["grant", "late", "read", "missing", "overlap"])
+	for (const stage of [
+		"grant",
+		"late",
+		"read",
+		"missing",
+		"overlap",
+		"retry",
+		"expired",
+	])
 		await notebookRace(stage);
 }
 

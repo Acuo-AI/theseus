@@ -134,9 +134,19 @@ The assignment store loads by assignment ID. Its `commit(state, previousRevision
 
 Check `await guide.isCurrent(event)` before showing progress, asking permission or delivering a result. An older worker can return `superseded`. Discard that answer and retain its receipts. A delivery retry returns `saved` with the original answer and position, `superseded` for an older attempt or `undefined` while there's no answer. The host owns actual delivery. Use the assignment ID, run ID and answer revision to recognize a repeated delivery.
 
-Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks the evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt.
+Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
 
-For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Its `reconcile` path checks previously attempted operations without executing untouched calls or counting a user retry. A changed operation needs its own grant. If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. Save a late receipt under **the original operation**. Resume the suspended replacement to check it again. A user confirmation remains a user-supplied value and cannot establish a line number.
+For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. A correction aborts authorization and execution signals on that assignment instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
+
+If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. Save the full assignment record, including its optional `unresolved` request. A plain `resume` checks for a newly saved receipt without repeating an inconclusive service lookup. For a user-requested check, take the current position and original request from that event.
+
+```js
+function retryReceipt(assignment, { version, runId, revision, request }) {
+  return assignment.run({ version, runId, revision, kind: "retryReceipt", request });
+}
+```
+
+Iterate `retryReceipt(assignment, event)` as usual. The dispatcher reads the original operation, can make another authorized lookup if the receipt is missing and counts the retry in that operation's journal. It never repeats the write. A user confirmation remains a user-supplied value and cannot establish a line number.
 
 Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
 

@@ -7,6 +7,7 @@ import { protocolVersion } from "./index.ts";
 import { recoverySession } from "./recovery.ts";
 import type {
 	Confirmation,
+	Reconciliation,
 	RecoveryOptions,
 	RecoveryReport,
 } from "./recovery.js";
@@ -327,6 +328,7 @@ function dispatcher(
 						current,
 					);
 					if (restored) {
+						if (restored === "skip") continue;
 						if (typeof restored === "string")
 							return finish((await current()) ?? restored);
 						results.push(restored);
@@ -398,7 +400,7 @@ function dispatcher(
 				stopped = await current();
 				if (stopped) return finish(stopped);
 			}
-			return finish("complete");
+			return finish(results.length === calls.length ? "complete" : "missing");
 		} catch {
 			if (recovery && batch)
 				await recovery.failure(index, phase).catch(() => undefined);
@@ -419,8 +421,9 @@ export function createRecoverableDispatcher(options: RecoveryOptions) {
 		event: PendingEvent,
 		mode: "dispatch" | "retry" | "reconcile" | Confirmation,
 		signal?: AbortSignal,
+		scope?: Reconciliation,
 	): Promise<RecoveryReport> {
-		const recovery = recoverySession(options, mode, copy, matches);
+		const recovery = recoverySession(options, mode, copy, matches, scope);
 		const driver = dispatcher(options, recovery);
 		return recovery.finish(await driver.dispatch(event, signal));
 	}
@@ -430,8 +433,11 @@ export function createRecoverableDispatcher(options: RecoveryOptions) {
 			run(event, "dispatch", signal),
 		retryDelivery: (event: PendingEvent, signal?: AbortSignal) =>
 			run(event, "retry", signal),
-		reconcile: (event: PendingEvent, signal?: AbortSignal) =>
-			run(event, "reconcile", signal),
+		reconcile: (
+			event: PendingEvent,
+			signal?: AbortSignal,
+			scope?: Reconciliation,
+		) => run(event, "reconcile", signal, scope),
 		async confirm(
 			event: PendingEvent,
 			confirmation: Confirmation,

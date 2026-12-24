@@ -50,6 +50,11 @@ export interface RecoveryOptions extends DispatchOptions {
 	verifyResult: Adapters["verifyResult"];
 }
 export type Confirmation = ToolRequest & { occurred: boolean };
+export interface Reconciliation {
+	selected: ReadonlySet<string>;
+	waiting?: ToolRequest;
+	retry?: ToolRequest;
+}
 export interface RecoveryReport extends DispatchReport {
 	unresolved?: ToolRequest;
 	assisted: boolean;
@@ -133,6 +138,7 @@ export function recoverySession(
 	mode: "dispatch" | "retry" | "reconcile" | Confirmation,
 	copy: Copy,
 	matches: Check,
+	scope?: Reconciliation,
 ) {
 	let record: RecoveryRecord;
 	let runRevision: number;
@@ -214,8 +220,21 @@ export function recoverySession(
 				return "stale";
 			return (await current()) ?? "confirmed";
 		}
-		if (mode === "retry") {
+		if (scope?.retry) {
+			const { call } = scope.retry;
 			if (
+				scope.retry.runId !== runId ||
+				!scope.selected.has(call.id) ||
+				!record.entries.some(
+					(entry) =>
+						entry.kind !== "ready" && isDeepStrictEqual(entry.call, call),
+				)
+			)
+				return "stale";
+		}
+		if (mode === "retry" || scope?.retry) {
+			if (
+				mode === "retry" &&
 				record.entries.some(
 					(e) => e.kind === "started" && e.runRevision === runRevision,
 				)
@@ -287,14 +306,31 @@ export function recoverySession(
 		index: number,
 		result: ToolResult,
 	): Promise<Halt | undefined> {
-		if (
-			!(await update(
+		const entry = record.entries[index];
+		const persist = () =>
+			update(
 				index,
-				{ kind: "stored", call: record.entries[index].call, result },
+				{ kind: "stored", call: entry.call, result },
 				result.outcome.kind === "failed" ? "failed" : undefined,
-			))
+			);
+		if (await persist()) return;
+		if (entry.kind !== "started" || reconcile) return "stale";
+		const latest = copy(await journal.load(record.runId, record.offset));
+		if (
+			!latest ||
+			!Number.isSafeInteger(latest.userRetries) ||
+			latest.userRetries <= record.userRetries ||
+			latest.revision - record.revision !==
+				latest.userRetries - record.userRetries ||
+			!isDeepStrictEqual(latest, {
+				...record,
+				revision: latest.revision,
+				userRetries: latest.userRetries,
+			})
 		)
 			return "stale";
+		record = latest;
+		if (!(await persist())) return "stale";
 	}
 
 	async function accept(
@@ -317,20 +353,29 @@ export function recoverySession(
 		request: ToolRequest,
 		signal: AbortSignal,
 		current: Status,
-	): Promise<ToolResult | Halt | undefined> {
+	): Promise<ToolResult | Halt | "skip" | undefined> {
 		const entry = record.entries[index];
+		if (scope && !scope.selected.has(request.call.id)) return "skip";
 		if (entry.kind === "ready")
 			return mode === "dispatch" ? undefined : "missing";
-		if (entry.kind === "stored")
-			return (await recheck(index, entry.result)) ?? entry.result;
-		if (entry.kind === "confirmed") {
-			const result: ToolResult = {
-				...request,
-				outcome: {
-					kind: "value",
-					value: { confirmedBy: "user", occurred: entry.occurred },
-				},
-			};
+		const expired = (result: ToolResult) => {
+			if (entry.kind !== "confirmed" && result.outcome.kind !== "effect")
+				return "skip";
+			unresolved = request;
+			return "missing";
+		};
+		if (entry.kind === "stored" || entry.kind === "confirmed") {
+			const result: ToolResult =
+				entry.kind === "stored"
+					? entry.result
+					: {
+							...request,
+							outcome: {
+								kind: "value",
+								value: { confirmedBy: "user", occurred: entry.occurred },
+							},
+						};
+			if (scope) return (await verify(result)) ? result : expired(result);
 			return (await recheck(index, result)) ?? result;
 		}
 		if (
@@ -339,7 +384,11 @@ export function recoverySession(
 			entry.runRevision === runRevision
 		)
 			return "stale";
-		const waiting = entry.kind === "waiting" && mode !== "retry";
+		const waiting =
+			(entry.kind === "waiting" ||
+				isDeepStrictEqual(scope?.waiting, request)) &&
+			mode !== "retry" &&
+			!isDeepStrictEqual(scope?.retry, request);
 		if (!reconcile && waiting && entry.runRevision === runRevision) {
 			unresolved = request;
 			return "missing";
@@ -368,7 +417,9 @@ export function recoverySession(
 				return "missing";
 			}
 			const result = copy(receipt);
-			if (!result || !matches(result, request) || !(await verify(result))) {
+			const matched = result && matches(result, request);
+			if (!matched || !(await verify(result))) {
+				if (matched && scope) return expired(result);
 				return reconcile || waiting || (await lost(index, "unexpected"))
 					? "unexpected"
 					: "stale";

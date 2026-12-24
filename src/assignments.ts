@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	createHarness,
 	protocolVersion,
@@ -12,6 +13,7 @@ import {
 } from "./index.ts";
 import {
 	createRecoverableDispatcher,
+	type PendingEvent,
 	type RecoveryOptions,
 	type ToolRequest,
 } from "./tools.ts";
@@ -23,6 +25,7 @@ export type AssignmentState = {
 	revision: number;
 	current: RunState;
 	previous: RunState[];
+	unresolved?: ToolRequest;
 };
 export interface AssignmentStore {
 	load(assignmentId: string): Awaitable<AssignmentState | undefined>;
@@ -42,6 +45,7 @@ export interface AssignmentOptions extends Omit<Adapters, "model" | "store"> {
 
 export type AssignmentCommand =
 	| Command
+	| (Position & { kind: "retryReceipt"; request: ToolRequest })
 	| (Position & {
 			kind: "correct";
 			nextRunId: string;
@@ -85,6 +89,18 @@ function checkRecord(record: AssignmentState, id: string) {
 			throw new Error("Invalid assignment attempt");
 		ids.add(run.runId);
 	}
+	const request = record.unresolved;
+	if (request !== undefined) {
+		const prior = record.previous.find((run) => run.runId === request.runId);
+		if (
+			record.current.status !== "suspended" ||
+			!prior ||
+			![...prior.pending, ...prior.results.map((r) => r.call)].some((call) =>
+				isDeepStrictEqual(call, request.call),
+			)
+		)
+			throw new Error("Invalid outstanding operation");
+	}
 }
 
 function withEvidence(
@@ -108,7 +124,7 @@ export function createAssignment(options: AssignmentOptions) {
 	const { assignmentId, store, model, recovery, applies, ...adapters } =
 		options;
 	if (!assignmentId.trim()) throw new Error("Provide an assignment ID");
-	let active: { revision: number; controller: AbortController } | undefined;
+	let active = { revision: 0, controller: new AbortController() };
 
 	async function load() {
 		const saved = await store.load(assignmentId);
@@ -128,8 +144,16 @@ export function createAssignment(options: AssignmentOptions) {
 			event.kind === "superseded"
 		)
 			return false;
-		const state = await current(event.runId);
-		if (!state || event.revision !== state.revision) return false;
+		const saved = await load();
+		const state = saved?.current;
+		if (
+			!state ||
+			event.runId !== state.runId ||
+			event.revision !== state.revision
+		)
+			return false;
+		if (event.kind === "unresolved")
+			return isDeepStrictEqual(saved?.unresolved, event.request);
 		if (event.kind === "candidate" || event.kind === "saved")
 			return state.status === "answered" && state.candidate === event.text;
 		return true;
@@ -163,7 +187,7 @@ export function createAssignment(options: AssignmentOptions) {
 			};
 	}
 
-	const dispatcher =
+	const connected =
 		recovery &&
 		createRecoverableDispatcher({
 			...recovery,
@@ -171,7 +195,28 @@ export function createAssignment(options: AssignmentOptions) {
 			verifyResult: adapters.verifyResult,
 		});
 
-	async function collect(saved: AssignmentState, signal: AbortSignal) {
+	function localSignal(signal?: AbortSignal) {
+		const local = active.controller.signal;
+		return signal ? AbortSignal.any([local, signal]) : local;
+	}
+
+	const dispatcher: typeof connected = connected && {
+		discover: connected.discover,
+		dispatch: (event, signal) => connected.dispatch(event, localSignal(signal)),
+		retryDelivery: (event, signal) =>
+			connected.retryDelivery(event, localSignal(signal)),
+		reconcile: (event, signal, scope) =>
+			connected.reconcile(event, localSignal(signal), scope),
+		confirm: (event, answer, signal) =>
+			connected.confirm(event, answer, localSignal(signal)),
+	};
+
+	async function collect(
+		saved: AssignmentState,
+		signal: AbortSignal,
+		waiting?: ToolRequest,
+		retry?: ToolRequest,
+	) {
 		const evidence: ToolResult[] = [];
 		const relevant = async (request: ToolRequest) =>
 			(await applies(structuredClone(request), saved.current.input)) === true;
@@ -186,7 +231,12 @@ export function createAssignment(options: AssignmentOptions) {
 					evidence.push(result);
 				else if (result.outcome.kind === "effect") return { evidence, request };
 			}
-			if (!pending.length || !recovery) continue;
+			if (!pending.length) continue;
+			if (!recovery) {
+				if (waiting?.runId === runId && (await relevant(waiting)))
+					return { evidence, request: waiting };
+				continue;
+			}
 			const selected = new Set<string>();
 			for (const call of pending) {
 				if (await relevant({ runId, call })) selected.add(call.id);
@@ -195,14 +245,6 @@ export function createAssignment(options: AssignmentOptions) {
 			const reader = createRecoverableDispatcher({
 				...recovery,
 				handlers: () => [],
-				read: (request, signal) =>
-					selected.has(request.call.id)
-						? recovery.read(request, signal)
-						: undefined,
-				lookup: (request, signal) =>
-					selected.has(request.call.id)
-						? recovery.lookup?.(request, signal)
-						: undefined,
 				verifyResult: adapters.verifyResult,
 				store: {
 					async load(id) {
@@ -215,21 +257,25 @@ export function createAssignment(options: AssignmentOptions) {
 					},
 				},
 			});
-			const event = {
+			const event: PendingEvent = {
 				...position(previous),
-				kind: "resumed" as const,
+				kind: "resumed",
 				pending,
 			};
-			let report = await reader.reconcile(event, signal);
+			const scope = { selected, waiting };
+			let report = await reader.reconcile(
+				event,
+				signal,
+				retry?.runId === runId && selected.has(retry.call.id)
+					? { ...scope, retry }
+					: scope,
+			);
 			if (report.status === "stale" && !signal.aborted)
-				report = await reader.reconcile(event, signal);
+				report = await reader.reconcile(event, signal, scope);
 			if (report.status !== "complete" && report.status !== "missing")
 				throw new Error("Could not verify the previous operations");
-			for (const result of report.results) {
-				if (selected.has(result.call.id)) evidence.push(result);
-			}
-			if (report.unresolved && selected.has(report.unresolved.call.id))
-				return { evidence, request: report.unresolved };
+			evidence.push(...report.results);
+			if (report.unresolved) return { evidence, request: report.unresolved };
 		}
 		return { evidence };
 	}
@@ -253,7 +299,17 @@ export function createAssignment(options: AssignmentOptions) {
 				throw new Error("Stale revision. Reload this assignment.");
 		}
 		let action: Command;
-		if (command.kind === "correct") {
+		if (command.kind === "retryReceipt") {
+			if (
+				!original?.unresolved ||
+				original.current.status !== "suspended" ||
+				!isDeepStrictEqual(original.unresolved, command.request)
+			)
+				throw new Error(
+					"Retry the outstanding operation on the current assignment",
+				);
+			action = { ...position(original.current), kind: "resume" };
+		} else if (command.kind === "correct") {
 			if (!original || original.current.status === "cancelled")
 				throw new Error("Assignment stopped");
 			if (
@@ -280,6 +336,7 @@ export function createAssignment(options: AssignmentOptions) {
 		const { runId } = action;
 		let evidence: ToolResult[] = [];
 		let modelRevision: number;
+		let unresolved: ToolRequest | undefined;
 		const controller = new AbortController();
 		const worker = createHarness({
 			...adapters,
@@ -308,13 +365,16 @@ export function createAssignment(options: AssignmentOptions) {
 						current: next,
 						previous:
 							!previous && saved ? [...history, saved.current] : history,
+						...(unresolved && next.status === "suspended"
+							? { unresolved }
+							: {}),
 					};
 					if ((await store.commit(structuredClone(state), revision)) !== true)
 						return false;
-					if (!active || active.revision < state.revision) {
+					if (active.revision < state.revision) {
 						const prior = active;
 						active = { controller, revision: state.revision };
-						if (prior?.controller !== controller) prior?.controller.abort();
+						if (prior.controller !== controller) prior.controller.abort();
 					}
 					return true;
 				},
@@ -351,9 +411,15 @@ export function createAssignment(options: AssignmentOptions) {
 					(await current(runId))?.revision !== modelRevision
 				)
 					continue;
-				const checked = await collect(saved, controller.signal);
+				const checked = await collect(
+					saved,
+					controller.signal,
+					original?.unresolved,
+					command.kind === "retryReceipt" ? command.request : undefined,
+				);
 				evidence = checked.evidence;
 				if (checked.request) {
+					unresolved = checked.request;
 					for await (const paused of worker.run({
 						...position(saved.current),
 						kind: "suspend",

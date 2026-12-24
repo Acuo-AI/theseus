@@ -39,7 +39,9 @@ Check the independent notebook history as well as the model's answer. Iris and M
 
 Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and DSH, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
 
-Pause authorization and replace the target. Check that only the new grant can authorize it. Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. Only Moss should be unresolved without proof.
+Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.
+
+Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. Only Moss should be unresolved without proof. After an inconclusive lookup, plain resume must add no service read. An explicit receipt retry checks Moss alone, counts once and must still allow a late receipt to arrive.
 
 ## MCP changes
 
