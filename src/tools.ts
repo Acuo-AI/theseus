@@ -212,7 +212,8 @@ function interrupted(
 }
 
 export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
-	const started = new Map<string, { revision: number; first: string }>();
+	type Batch = { revision: number; first?: string };
+	const started = new Map<string, Batch>();
 
 	function discover() {
 		const tools = handlers().map((handler) => describe(handler.tool));
@@ -250,6 +251,8 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 		if (signal.aborted) return finish("cancelled");
 		const event = copy(input);
 		if (!event) return finish("invalid");
+		let batch: Batch | undefined;
+		let attempted = false;
 		try {
 			const { runId, revision, version } = event;
 			const calls =
@@ -274,7 +277,8 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 			const prior = started.get(runId);
 			if (prior && (prior.revision >= revision || prior.first === calls[0].id))
 				return finish("stale");
-			started.set(runId, { revision, first: calls[0].id });
+			batch = { revision, first: calls[0].id };
+			started.set(runId, batch);
 			for (const [offset, call] of calls.entries()) {
 				index = offset;
 				const tool = state.tools.find((entry) => entry.name === call.name);
@@ -312,6 +316,7 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 						outcome: { kind: "denied", reason: "Permission denied" },
 					});
 				} else {
+					attempted = true;
 					const reply = await invoke(
 						handler,
 						request,
@@ -347,6 +352,8 @@ export function createDispatcher({ store, handlers, trace }: DispatchOptions) {
 			return finish("complete");
 		} catch {
 			return finish(signal.aborted ? "cancelled" : "error");
+		} finally {
+			if (batch && !attempted) batch.first = undefined;
 		}
 	}
 	return { discover, dispatch };

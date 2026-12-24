@@ -119,7 +119,7 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 | `cancelled` | Keep returned evidence. Check which operations finished before Stop. |
 | `missing`, `unexpected` or `error` | A handler returned no result, sent a mismatched response or an adapter threw. Check with the resource owner before continuing. |
 
-For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. Pass a `resumed` event only after checking the pending calls haven't run.
+For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. If you suspend during authorization, wait for the dispatcher to settle. Pass the new `resumed` event for fresh authorization only after checking the pending calls haven't run.
 
 ### Storage and engines
 

@@ -292,7 +292,8 @@ test("Stop before handoff and while authorizing precludes all attempts", async (
 		const stop = new AbortController();
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		f.handler.authorize = async () => {
+		f.handler.authorize = async ({ call }) => {
+			f.permissions.push(call.id);
 			entered.resolve();
 			await release.promise;
 			return f.grant.signal;
@@ -310,6 +311,18 @@ test("Stop before handoff and while authorizing precludes all attempts", async (
 		assert.deepEqual(f.attempts, []);
 		assert.deepEqual(f.lines, []);
 		assert.deepEqual(f.receipts, []);
+		if (mode === "suspend") {
+			const [resume] = await f.control("resume");
+			assert.ok(resume.kind === "resumed");
+			const result = await f.dispatch(resume);
+			assert.equal(result.status, "complete");
+			assert.deepEqual(f.permissions, ["A", "A", "B"]);
+			assert.deepEqual(f.attempts, ["A", "B"]);
+			assert.deepEqual(f.lines, ["Iris", "Moss"]);
+			assert.deepEqual(result.results, f.receipts);
+			await f.deliver(result.results);
+			assert.deepEqual(f.state()?.results, f.receipts);
+		}
 	}
 });
 
