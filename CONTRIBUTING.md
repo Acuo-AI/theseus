@@ -23,6 +23,8 @@ Keep `bin.theseus` in the package manifest and lockfile in sync. The [archive bu
 
 Run `mise run test` to install in a path with spaces. The [consumer](test/verify.mjs) checks the POSIX link or Windows shims, captures help and an invalid command with a clean profile, then imports the library entries with redirected input. Check the version and exit status after the first install, the runtime-only install, the disposable upgrade and rollback. Keep the `-test-upgrade` archive separate from release builds.
 
+The [pipeline test](test/pipeline.mjs) starts the installed command with separate input and output streams. On Linux and macOS it uses Python 3's standard `pty` module to supply a real terminal for stdin. Run `mise run check` and compare the command's exit status, parsed records and effect count with the [test host's ledger](test/pipeline-host.mjs). Keep the [script interface](README.md#run-a-request-from-a-script) compatible with the independent consumer. Include missing approval, a refusal, a preauthorized action, a lost response and a late effect after Stop. Reopen each saved conversation and check what a follow-up would see. Fail the next results commit, cancellation commit and host shutdown separately. Verify that earlier effects still count exactly once.
+
 ## Run interface changes
 
 Use `mise run test` to exercise the source and the installed archive. The package test compiles a consumer against the shipped declarations. It compares local events and saved state with a worker that uses a different engine and restarts for each command. The cases include a plain reply, a calculation and a denied request. Run `mise exec -- node examples/calculator.mjs` after building to try the local handoff.
