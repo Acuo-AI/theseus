@@ -212,9 +212,8 @@ export async function run(args: string[]) {
 		const request = inputFor(options.prompt, pipe);
 		if (!request) return fail("invalid");
 		signal.throwIfAborted();
-		const { openConversation, perform, SetupError } = await import(
-			"./client.ts"
-		);
+		const { openConversation, perform, SetupError, ConnectionError } =
+			await import("./client.ts");
 		const view = observe(evidence, format);
 		let session: Conversation | undefined;
 		let completed: HostResult | undefined;
@@ -233,6 +232,17 @@ export async function run(args: string[]) {
 					onEvent: view.event,
 				});
 			} catch (error) {
+				if (!signal.aborted && error instanceof ConnectionError) {
+					view.finish(completed, signal.aborted, session);
+					return fail(
+						["setup", "missing", "credentials", "model", "storage"].includes(
+							error.code,
+						)
+							? "configuration"
+							: "failed",
+						error.message,
+					);
+				}
 				if (!signal.aborted && error instanceof SetupError)
 					return fail("configuration", error.message);
 			}

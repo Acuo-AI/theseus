@@ -109,6 +109,8 @@ export function preparePreview(directory: string) {
 		"test/session-handoffs.mjs",
 		"test/session-host.mjs",
 		"test/terminal.mjs",
+		"test/terminal-client.mjs",
+		"test/model-client.mjs",
 		"test/terminal.py",
 		"test/terminal-host.mjs",
 		"test/tool-host.mjs",

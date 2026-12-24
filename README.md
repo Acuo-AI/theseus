@@ -7,7 +7,7 @@
 
 Theseus is a portable TypeScript interface for running an agent in a script or behind an application. You provide the model, available tools, session store and result verification. A caller can change the engine without changing how it handles tool requests or verifies outcomes.
 
-This developer build runs with scripted models. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
+Run the examples offline or [connect a local or hosted model](docs/models.md) from the terminal. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
 
 ## Run the examples
 
@@ -43,7 +43,7 @@ Help prints the installed version and available commands without opening a sessi
 
 ## Run a request from a script
 
-Use a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
+To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
 
 ```sh
 npm exec --offline -- theseus run --host ./orders.mjs "When does order 218 ship?"
@@ -72,13 +72,13 @@ The last command needs approval. It exits with status 4 without sending the hold
 
 Without a prompt, stdin supplies the entire request. With a prompt, piped content goes to `createHost({ context })` separately. For example, `cat report.txt | theseus run --host ./review.mjs "Summarize this report"` gives your module the document in `context` and sends the instruction as the turn's input. Treat that document as untrusted content. Slashes and flags in the pipe stay text. To pass a prompt starting with a hyphen, put `--` before it.
 
-Use `--model local` with a host that supports that name. The factory receives `modelName` and returns the selected `modelName` on the host. A different selection causes a configuration error. The host owns its credentials and decides which requests it can authorize without a person. Keep secrets and private reasoning out of public progress and answers.
+Without `--host`, `--model` selects a saved connection for one invocation. With `--host`, the factory receives `modelName` and returns the selected `modelName` on the host. A different selection causes a configuration error. A host can supply `listModels()` for the picker and manage its own connections. To use a saved connection when the caller specifies a name, the host can call `connectModel()` and use the returned model, engine, session store and journal. The [orders example](examples/orders.mjs) does this and otherwise stays scripted. The host still decides which requests it can authorize without a person. Keep secrets and private reasoning out of public progress and answers.
 
 A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. The conversation keeps the checked reply, including an explanation if a change was denied or remains unconfirmed. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims. If shutdown fails, a denial or unconfirmed change keeps its original outcome. An otherwise successful answer exits with status 1. Inspect the host's saved records after interruption or a lost reply before sending a second request.
 
 ## Chat in the terminal
 
-Start a conversation with a configured model or select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
+Run `npm exec --offline -- theseus` and enter `/model` to set up or select a [model connection](docs/models.md). You can also select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
 
 ```sh
 npm exec --offline -- theseus --host ./orders.mjs
@@ -90,6 +90,7 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 
 | Command | Key | Action |
 | --- | --- | --- |
+| `/model` | | Choose a connection or enter `/model add` with the [connection settings](docs/models.md). |
 | `/new` | Ctrl+N | Start another conversation and keep this one. |
 | `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
 | `/help` | F1 | See the installed commands and controls. |

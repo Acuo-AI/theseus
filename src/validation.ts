@@ -12,7 +12,9 @@ export function identifier(value: unknown) {
 	return typeof value === "string" && value.trim().length > 0;
 }
 
-export function validateBatch(state: Turn, calls: ToolCall[]) {
+type Batch = Pick<Turn, "tools" | "results">;
+
+export function validateBatch(state: Batch, calls: ToolCall[]) {
 	try {
 		return validCalls(state, calls);
 	} catch {
@@ -20,7 +22,7 @@ export function validateBatch(state: Turn, calls: ToolCall[]) {
 	}
 }
 
-function validCalls(state: Turn, calls: ToolCall[]) {
+function validCalls(state: Batch, calls: ToolCall[]) {
 	if (
 		!calls.length ||
 		!Array.isArray(state.results) ||

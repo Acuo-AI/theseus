@@ -7,6 +7,7 @@ import type {
 	createHarness,
 	Engine,
 	Event,
+	Model,
 	ModelMessage,
 	Store,
 	ToolCall,
@@ -29,11 +30,19 @@ export interface HostOptions {
 	sessionId?: string;
 	history?: ModelMessage[];
 	modelName?: string;
+	connectModel?(): {
+		model: Model;
+		engine: Engine;
+		store: Store;
+		journal: RecoveryJournal;
+	};
+	listModels?(): readonly string[];
 	context?: string;
 }
 
 export interface Host {
 	modelName?: string;
+	listModels?(): readonly string[];
 	expectedEffects?(input: string): Pick<ToolCall, "name" | "arguments">[];
 	harness: ReturnType<typeof createHarness>;
 	dispatcher:

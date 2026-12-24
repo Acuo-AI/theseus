@@ -31,6 +31,7 @@ export function pack(
 
 	try {
 		mkdirSync(join(staging, ".build"));
+		mkdirSync(join(staging, "docs"));
 		for (const file of [...source.files, "LICENSE", "README.md"]) {
 			copyFileSync(file, join(staging, file));
 		}

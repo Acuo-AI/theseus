@@ -45,6 +45,7 @@
 		".build/terminal-view.js",
 		".build/terminal.js",
 		".build/approval.js",
+		".build/budget.js",
 		".build/index.js",
 		".build/index.d.ts",
 		".build/selection.js",
@@ -65,6 +66,9 @@
 		".build/dsh.d.ts",
 		"THIRD-PARTY-NOTICES.md",
 		".build/client.js",
+		".build/connections.js",
+		".build/provider.js",
+		"docs/models.md",
 		".build/run.js",
 		".build/output.js"
 	],
@@ -75,7 +79,7 @@
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
 		"preview": "node scripts/preview.ts",
-		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts test/run.test.ts test/terminal.test.ts",
+		"test": "node --test test/commands.test.ts test/package.test.ts test/runs.test.ts test/tools.test.ts test/dsh.test.ts test/recovery.test.ts test/run.test.ts test/terminal.test.ts test/connections.test.ts test/provider.test.ts",
 		"example": "node examples/collect.mjs"
 	},
 	"devDependencies": {
