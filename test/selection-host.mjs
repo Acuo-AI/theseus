@@ -11,6 +11,7 @@ export function service() {
 	};
 	const lamps = { range: true, island: false, desk: false, shelf: true };
 	let access = true;
+	let blocked;
 	let fail = false;
 	let declined = false;
 	const current = new Map();
@@ -40,23 +41,26 @@ export function service() {
 		switch (message.kind) {
 			case "configure":
 				access = message.access ?? true;
+				blocked = message.blocked;
 				declined = message.declined ?? false;
 				fail = message.fail ?? false;
 				if (message.expire) current.delete(message.expire);
 				Object.assign(lamps, message.values);
 				return true;
 			case "permission":
-				return access;
+				return access && (!blocked || message.target !== blocked);
 			case "current": {
 				const { result } = message;
 				return (
 					access &&
+					result.call.arguments.target !== blocked &&
 					isDeepStrictEqual(current.get(result.call.arguments.target), result)
 				);
 			}
 			case "execute": {
 				const { request } = message;
-				if (!access) throw new Error("Unauthorized execution");
+				if (!access || (blocked && request.call.arguments.target === blocked))
+					throw new Error("Unauthorized execution");
 				attempts.push(request);
 				const result = { ...request, outcome: perform(request.call) };
 				records.push(result);

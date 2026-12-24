@@ -51,6 +51,18 @@ function describe(results) {
 		.join(" ");
 }
 
+function claims(text) {
+	const parts = Array.from(
+		text.matchAll(/(range|island) is (on|off|denied)\./g),
+	);
+	if (parts.map(([sentence]) => sentence).join(" ") !== text) return;
+	return parts.map(([, label, state]) =>
+		state === "denied"
+			? { kind: "missing", label }
+			: { kind: "value", label, value: String(state === "on") },
+	);
+}
+
 async function connect(remote) {
 	const handle = service();
 	if (!remote)
@@ -625,17 +637,7 @@ async function checkCoverage(select, engine, mode) {
 				};
 			});
 		},
-		claims(text) {
-			const parts = Array.from(
-				text.matchAll(/(range|island) is (on|off|denied)\./g),
-			);
-			if (parts.map(([sentence]) => sentence).join(" ") !== text) return;
-			return parts.map(([, label, state]) =>
-				state === "denied"
-					? { kind: "missing", label }
-					: { kind: "value", label, value: String(state === "on") },
-			);
-		},
+		claims,
 		async correct({ turn, evidence }) {
 			corrections++;
 			assert.deepEqual(turn.results, replies);
@@ -734,9 +736,12 @@ async function checkCoverage(select, engine, mode) {
 		};
 		if (mode === "mixed") {
 			const original = structuredClone(saved);
-			saved.checkpoint.group[1].arguments.target = "shelf";
-			await assert.rejects(send(delivery), /Mismatched selection checkpoint/);
-			saved = original;
+			for (const [index, target] of ["desk", "shelf"].entries()) {
+				saved.checkpoint.group[index].arguments.target = target;
+				await assert.rejects(send(delivery), /Mismatched selection checkpoint/);
+				assert.deepEqual(requests, ["island"]);
+				saved = structuredClone(original);
+			}
 		}
 		event = await send(delivery);
 	}
@@ -785,11 +790,340 @@ async function checkCoverage(select, engine, mode) {
 		assert.ok(verified.filter((target) => target === "range").length >= 2);
 }
 
+async function checkSequence(select, engine, remote) {
+	const { send, close } = await connect(remote);
+	const observe = (target, id) => ({
+		name: read.name,
+		id,
+		arguments: { target, fact: "power" },
+	});
+	const range = "range";
+	const island = "island";
+	const both = [range, island];
+	const target = (call) => call.arguments.target;
+	async function exercise(
+		mode,
+		prior,
+		expected,
+		answer = "range is on. island is off.",
+	) {
+		await send({ kind: "configure", values: { range: true, island: false } });
+		const previous = [];
+		for (const name of prior) {
+			const request = { runId: "earlier", call: observe(name, name) };
+			const result = await send({ kind: "execute", request });
+			previous.push({ tool: read, result });
+		}
+		const header = { version: protocolVersion, runId: mode };
+		let saved;
+		const store = {
+			load: () => structuredClone(saved),
+			commit(state, revision) {
+				assert.equal(saved?.revision ?? 0, revision);
+				saved = structuredClone(state);
+				return true;
+			},
+		};
+		const authorized = [];
+		const denied = [];
+		const handler = {
+			tool: read,
+			async authorize({ call }, signal) {
+				authorized.push(target(call));
+				if (await send({ kind: "permission", target: target(call) }))
+					return signal;
+				denied.push(call);
+				return false;
+			},
+			execute: (request) => send({ kind: "execute", request }),
+		};
+		const dispatcher = createDispatcher({ store, handlers: () => [handler] });
+		const grant = new AbortController();
+		const other = new AbortController();
+		let repeated = false;
+		let corrections = 0;
+		let count = 0;
+		let harness;
+		const policy = {
+			kind: "reads",
+			reads: [read],
+			resolved: true,
+			previous,
+			async current(result) {
+				if (!(await send({ kind: "current", result }))) return false;
+				return target(result.call) === range ? grant.signal : other.signal;
+			},
+			answer(results) {
+				assert.deepEqual(
+					results.map(({ call }) => target(call)),
+					both,
+				);
+				for (const result of results)
+					assert.ok(
+						[...previous.map((p) => p.result), ...saved.results].some(
+							(record) => isDeepStrictEqual(record, result),
+						),
+					);
+				if (mode === "correction" && !corrections) return "range is off.";
+				return describe(results);
+			},
+		};
+		const answers = {
+			subjects({ results }) {
+				assert.deepEqual(results, saved.results);
+				return both.map((label) => {
+					const record = results.findLast(({ call }) => target(call) === label);
+					if (record)
+						return {
+							kind: "fact",
+							label,
+							sources: [{ callId: record.call.id }],
+						};
+					const prior = previous.find(
+						({ result }) => target(result.call) === label,
+					);
+					assert.ok(prior && !grant.signal.aborted);
+					return {
+						kind: "fact",
+						label,
+						sources: [
+							{
+								document: "Verified reading",
+								value: String(prior.result.outcome.value),
+							},
+						],
+					};
+				});
+			},
+			claims,
+			async correct({ evidence }) {
+				assert.equal(++corrections, 1);
+				assert.deepEqual(evidence, claims("range is on. island is off."));
+				grant.abort();
+				await send({ kind: "configure", blocked: range });
+				return "range is on. island is off.";
+			},
+		};
+		const adapters = {
+			store,
+			engine,
+			answers: mode === "correction" ? answers : undefined,
+			verifyResult(result) {
+				return result.outcome.kind === "denied"
+					? denied.some((call) => isDeepStrictEqual(call, result.call))
+					: send({ kind: "verify", result });
+			},
+			async *model({ results }, signal, context) {
+				assert.ok(++count <= 5);
+				if (
+					(mode === "expired" && saved.results.length === 3) ||
+					(mode === "paused" && saved.results.length === 2)
+				) {
+					const superseded = saved.results[0].call.id;
+					assert.equal(
+						results.some(({ call }) => call.id === superseded),
+						false,
+					);
+					assert.equal(
+						context?.messages.some(
+							(m) =>
+								m.callId === superseded ||
+								m.calls?.some((c) => c.id === superseded),
+						) ?? false,
+						false,
+					);
+				}
+				const ask = (name) => ({
+					kind: "calls",
+					calls: [observe(name, "request-" + count)],
+				});
+				const seen = results.map(({ call }) => target(call));
+				for (const result of results)
+					assert.ok(
+						[...previous.map((p) => p.result), ...saved.results].some(
+							(record) => isDeepStrictEqual(record, result),
+						),
+					);
+				if (!seen.length) yield ask(range);
+				else if (mode === "cancel") {
+					const stopped = await Array.fromAsync(
+						harness.run({
+							...header,
+							kind: "cancel",
+							revision: saved.revision,
+						}),
+					);
+					assert.equal(stopped.at(-1).kind, "cancelled");
+					assert.ok(signal.aborted);
+					yield ask(island);
+				} else if (!seen.includes(island)) yield ask(island);
+				else if (mode === "subset" && !repeated) {
+					repeated = true;
+					yield ask(island);
+				} else yield { kind: "candidate", text: describe(results.slice(-1)) };
+			},
+		};
+		async function run(command) {
+			harness = createHarness(select(adapters, () => policy));
+			return (await Array.fromAsync(harness.run(command))).at(-1);
+		}
+		let event = await run({
+			...header,
+			kind: "start",
+			input: "Are the kitchen lights on?",
+			instructions: "Kitchen lights range and island.",
+			tools: dispatcher.discover(),
+		});
+		const handed = [];
+		const accepted = [];
+		while (event.kind === "calls") {
+			assert.deepEqual(
+				event.calls.map(target),
+				expected.slice(handed.length, handed.length + event.calls.length),
+			);
+			handed.push(...event.calls.map(target));
+			if (mode === "resume") {
+				const paused = await run({
+					...header,
+					kind: "suspend",
+					revision: event.revision,
+				});
+				const resume = { ...header, kind: "resume", revision: paused.revision };
+				const original = structuredClone(saved);
+				saved.checkpoint.group[0].arguments.target = "desk";
+				await assert.rejects(run(resume), /Mismatched selection checkpoint/);
+				assert.equal(authorized.length, 0);
+				saved = original;
+				event = await run(resume);
+				assert.equal(event.kind, "resumed");
+				assert.deepEqual(event.pending.map(target), [island]);
+			}
+			const report = await dispatcher.dispatch(event);
+			assert.equal(report.status, "complete");
+			accepted.push(...report.results);
+			const delivery = {
+				...header,
+				kind: "results",
+				revision: event.revision,
+				results: report.results,
+			};
+			if (
+				["resume", "correction", "paused"].includes(mode) &&
+				handed.length === 1
+			) {
+				const original = structuredClone(saved);
+				saved.checkpoint.group[0].arguments.target = "desk";
+				await assert.rejects(run(delivery), /Mismatched selection checkpoint/);
+				assert.deepEqual(authorized, [island]);
+				saved = original;
+				const stream = harness.run(delivery);
+				assert.equal((await stream.next()).value.kind, "accepted");
+				await stream.return();
+				const paused = await run({
+					...header,
+					kind: "suspend",
+					revision: saved.revision,
+				});
+				const resume = {
+					...header,
+					kind: "resume",
+					revision: paused.revision,
+				};
+				const interrupted = structuredClone(saved);
+				saved.checkpoint.group.reverse();
+				await assert.rejects(run(resume), /Mismatched selection checkpoint/);
+				saved = interrupted;
+				if (mode === "paused")
+					await send({
+						kind: "configure",
+						expire: island,
+						values: { island: true },
+					});
+				event = await run(resume);
+				continue;
+			}
+			if (handed.at(-1) === island) {
+				if (mode === "expired")
+					await send({
+						kind: "configure",
+						expire: range,
+						values: { range: false },
+					});
+				if (mode === "revoked") {
+					grant.abort();
+					await send({ kind: "configure", blocked: range });
+				}
+			}
+			event = await run(delivery);
+		}
+		assert.equal(corrections, Number(mode === "correction"));
+		assert.deepEqual(handed, expected);
+		assert.deepEqual(authorized, expected);
+		assert.deepEqual(saved.results, accepted);
+		assert.equal(saved.candidate, answer ?? undefined);
+		if (mode === "cancel") {
+			assert.equal(saved.status, "cancelled");
+			assert.equal(event.kind, "started");
+		} else {
+			assert.equal(event.kind, "candidate");
+			assert.equal(event.text, answer);
+		}
+		const log = await send({ kind: "log" });
+		assert.deepEqual(
+			log.records.filter((record) => record.runId === mode),
+			accepted.filter((result) => result.outcome.kind !== "denied"),
+		);
+		assert.deepEqual(
+			log.attempts
+				.filter((attempt) => attempt.runId === mode)
+				.map(({ call }) => target(call)),
+			mode === "revoked" || mode === "correction" ? [island] : expected,
+		);
+	}
+	try {
+		await exercise("first", [range], [island]);
+		await exercise("second", [island], [range]);
+		await exercise("all", both, []);
+		await exercise("direct", [], both);
+		await exercise("subset", [], both);
+		await exercise("resume", [range], [island]);
+		await exercise(
+			"paused",
+			[range],
+			[island, island],
+			"range is on. island is on.",
+		);
+		await exercise(
+			"expired",
+			[],
+			[...both, range],
+			"range is off. island is off.",
+		);
+		await exercise(
+			"revoked",
+			[range],
+			[island, range],
+			"range is denied. island is off.",
+		);
+		await exercise(
+			"correction",
+			[range],
+			[island, range],
+			"range is denied. island is off.",
+		);
+		await exercise("cancel", [range], [], null);
+	} finally {
+		await close();
+	}
+}
+
 if (import.meta.main) {
 	const { selectTools } = await import("@acuo/theseus/selection");
 	const dsh = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
 	for (const engine of [undefined, dsh]) {
 		await checkSelection(selectTools, engine);
+		for (const remote of [false, true])
+			await checkSequence(selectTools, engine, remote);
 		for (const mode of [
 			"before-save",
 			"during-correction",

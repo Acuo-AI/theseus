@@ -53,7 +53,7 @@ Run `mise run test` to replay [the installed selection cases](test/selection.mjs
 
 Compare the model's proposals with the calls the harness saved. Then compare the calls with service attempts and the ordered results accepted by the harness. A denial is an accepted result with no execution. A failed sensor read needs a new observation. Check that a repeated question can use a current value, a changed or expired value requires a read and a revoked grant cannot supply an answer. A background handoff needs the full assignment and a verified receipt. An inline search supplies neither.
 
-Restart the harness between selecting a group and receiving its results. Cover both a model that answers directly and one that repeats just one member. Revoke a grant during dispatch, the final store read and answer correction. Verify that only affected calls need fresh authorization and that a denial never restores the earlier value.
+Request a group both together and one member at a time. Restart the harness before and after accepting the last result. Change a pending or reused target in the checkpoint and verify the run rejects it before another handoff. Cover both a model that answers directly and one that repeats just one member. Revoke a grant during dispatch, the final store read and answer correction. Verify that only affected calls need fresh authorization, a denial never restores the earlier value and superseded readings stay out of the next model input.
 
 ## Check supported answers
 
