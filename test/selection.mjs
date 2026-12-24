@@ -664,13 +664,14 @@ async function checkCoverage(select, engine, mode) {
 		reads: [read],
 		previous: fromHost ? [previous] : [],
 		current(result) {
-			if (mode === "mixed" && result.runId !== "earlier") return false;
 			assert.ok(
 				[previous.result, ...replies].some((entry) =>
 					isDeepStrictEqual(result, entry),
 				),
 			);
 			verified.push(result.call.arguments.target);
+			if (reauthorized && result.runId !== "earlier")
+				return new AbortController().signal;
 			return result.call.arguments.target === "range"
 				? grant.signal
 				: islandGrant.signal;
@@ -788,6 +789,7 @@ async function checkCoverage(select, engine, mode) {
 	);
 	if (!single && fromHost)
 		assert.ok(verified.filter((target) => target === "range").length >= 2);
+	if (!single) assert.ok(verified.includes("island"));
 }
 
 async function checkSequence(select, engine, remote) {
@@ -800,24 +802,58 @@ async function checkSequence(select, engine, remote) {
 	const range = "range";
 	const island = "island";
 	const both = [range, island];
-	const target = (call) => call.arguments.target;
+	const target = (call) => call.arguments.target ?? call.name;
 	async function exercise(
 		mode,
 		prior,
 		expected,
 		answer = "range is on. island is off.",
 	) {
+		const unavailable = [
+			"stale",
+			"expired-grant",
+			"unreachable",
+			"lost-again",
+			"late",
+			"stale-mixed",
+			"alternating",
+			"discovery-cycle",
+		].includes(mode);
+		const alternating = mode === "alternating" || mode === "changed";
+		const single =
+			(unavailable && mode !== "stale-mixed" && !alternating) ||
+			[
+				"discover",
+				"known",
+				"withdrawn",
+				"repeat",
+				"denied-repeat",
+				"failed-repeat",
+			].includes(mode);
+		const targets = single ? [range] : both;
 		await send({ kind: "configure", values: { range: true, island: false } });
+		if (mode === "denied-repeat")
+			await send({ kind: "configure", blocked: range });
 		const previous = [];
 		for (const name of prior) {
-			const request = { runId: "earlier", call: observe(name, name) };
+			const request = {
+				runId: "earlier",
+				call: observe(name, mode === "messages" ? "request-2" : name),
+			};
 			const result = await send({ kind: "execute", request });
 			previous.push({ tool: read, result });
 		}
 		const header = { version: protocolVersion, runId: mode };
 		let saved;
+		let revokeOnLoad = false;
 		const store = {
-			load: () => structuredClone(saved),
+			load() {
+				if (revokeOnLoad) {
+					revokeOnLoad = false;
+					grant.abort();
+				}
+				return structuredClone(saved);
+			},
 			commit(state, revision) {
 				assert.equal(saved?.revision ?? 0, revision);
 				saved = structuredClone(state);
@@ -835,10 +871,37 @@ async function checkSequence(select, engine, remote) {
 				denied.push(call);
 				return false;
 			},
-			execute: (request) => send({ kind: "execute", request }),
+			async execute(request) {
+				if (mode === "failed-repeat")
+					await send({ kind: "configure", fail: true });
+				if (
+					(mode === "batch" || alternating) &&
+					target(request.call) === island
+				)
+					await send({
+						kind: "configure",
+						expire: range,
+						values: { range: false },
+					});
+				if (
+					alternating &&
+					saved.results.length === 2 &&
+					target(request.call) === range
+				)
+					await send({
+						kind: "configure",
+						expire: island,
+						values: { island: mode === "changed" },
+					});
+				return send({ kind: "execute", request });
+			},
 		};
-		const dispatcher = createDispatcher({ store, handlers: () => [handler] });
-		const grant = new AbortController();
+		const directory = { ...handler, tool: members };
+		const dispatcher = createDispatcher({
+			store,
+			handlers: () => [handler, directory],
+		});
+		let grant = new AbortController();
 		const other = new AbortController();
 		let repeated = false;
 		let corrections = 0;
@@ -847,16 +910,31 @@ async function checkSequence(select, engine, remote) {
 		const policy = {
 			kind: "reads",
 			reads: [read],
+			discovery: [members],
 			resolved: true,
 			previous,
 			async current(result) {
 				if (!(await send({ kind: "current", result }))) return false;
+				if (
+					mode === "stale" ||
+					(mode === "stale-mixed" && target(result.call) === island)
+				)
+					return false;
+				if (mode === "expired-grant") return AbortSignal.abort();
+				if (mode === "unreachable")
+					throw new Error("Private verification failure");
+				if (mode === "lost-again" || mode === "late")
+					grant = new AbortController();
 				return target(result.call) === range ? grant.signal : other.signal;
 			},
 			answer(results) {
+				if (unavailable && mode !== "lost-again" && mode !== "late")
+					assert.fail("Unverified answer");
+				if (mode === "lost-again") grant.abort();
+				if (mode === "late") revokeOnLoad = true;
 				assert.deepEqual(
 					results.map(({ call }) => target(call)),
-					both,
+					targets,
 				);
 				for (const result of results)
 					assert.ok(
@@ -907,7 +985,7 @@ async function checkSequence(select, engine, remote) {
 		const adapters = {
 			store,
 			engine,
-			answers: mode === "correction" ? answers : undefined,
+			answers: mode === "correction" || unavailable ? answers : undefined,
 			verifyResult(result) {
 				return result.outcome.kind === "denied"
 					? denied.some((call) => isDeepStrictEqual(call, result.call))
@@ -915,9 +993,11 @@ async function checkSequence(select, engine, remote) {
 			},
 			async *model({ results }, signal, context) {
 				assert.ok(++count <= 5);
+				if (["stale", "expired-grant", "unreachable"].includes(mode))
+					assert.deepEqual(results, []);
 				if (
-					(mode === "expired" && saved.results.length === 3) ||
-					(mode === "paused" && saved.results.length === 2)
+					(["expired", "batch"].includes(mode) && saved.results.length === 3) ||
+					(["paused", "withdrawn"].includes(mode) && saved.results.length === 2)
 				) {
 					const superseded = saved.results[0].call.id;
 					assert.equal(
@@ -935,16 +1015,65 @@ async function checkSequence(select, engine, remote) {
 				}
 				const ask = (name) => ({
 					kind: "calls",
-					calls: [observe(name, "request-" + count)],
+					calls: [observe(name, `request-${count}`)],
 				});
-				const seen = results.map(({ call }) => target(call));
+				let seen = results.map(({ call }) => target(call));
+				if (mode === "messages" && context) {
+					const calls = context.messages.flatMap((m) => m.calls ?? []);
+					const replies = context.messages.filter((m) => m.role === "tool");
+					assert.equal(calls.length, replies.length);
+					assert.equal(
+						new Set(calls.map((call) => call.id)).size,
+						calls.length,
+					);
+					seen = replies.map(({ callId, content }) => {
+						const call = calls.find((entry) => entry.id === callId);
+						const result = results.find((record) =>
+							isDeepStrictEqual(record.call.arguments, call.arguments),
+						);
+						assert.equal(result.call.name, call.name);
+						assert.equal(content, JSON.stringify(result.outcome.value));
+						return target(call);
+					});
+					assert.deepEqual(
+						seen,
+						results.map(({ call }) => target(call)),
+					);
+				}
 				for (const result of results)
 					assert.ok(
 						[...previous.map((p) => p.result), ...saved.results].some(
 							(record) => isDeepStrictEqual(record, result),
 						),
 					);
-				if (!seen.length) yield ask(range);
+				if (
+					(["discover", "known"].includes(mode) && count === 1) ||
+					mode === "discovery-cycle"
+				)
+					yield {
+						kind: "calls",
+						calls: [
+							{
+								name: members.name,
+								id: "directory",
+								arguments: { room: "kitchen" },
+							},
+						],
+					};
+				else if ((mode === "batch" || alternating) && !seen.length)
+					yield {
+						kind: "calls",
+						calls: both.map((name) => observe(name, name)),
+					};
+				else if (
+					!seen.length ||
+					["repeat", "denied-repeat", "failed-repeat"].includes(mode)
+				)
+					yield ask(range);
+				else if (mode === "duplicate" && !repeated) {
+					repeated = true;
+					yield ask(range);
+				} else if (single) yield { kind: "candidate", text: describe(results) };
 				else if (mode === "cancel") {
 					const stopped = await Array.fromAsync(
 						harness.run({
@@ -970,7 +1099,7 @@ async function checkSequence(select, engine, remote) {
 		let event = await run({
 			...header,
 			kind: "start",
-			input: "Are the kitchen lights on?",
+			input: single ? "Is the range light on?" : "Are the kitchen lights on?",
 			instructions: "Kitchen lights range and island.",
 			tools: dispatcher.discover(),
 		});
@@ -1000,6 +1129,15 @@ async function checkSequence(select, engine, remote) {
 			}
 			const report = await dispatcher.dispatch(event);
 			assert.equal(report.status, "complete");
+			if (mode === "withdrawn" && !accepted.length)
+				await send({ kind: "configure", blocked: range, expire: range });
+			if (mode === "batch" && !accepted.length) {
+				assert.deepEqual(event.calls.map(target), both);
+				assert.equal(
+					await send({ kind: "current", result: report.results[0] }),
+					false,
+				);
+			}
 			accepted.push(...report.results);
 			const delivery = {
 				...header,
@@ -1012,6 +1150,12 @@ async function checkSequence(select, engine, remote) {
 				handed.length === 1
 			) {
 				const original = structuredClone(saved);
+				delete saved.checkpoint.engine;
+				await assert.rejects(run(delivery), /Invalid selection checkpoint/);
+				saved.checkpoint.engine = "other";
+				await assert.rejects(run(delivery), /Invalid selection checkpoint/);
+				assert.deepEqual(saved.results, []);
+				saved = structuredClone(original);
 				saved.checkpoint.group[0].arguments.target = "desk";
 				await assert.rejects(run(delivery), /Mismatched selection checkpoint/);
 				assert.deepEqual(authorized, [island]);
@@ -1077,10 +1221,43 @@ async function checkSequence(select, engine, remote) {
 			log.attempts
 				.filter((attempt) => attempt.runId === mode)
 				.map(({ call }) => target(call)),
-			mode === "revoked" || mode === "correction" ? [island] : expected,
+			mode === "denied-repeat"
+				? []
+				: mode === "withdrawn"
+					? [range]
+					: mode === "revoked" || mode === "correction"
+						? [island]
+						: expected,
 		);
 	}
 	try {
+		const unavailable = "I couldn’t verify the current information.";
+		await exercise("stale", [], [range, range], unavailable);
+		await exercise("alternating", [], [...both, ...both], unavailable);
+		await exercise(
+			"changed",
+			[],
+			[...both, ...both, range],
+			"range is off. island is on.",
+		);
+		await exercise("stale-mixed", [range], [island, island], unavailable);
+		for (const mode of ["expired-grant", "unreachable", "lost-again", "late"])
+			await exercise(mode, [range], [range], unavailable);
+		await exercise("discovery-cycle", [], [], unavailable);
+		await exercise("denied-repeat", [], [range], "range is denied.");
+		await exercise("failed-repeat", [], [range, range], "range is failed.");
+		await exercise("messages", [range], [island]);
+		await exercise("duplicate", [], both);
+		await exercise("repeat", [], [range], "range is on.");
+		await exercise("discover", [], [range], "range is on.");
+		await exercise("known", [range], [], "range is on.");
+		await exercise("withdrawn", [], [range, range], "range is denied.");
+		await exercise(
+			"batch",
+			[],
+			[...both, range],
+			"range is off. island is off.",
+		);
 		await exercise("first", [range], [island]);
 		await exercise("second", [island], [range]);
 		await exercise("all", both, []);
