@@ -33,6 +33,7 @@ export interface RecoveryRecord {
 	tools: Tool[];
 	entries: Entry[];
 	userRetries: number;
+	receiptCheck?: Pick<RunState, "runId" | "revision"> & { callId: string };
 	failures: Failure[];
 }
 export interface RecoveryJournal {
@@ -54,6 +55,7 @@ export interface Reconciliation {
 	selected: ReadonlySet<string>;
 	waiting?: ToolRequest | ToolRequest[];
 	retry?: ToolRequest;
+	requester?: Pick<RunState, "runId" | "revision">;
 }
 export interface RecoveryReport extends DispatchReport {
 	unresolved?: ToolRequest;
@@ -139,6 +141,18 @@ export function compatible(
 		!isDeepStrictEqual(record.tools, state.tools)
 	)
 		return false;
+	const check = record.receiptCheck;
+	if (
+		check !== undefined &&
+		(!check ||
+			!record.userRetries ||
+			typeof check.runId !== "string" ||
+			!check.runId.trim() ||
+			!Number.isSafeInteger(check.revision) ||
+			check.revision < 1 ||
+			!state.pending.some((call) => call.id === check.callId))
+	)
+		return false;
 	let pending = false;
 	for (const [i, entry] of record.entries.entries()) {
 		const call = state.pending[i];
@@ -219,8 +233,10 @@ export function recoverySession(
 		return true;
 	}
 
-	async function advanced() {
+	async function refresh() {
 		const latest = copy(await journal.load(record.runId, record.offset));
+		if (isDeepStrictEqual(latest, record))
+			return guard?.(journal, record.offset, record) ? "stale" : "unchanged";
 		if (
 			!latest ||
 			!compatible(latest, batch, matches) ||
@@ -237,9 +253,13 @@ export function recoverySession(
 			) ||
 			guard?.(journal, latest.offset, latest)
 		)
-			return false;
+			return "stale";
 		record = latest;
-		return true;
+		return "advanced";
+	}
+
+	async function advanced() {
+		return (await refresh()) === "advanced";
 	}
 
 	function update(index: number, entry: Entry, reason?: Failure["reason"]) {
@@ -328,6 +348,7 @@ export function recoverySession(
 		if (scope?.retry) {
 			const { call } = scope.retry;
 			const waiting = wasWaiting(scope.retry);
+			const check = scope.requester && { ...scope.requester, callId: call.id };
 			if (scope.retry.runId !== runId || !scope.selected.has(call.id))
 				return "stale";
 			for (;;) {
@@ -339,8 +360,25 @@ export function recoverySession(
 					)
 				)
 					return "stale";
-				if (await save({ ...record, userRetries: record.userRetries + 1 }))
+				if (check && isDeepStrictEqual(record.receiptCheck, check)) break;
+				try {
+					if (
+						await save({
+							...record,
+							userRetries: record.userRetries + 1,
+							...(check ? { receiptCheck: check } : {}),
+						})
+					)
+						break;
+				} catch (error) {
+					if (
+						!check ||
+						!(await advanced()) ||
+						!isDeepStrictEqual(record.receiptCheck, check)
+					)
+						throw error;
 					break;
+				}
 				if (!(await advanced()) || (await current())) return "stale";
 			}
 		} else if (mode === "retry") {
@@ -382,10 +420,28 @@ export function recoverySession(
 
 	async function remember(
 		index: number,
-		reason: "authorization" | "error" | "unexpected",
+		reason: Failure["reason"],
+		uncertain = false,
 	) {
-		if (record.failures.some((f) => f.index === index)) return true;
-		return update(index, record.entries[index], reason);
+		const entry = record.entries[index];
+		for (;;) {
+			const current = record.entries[index];
+			if (current.kind === "ready" && reason !== "authorization") return false;
+			const next: Entry =
+				uncertain &&
+				current.kind === "started" &&
+				isDeepStrictEqual(current, entry)
+					? {
+							kind: "uncertain",
+							call: current.call,
+							runRevision: current.runRevision,
+						}
+					: current;
+			if (next === current && record.failures.some((f) => f.index === index))
+				return true;
+			if (await update(index, next, reason)) return true;
+			if (!(await advanced())) return false;
+		}
 	}
 
 	async function recheck(
@@ -401,7 +457,7 @@ export function recoverySession(
 		phase: "checking" | "reserved" | "invoked",
 	) {
 		const entry = record.entries[index];
-		if (entry.kind === "started") {
+		if (entry.kind === "started" && phase !== "checking") {
 			if (phase === "reserved") await release(index, "authorization");
 			if (phase === "invoked") await lost(index, "error");
 			return;
@@ -410,11 +466,7 @@ export function recoverySession(
 	}
 
 	function lost(index: number, reason: Failure["reason"]) {
-		return update(
-			index,
-			{ kind: "uncertain", call: record.entries[index].call, runRevision },
-			reason,
-		);
+		return remember(index, reason, true);
 	}
 
 	async function store(
@@ -423,17 +475,37 @@ export function recoverySession(
 	): Promise<Halt | ToolResult> {
 		const entry = record.entries[index];
 		const saved = { kind: "stored" as const, call: entry.call, result };
-		while (
-			!(await update(
-				index,
-				saved,
-				result.outcome.kind === "failed" ? "failed" : undefined,
-			))
-		) {
-			if (entry.kind === "ready" || !(await advanced())) return "stale";
+		const reason = result.outcome.kind === "failed" ? "failed" : undefined;
+		for (;;) {
+			let failure: unknown;
+			try {
+				if (await update(index, saved, reason)) return result;
+			} catch (error) {
+				failure = error;
+			}
+			const changed = await refresh();
+			if (changed !== "advanced") {
+				if (changed === "unchanged" && entry.kind !== "ready") {
+					await remember(index, reason ?? "error", !reconcile);
+					if (reconcile) {
+						unresolved = { runId: result.runId, call: entry.call };
+						return "missing";
+					}
+				}
+				if (failure) throw failure;
+				return "stale";
+			}
 			const current = record.entries[index];
 			if (isDeepStrictEqual(current, saved)) return result;
+			if (entry.kind === "ready") return "stale";
 			if (isDeepStrictEqual(current, entry)) continue;
+			if (
+				reason &&
+				(current.kind === "stored" || current.kind === "confirmed")
+			) {
+				await remember(index, reason);
+				return "stale";
+			}
 			if (current.kind === "ready" || current.kind === "confirmed")
 				return "stale";
 			if (current.kind === "stored") {
@@ -446,7 +518,6 @@ export function recoverySession(
 				if (!(await verify(result))) return "stale";
 			}
 		}
-		return result;
 	}
 
 	async function accept(
@@ -460,6 +531,21 @@ export function recoverySession(
 		if (typeof stored === "string") return stored;
 		if (stored !== result) return "stale";
 		if (!attempted) return recheck(index, result);
+	}
+
+	function restored(
+		entry: Extract<Entry, { kind: "stored" | "confirmed" }>,
+		request: ToolRequest,
+	): ToolResult {
+		return entry.kind === "stored"
+			? entry.result
+			: {
+					...request,
+					outcome: {
+						kind: "value",
+						value: { confirmedBy: "user", occurred: entry.occurred },
+					},
+				};
 	}
 
 	async function evidence(
@@ -478,21 +564,13 @@ export function recoverySession(
 		};
 		const retry = isDeepStrictEqual(scope?.retry, request);
 		if (entry.kind === "stored" || entry.kind === "confirmed") {
-			const result: ToolResult =
-				entry.kind === "stored"
-					? entry.result
-					: {
-							...request,
-							outcome: {
-								kind: "value",
-								value: { confirmedBy: "user", occurred: entry.occurred },
-							},
-						};
+			const result = restored(entry, request);
 			if (!scope) return (await recheck(index, result)) ?? result;
 			if (await verify(result)) return result;
 			if (entry.kind === "stored" && result.outcome.kind === "value")
 				return "skip";
-			if (!retry || result.outcome.kind !== "effect") return missing();
+			if (result.outcome.kind !== "effect" || (!retry && !wasWaiting(request)))
+				return missing();
 		}
 		if (
 			!reconcile &&
@@ -530,34 +608,47 @@ export function recoverySession(
 					return scope ? "missing" : "unexpected";
 				return result;
 			};
-			let result = await read("read");
+			const sources: ("read" | "lookup")[] = ["read"];
+			if (!waiting && options.lookup) sources.push("lookup");
+			for (const source of sources) {
+				if (source === "lookup") {
+					const stopped = await current();
+					if (stopped) return stopped;
+				}
+				const result = await read(source);
+				if (result && typeof result !== "string")
+					return await store(index, result);
+				if (reconcile) {
+					const status = await refresh();
+					if (status === "stale") return status;
+					const now = record.entries[index];
+					if (status === "advanced" && !isDeepStrictEqual(entry, now)) {
+						if (now.kind === "ready") return "missing";
+						if (now.kind === "stored" || now.kind === "confirmed") {
+							const proof = restored(now, request);
+							if (await verify(proof)) return proof;
+							if (!retry) return missing();
+						}
+						if (now.kind === "waiting" && !retry) return missing();
+					}
+				}
+				if (result === "unexpected") {
+					return reconcile || waiting || (await lost(index, "unexpected"))
+						? "unexpected"
+						: "stale";
+				}
+				if (result === "missing" && !retry) break;
+			}
 			if (
-				!waiting &&
-				(result === undefined || (retry && result === "missing")) &&
-				options.lookup
-			) {
-				const stopped = await current();
-				if (stopped) return stopped;
-				result = await read("lookup");
-			}
-			if (result === undefined || result === "missing") {
-				if (
-					!reconcile &&
-					!(await update(
-						index,
-						{ kind: "waiting", call: entry.call, runRevision },
-						"missing",
-					))
-				)
-					return "stale";
-				return missing();
-			}
-			if (result === "unexpected") {
-				return reconcile || waiting || (await lost(index, "unexpected"))
-					? "unexpected"
-					: "stale";
-			}
-			return await store(index, result);
+				!reconcile &&
+				!(await update(
+					index,
+					{ kind: "waiting", call: entry.call, runRevision },
+					"missing",
+				))
+			)
+				return "stale";
+			return missing();
 		} catch (error) {
 			if (!reconcile && !waiting) await lost(index, "error");
 			throw error;

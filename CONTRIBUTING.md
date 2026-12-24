@@ -71,6 +71,10 @@ Race the late receipt against several user retries and an error rechecking Iris.
 
 Finish the original worker during a service lookup. Check which receipt survives when both verify, when one expires and when the worker loses its reply. While waiting for Moss, expire Iris's receipt, interrupt resume and check Iris again. The service should still show one lookup for Moss. Retry on either side of a released reservation and check that only the newly authorized write runs.
 
+Delay or lose the correction acknowledgement with a handler waiting to write. Check the native cancellation signal, the saved assignment and the actual notebook. Reject a save before and after an invocation. Reload the original checkpoint and check that a completed write needs no further grant.
+
+Retry Moss while Iris has expired. Check the service and journal before restoring Iris. The retry must count once and a plain resume must reuse any proof it found. Run this in shared and separate batches. Delay the original reply through several retries, then check that a late failure and a valid receipt survive together. Try a rejected receipt save and a successful one whose acknowledgement is lost.
+
 ## Session changes
 
 Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.

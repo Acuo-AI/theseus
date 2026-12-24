@@ -772,6 +772,13 @@ async function correctedNotebook(stage, split = false) {
 				entered.resolve();
 				await release.promise;
 				if (host.lost) return;
+				if (host.rejected) throw new Error("Reply unavailable");
+				if (host.malformed) return { ...result, runId: "other" };
+				if (host.failed)
+					return {
+						...request,
+						outcome: { kind: "failed", reason: "Reply unavailable" },
+					};
 			}
 			if (line === 2 && stage === "lost") return;
 			return result;
@@ -789,6 +796,7 @@ async function correctedNotebook(stage, split = false) {
 			}
 			return (
 				ledger.some((item) => isDeepStrictEqual(item, result)) ||
+				(host.failed && result.outcome.kind === "failed") ||
 				isDeepStrictEqual(host.alternate, result)
 			);
 		},
@@ -1054,7 +1062,378 @@ async function renewedReceipt(stage, source, split = false) {
 	assert.deepEqual(f.store.load("book").previous, [original]);
 }
 
+async function correctionSave(
+	outcome,
+	delayed = false,
+	phase = "before",
+	same = false,
+) {
+	const store = assignments();
+	const journal = records((s) => [s.runId, s.offset]);
+	const commit = store.commit;
+	const ready = Promise.withResolvers();
+	const persist = Promise.withResolvers();
+	const visible = Promise.withResolvers();
+	const acknowledge = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const writes = [];
+	const grants = [];
+	const receipts = [];
+	const failed = outcome === "reject" || outcome === "throw";
+	const fern = { ...lines[0], arguments: { text: "Fern" } };
+	store.commit = (next, previous) => {
+		if (next.current.runId !== "replacement" || next.current.revision !== 1)
+			return commit(next, previous);
+		ready.resolve();
+		const write = () => {
+			if (outcome === "reject") return false;
+			if (outcome === "throw") throw new Error("Save failed");
+			assert.equal(commit(next, previous), true);
+			visible.resolve();
+			return acknowledge.promise.then(() => {
+				if (outcome === "lost") throw new Error("Lost acknowledgement");
+				return outcome !== "false";
+			});
+		};
+		return delayed ? persist.promise.then(write) : write();
+	};
+	const pause = async (signal) => {
+		assert.ok(signal instanceof AbortSignal);
+		entered.resolve(AbortSignal.any([signal]));
+		await release.promise;
+		signal.throwIfAborted();
+	};
+	const handler = {
+		tool: notebook.tools[0],
+		async authorize({ runId }, signal) {
+			grants.push(runId);
+			if (grants.length === 1 && phase === "grant") await pause(signal);
+			return signal;
+		},
+		async execute(request, { signal }) {
+			if (grants.length === 1 && phase === "before") await pause(signal);
+			signal.throwIfAborted();
+			const line = writes.push(request.call.arguments.text);
+			const receipt = {
+				...request,
+				outcome: { kind: "effect", receipt: { line } },
+			};
+			receipts.push(receipt);
+			if (grants.length === 1 && phase === "after") await pause(signal);
+			return receipt;
+		},
+	};
+	const owner = createAssignment({
+		assignmentId: "book",
+		store,
+		engine: dsh(),
+		applies: () => same,
+		verifyResult: (result) =>
+			receipts.some((r) => isDeepStrictEqual(r, result)) ||
+			(result.outcome.kind === "value" &&
+				result.outcome.value.occurred === false &&
+				journal.load("notes", 0).entries[0].kind === "confirmed"),
+		recovery: {
+			journal,
+			handlers: () => [handler],
+			read: ({ runId, call }) =>
+				receipts.find(
+					(r) => r.runId === runId && isDeepStrictEqual(r.call, call),
+				),
+		},
+		async *model(turn) {
+			const proof = [...turn.evidence, ...turn.results].find(
+				(r) => r.outcome.kind === "effect",
+			);
+			if (proof) yield { kind: "candidate", text: proof.call.arguments.text };
+			else if (turn.results.length)
+				yield { kind: "calls", calls: [{ ...lines[0], id: "new" }] };
+			else
+				yield {
+					kind: "calls",
+					calls: [turn.runId === "notes" || same ? lines[0] : fern],
+				};
+		},
+	});
+	const calls = await send(owner, notebook);
+	const before = store.load("book");
+	const running = owner.dispatcher.dispatch(calls);
+	const signal = await entered.promise;
+	const changing = send(
+		owner,
+		replace(calls, same ? "Append just Iris." : "Append Fern instead."),
+	);
+	await ready.promise;
+	persist.resolve();
+	let proposed;
+	let report;
+	if (failed) {
+		await assert.rejects(changing);
+		assert.deepEqual(store.load("book"), before);
+		assert.equal(signal.aborted, delayed);
+		release.resolve();
+		report = await running;
+		proposed = calls;
+		if (delayed) {
+			assert.equal(report.status, "cancelled");
+			report = await owner.dispatcher.dispatch(calls);
+			if (phase === "before") {
+				assert.equal(report.status, "missing");
+				assert.deepEqual(writes, []);
+				assert.equal(
+					await owner.dispatcher.confirm(calls, {
+						...report.unresolved,
+						occurred: false,
+					}),
+					true,
+				);
+				const checked = await owner.dispatcher.dispatch(calls);
+				proposed = await send(owner, {
+					...position(calls),
+					kind: "results",
+					results: checked.results,
+				});
+				report = await owner.dispatcher.dispatch(proposed);
+			}
+		}
+	} else {
+		await visible.promise;
+		assert.equal(store.load("book").current.runId, "replacement");
+		if (outcome === "saved") {
+			release.resolve();
+			await running;
+		}
+		acknowledge.resolve();
+		if (outcome === "false") {
+			await assert.rejects(changing, /Stale/);
+			const suspended = await send(owner, {
+				...position(store.load("book").current),
+				kind: "suspend",
+			});
+			proposed = await send(owner, { ...position(suspended), kind: "resume" });
+		} else proposed = await changing;
+		assert.equal(signal.aborted, true);
+		release.resolve();
+		assert.equal((await running).status, "cancelled");
+		if (same && phase === "after") {
+			assert.equal(proposed.text, "Iris");
+			assert.deepEqual(writes, ["Iris"]);
+			assert.deepEqual(grants, ["notes"]);
+			return;
+		}
+		assert.deepEqual(writes, []);
+		report = await owner.dispatcher.dispatch(proposed);
+	}
+	assert.equal(report.status, "complete");
+	const answer = await send(owner, {
+		...position(proposed),
+		kind: "results",
+		results: report.results,
+	});
+	assert.equal(answer.text, failed || same ? "Iris" : "Fern");
+	assert.deepEqual(
+		grants,
+		failed
+			? delayed && phase !== "after"
+				? ["notes", "notes"]
+				: ["notes"]
+			: ["notes", "replacement"],
+	);
+	assert.deepEqual(writes, [answer.text]);
+}
+
+async function targetedRetry(split, stage) {
+	const f = await correctedNotebook(stage, split);
+	const iris = f.ledger[0];
+	const moss = f.ledger[1];
+	if (stage !== "lost") f.ledger[1] = renewed(f.ledger[1]);
+	f.waiting(await f.correct());
+	const original = f.store.load("book").previous;
+	const before = f.lookups.length;
+	f.ledger[0] = renewed(iris);
+	f.host.proof = f.ledger[1];
+	const paused = await f.retry();
+	assert.equal(paused.kind, "unresolved");
+	assert.deepEqual(paused.request, { runId: "notes", call: lines[0] });
+	assert.deepEqual(paused.evidence, [f.ledger[1]]);
+	assert.deepEqual(f.lookups.slice(before), ["2"]);
+	assert.equal(f.batch().userRetries, 1);
+	assert.deepEqual(f.batch().entries.at(-1).result, f.ledger[1]);
+	assert.deepEqual(f.store.load("book").previous, original);
+	if (split) assert.equal(f.journal.load("notes", 0).userRetries, 0);
+	f.host.proof = undefined;
+	f.host.alternate = moss;
+	await f.resume();
+	f.ledger[0] = iris;
+	await f.finished(await f.resume());
+	assert.equal(f.batch().userRetries, 1);
+	assert.deepEqual(f.lookups.slice(before), ["2"]);
+}
+
+async function journalAcknowledgement(split, stage, outcome) {
+	const checking = stage === "count";
+	const f = await correctedNotebook(checking ? "delay" : stage, split);
+	if (!checking && stage !== "lost") f.ledger[1] = renewed(f.ledger[1]);
+	f.waiting(await f.correct());
+	const before = f.lookups.length;
+	const commit = f.journal.commit;
+	let triggered = false;
+	f.journal.commit = async (next, previous) => {
+		const applies = checking
+			? next.userRetries === 1
+			: isDeepStrictEqual(next.entries.at(-1).result, f.ledger[1]);
+		if (triggered || !applies) return commit(next, previous);
+		triggered = true;
+		if (outcome === "reject") return false;
+		if (outcome === "fail") throw new Error("Save failed");
+		assert.equal(commit(next, previous), true);
+		if (checking) {
+			f.host.lost = true;
+			f.release.resolve();
+			assert.equal((await f.running).status, "stale");
+		}
+		if (outcome === "lost") throw new Error("Lost acknowledgement");
+		return false;
+	};
+	f.host.proof = f.ledger[1];
+	let retried = await f.retry();
+	assert.equal(triggered, true);
+	if (outcome === "reject" || outcome === "fail") {
+		f.waiting(retried);
+		assert.notDeepEqual(f.batch().entries.at(-1).result, f.ledger[1]);
+		f.host.saved = f.ledger[1];
+		retried = await f.resume();
+	}
+	await f.finished(retried);
+	assert.equal(f.batch().userRetries, 1);
+	assert.deepEqual(f.lookups.slice(before), ["2"]);
+	if (checking)
+		assert.deepEqual(f.batch().failures, [
+			{ index: split ? 0 : 1, reason: "missing" },
+		]);
+}
+
+async function interruptedRetry(split) {
+	const f = await correctedNotebook("lost", split);
+	const event = await f.correct();
+	f.waiting(event);
+	f.host.proof = f.ledger[1];
+	const retry = createAssignment(f.options).run({
+		...position(event),
+		kind: "retryReceipt",
+		request: event.request,
+	});
+	assert.equal((await retry.next()).value.kind, "resumed");
+	await retry.return();
+	await f.suspend();
+	f.host.proof = undefined;
+	await f.finished(await f.resume());
+	assert.equal(f.batch().userRetries, 1);
+	assert.deepEqual(f.lookups, ["2", "2"]);
+}
+
+async function proofDuringCheck(split, source) {
+	const f = await correctedNotebook("delay", split);
+	f.options.recovery[source] = async ({ call }) => {
+		(source === "read" ? f.reads : f.lookups).push(call.id);
+		f.release.resolve();
+		assert.equal((await f.running).status, "stale");
+		assert.deepEqual(f.batch().entries.at(-1).result, f.ledger[1]);
+	};
+	await f.finished(await f.correct());
+	assert.deepEqual(f.reads, ["2"]);
+	assert.deepEqual(f.lookups, source === "read" ? [] : ["2"]);
+	assert.equal(f.batch().userRetries, 0);
+}
+
+async function lateFailure(split, kind, proved, conflicts = 0) {
+	const f = await correctedNotebook("delay", split);
+	f.host[kind] = true;
+	f.waiting(await f.correct());
+	if (proved) f.host.proof = f.ledger[1];
+	const retried = await f.retry();
+	if (!proved) f.waiting(retried);
+	const commit = f.journal.commit;
+	let saves = 0;
+	f.journal.commit = async (next, previous) => {
+		if (next.entries.at(-1).kind === "uncertain" && saves++ < conflicts)
+			f.waiting(await f.retry());
+		return commit(next, previous);
+	};
+	f.release.resolve();
+	assert.equal(
+		(await f.running).status,
+		kind === "rejected" ? "error" : "stale",
+	);
+	const reason = {
+		lost: "missing",
+		rejected: "error",
+		malformed: "unexpected",
+		failed: "failed",
+	}[kind];
+	const expected = [{ index: split ? 0 : 1, reason }];
+	assert.equal(f.batch().entries.at(-1).kind, proved ? "stored" : "uncertain");
+	assert.deepEqual(f.batch().failures, expected);
+	f.host.saved = f.ledger[1];
+	await f.finished(proved ? retried : await f.resume());
+	assert.deepEqual(f.lookups, Array(2 + conflicts).fill("2"));
+	assert.equal(f.batch().userRetries, 1 + conflicts);
+	assert.deepEqual(f.batch().failures, expected);
+}
+
+async function failedReceiptSave(split, throws) {
+	const f = await correctedNotebook("delay", split);
+	f.waiting(await f.correct());
+	const commit = f.journal.commit;
+	let failed = false;
+	f.journal.commit = (next, previous) => {
+		if (!failed && next.entries.at(-1).kind === "stored") {
+			failed = true;
+			if (throws) throw new Error("Could not save receipt");
+			return false;
+		}
+		return commit(next, previous);
+	};
+	f.release.resolve();
+	assert.equal((await f.running).status, throws ? "error" : "stale");
+	assert.equal(f.batch().entries.at(-1).kind, "uncertain");
+	f.host.saved = f.ledger[1];
+	await f.finished(await f.resume());
+	assert.deepEqual(f.lookups, ["2"]);
+	assert.deepEqual(f.batch().failures, [
+		{ index: split ? 0 : 1, reason: "error" },
+	]);
+	assert.equal(f.batch().userRetries, 0);
+}
+
 if (!process.argv[2]) {
+	for (const outcome of ["saved", "lost", "false", "reject", "throw"]) {
+		await correctionSave(outcome);
+		await correctionSave(outcome, true);
+		await correctionSave(outcome, true, "grant", true);
+		await correctionSave(outcome, true, "after", true);
+	}
+	for (const split of [false, true]) {
+		await interruptedRetry(split);
+		await lateFailure(split, "lost", false, 5);
+		await lateFailure(split, "failed", true);
+		await failedReceiptSave(split, false);
+		await failedReceiptSave(split, true);
+		for (const outcome of ["false", "lost"])
+			await journalAcknowledgement(split, "count", outcome);
+		for (const stage of ["lost", "stored", "accepted"])
+			for (const outcome of ["false", "lost", "reject", "fail"])
+				await journalAcknowledgement(split, stage, outcome);
+		for (const stage of ["lost", "stored", "accepted"])
+			await targetedRetry(split, stage);
+		for (const source of ["read", "lookup"])
+			await proofDuringCheck(split, source);
+		for (const kind of ["lost", "rejected", "malformed"]) {
+			await lateFailure(split, kind, false);
+			await lateFailure(split, kind, true);
+		}
+	}
 	for (const outcome of [
 		{ kind: "value", value: "Moss" },
 		{ kind: "denied", reason: "Declined" },

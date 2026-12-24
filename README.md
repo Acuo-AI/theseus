@@ -186,6 +186,8 @@ Return true from `applies({ runId, call }, correctedInput)` for operations whose
 
 For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. A correction aborts authorization and execution signals on that assignment instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
 
+Storage can publish a correction before acknowledging it. While an asynchronous save is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
+
 If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. A reply that fails verification leaves the attempt unresolved, even if the reply claims the write failed. A plain `resume` checks for a newly saved receipt without repeating an inconclusive service lookup.
 
 Save the full assignment record, including `unresolved` and `deferred` when present. If Iris's receipt expires while Moss is outstanding, Iris becomes the current request and Moss stays in `deferred`. Retrying Iris won't repeat the service lookup for Moss, even if the host restarts during resume. For a user-requested check, take the latest suspended position and the current outstanding request.
@@ -196,9 +198,9 @@ function retryReceipt(assignment, { version, runId, revision, request }) {
 }
 ```
 
-Iterate `retryReceipt(assignment, event)` as usual. The dispatcher counts one retry in the original journal. If the receipt is missing or has expired, it checks `read` and can make another authorized `lookup` for that operation alone. A verified replacement receipt stays in the journal, even for a result the previous run already accepted. The original run and its checkpoint remain unchanged.
+Iterate `retryReceipt(assignment, event)` as usual. The dispatcher checks the requested receipt first, even if an earlier receipt has since expired. It counts one retry in the original journal and saves the check with the requesting run, revision and call so a lost acknowledgement won't count it twice. If proof is missing or has expired, it checks `read` and can make another authorized `lookup` for that operation alone. Before reporting a missing receipt, it checks for proof the other worker just saved. A verified replacement receipt stays in the journal, even for a result the previous run already accepted. The original run and its checkpoint remain unchanged.
 
-If two workers return proof of the same operation, Theseus keeps the first saved receipt that still verifies. A fresh receipt can replace expired proof or resolve an uncertain outcome. Theseus never repeats the service lookup or write to resolve a save conflict. A user confirmation remains a user-supplied value and cannot establish a line number.
+If two workers return proof of the same operation, Theseus keeps the first saved receipt that still verifies. A fresh receipt can replace expired proof or resolve an uncertain outcome. The journal retains the first failure alongside any later proof. Theseus never repeats the service lookup or write to resolve a save conflict. A user confirmation remains a user-supplied value and cannot establish a line number.
 
 If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
 
