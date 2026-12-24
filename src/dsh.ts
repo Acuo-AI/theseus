@@ -51,7 +51,10 @@ function asCall(id: string, name: string, args: string): ToolCall {
 	ensure(typeof args === "string", "Invalid tool arguments");
 	const input = JSON.parse(args);
 	ensure(
-		input && typeof input === "object" && !Array.isArray(input),
+		input &&
+			typeof input === "object" &&
+			!Array.isArray(input) &&
+			JSON.stringify(input) === args,
 		"Invalid tool arguments",
 	);
 	return { id, name, arguments: input };
@@ -120,9 +123,13 @@ function matchesContent(text: string, outcome: ToolResult["outcome"]) {
 		(outcome.kind === "value" && typeof outcome.value !== "string")
 	) {
 		try {
-			return isDeepStrictEqual(
-				JSON.parse(text),
-				outcome.kind === "effect" ? outcome.receipt : outcome.value,
+			const saved = JSON.parse(text);
+			return (
+				JSON.stringify(saved) === text &&
+				isDeepStrictEqual(
+					saved,
+					outcome.kind === "effect" ? outcome.receipt : outcome.value,
+				)
 			);
 		} catch {
 			return false;

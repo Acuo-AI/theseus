@@ -664,3 +664,50 @@ test("a saved tool result cannot add a call to the model's history", async () =>
 	assert.equal(h.state().candidate, "Checked.");
 	assert.equal(requests, 3);
 });
+
+test("a second value under the same JSON key cannot enter model history", async () => {
+	let requests = 0;
+	const h = harness(async function* (turn) {
+		requests++;
+		if (!turn.results.length)
+			yield { kind: "calls", calls: [write, read("first")] };
+		else if (turn.results.length === 2)
+			yield { kind: "calls", calls: [read("check")] };
+		else yield { kind: "candidate", text: "Checked." };
+	});
+	function replies() {
+		const checkpoint = h.state().checkpoint as {
+			events: {
+				type: string;
+				data: { message: { content: { text: string }[] } };
+			}[];
+		};
+		return checkpoint.events
+			.filter((e) => e.type === "tool/result")
+			.map((e) => e.data.message.content[0]);
+	}
+	await h.send(start);
+	await h.submit([
+		{ kind: "effect", receipt: { line: 1 } },
+		{ kind: "value", value: [{ line: 1 }] },
+	]);
+	replies()[0].text = '{"line":2,"line":1}';
+	await assert.rejects(
+		h.submit([{ kind: "value", value: "Saved" }]),
+		/Mismatched saved result/,
+	);
+	assert.equal(h.state().revision, 4);
+	await h.send({ ...run, kind: "suspend", revision: 4 });
+	const resume = { ...run, kind: "resume", revision: 5 } as const;
+	await assert.rejects(h.send(resume), /Mismatched saved result/);
+	replies()[0].text = '{"line":1}';
+	replies()[1].text = '[{"line":2,"line":1}]';
+	await assert.rejects(h.send(resume), /Mismatched saved result/);
+	assert.equal(h.state().revision, 5);
+	assert.equal(requests, 2);
+	replies()[1].text = '[{"line":1}]';
+	await h.send(resume);
+	await h.submit([{ kind: "value", value: "Saved" }]);
+	assert.equal(h.state().candidate, "Checked.");
+	assert.equal(requests, 3);
+});
