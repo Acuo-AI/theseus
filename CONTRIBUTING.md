@@ -29,6 +29,16 @@ Use `mise run test` to exercise the source and the installed archive. The packag
 
 Keep the host's record of actions independent from model output. Cover rejected results, cancellation and stale deliveries when changing a run transition. A change to the wire format needs a compatibility check against saved state.
 
+## Shared host
+
+Run `mise exec -- node examples/orders.mjs` after building. Expect `Order 218 ships on May 12.` Run `mise run test` for the [installed consumers](test/orders-host.mjs). Compare the direct factory with the explicitly loaded module. Check the question, arguments, events and answer against the host's order records. An approved hold needs one attempt and one change. Denial, revocation and a missing decision must have no effect. Restart with the original journal after losing a reply and verify the hold happened once.
+
+Revoke permission while the journal saves the attempt. Expect one verified denial and zero attempts. Revoke again in a separate run after the hold and check that the receipt survives. Exercise both callers through restart and Stop during generation, authorization and execution, including a late receipt. Check that the host closes on failure and that selecting an invalid module never falls back to another host.
+
+Delay the store read for cancellation. Trigger Stop just before the model yields progress and again from the progress callback in a separate run. In both cases the model should see its signal abort before its generator closes. Expect one cancellation event and no late answer.
+
+Check both write orders. When cancellation is visible before the store acknowledges it, the old model must still see Stop, even if it was saving a reply. When an answer wins, keep that answer. No delayed cancellation can read or write after the host closes. If a tool proposal wins the first write, Stop must still prevent dispatch.
+
 ## Tool dispatch
 
 Run `mise exec -- node examples/dispatch.mjs` after building to exercise the local calculator. Run `mise run test` to compare it with an authorized child process. The installed test sends the same calculation to [the scripted host](test/tool-host.mjs), checks both answers and counts requests, attempts and recorded writes separately. For appends the host checks permission at approval and again at execution. Test approval, denial and withdrawal between those checks. Only the approved case can create a line and a receipt.

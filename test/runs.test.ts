@@ -389,6 +389,37 @@ test("stop suppresses a handoff when a remote commit acknowledges late", async (
 	assert.equal(saved?.status, "cancelled");
 });
 
+test("a remote Stop aborts the replaced model before its generator closes", async () => {
+	for (const timing of ["progress", "handoff"]) {
+		let abortedAtExit = false;
+		const f = fixture(async function* (_, signal) {
+			try {
+				yield { kind: "progress", text: "Working" };
+				yield { kind: "calls", calls: [a] };
+			} finally {
+				abortedAtExit = signal.aborted;
+			}
+		});
+		const stop = (revision: number) =>
+			read(f.connect().run({ ...header, kind: "cancel", revision }));
+		const stream = f.connect().run(start);
+		await stream.next();
+		await stream.next();
+		if (timing === "progress") await stop(1);
+		else {
+			const { commit } = f.store;
+			f.store.commit = async (next, previous) => {
+				const saved = await commit(next, previous);
+				if (next.status === "waiting") await stop(next.revision);
+				return saved;
+			};
+		}
+		assert.equal((await stream.next()).done, true);
+		assert.equal(f.state().status, "cancelled");
+		assert.equal(abortedAtExit, true, timing);
+	}
+});
+
 test("unavailable, malformed and repeated proposals never reach a handler", async () => {
 	for (const calls of [
 		[],

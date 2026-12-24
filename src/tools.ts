@@ -34,7 +34,7 @@ export interface ToolHandler {
 	authorize(
 		request: ToolRequest,
 		signal: AbortSignal,
-	): Awaitable<AbortSignal | false>;
+	): Awaitable<AbortSignal | false | undefined>;
 	execute(
 		request: ToolRequest,
 		context: { signal: AbortSignal; progress(): void },
@@ -43,6 +43,7 @@ export interface ToolHandler {
 export type DispatchReport = {
 	status:
 		| "complete"
+		| "needs_approval"
 		| "cancelled"
 		| "stale"
 		| "invalid"
@@ -346,6 +347,7 @@ function dispatcher(
 				if (signal.aborted) return finish("cancelled");
 				stopped = await current();
 				if (stopped) return finish(stopped);
+				if (grant === undefined) return finish("needs_approval");
 				const permitted = () =>
 					!!handler &&
 					handler === lookup(tool) &&

@@ -509,15 +509,6 @@ export function createHarness({
 		{ revision: number; controller: AbortController }
 	>();
 
-	async function current(position: Position) {
-		const latest = await store.load(position.runId);
-		if (latest === undefined) return false;
-		checkVersion(latest);
-		return (
-			latest.runId === position.runId && latest.revision === position.revision
-		);
-	}
-
 	function commit(state: RunState) {
 		return store.commit(copy(state), state.revision - 1);
 	}
@@ -540,6 +531,15 @@ export function createHarness({
 		if (prior && prior.revision >= state.revision) return;
 		const controller = new AbortController();
 		const { signal } = controller;
+		async function current(position: Position) {
+			const latest = await store.load(position.runId);
+			if (latest !== undefined) checkVersion(latest);
+			const matches =
+				latest?.runId === position.runId &&
+				latest.revision === position.revision;
+			if (!matches) controller.abort();
+			return matches;
+		}
 		const { revision, input: prompt, instructions, tools, results } = state;
 		active.set(runId, { revision, controller });
 		prior?.controller.abort();
@@ -610,8 +610,8 @@ export function createHarness({
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;
 				else delete next.checkpoint;
-				if ((await commit(next)) && (await current(next)) && !signal.aborted)
-					yield update;
+				if (!(await commit(next))) controller.abort();
+				else if ((await current(next)) && !signal.aborted) yield update;
 				return;
 			}
 			if (await current(state))
