@@ -9,11 +9,17 @@
 		".": {
 			"types": "./.build/index.d.ts",
 			"import": "./.build/index.js"
+		},
+		"./tools": {
+			"types": "./.build/tools.d.ts",
+			"import": "./.build/tools.js"
 		}
 	},
 	"files": [
 		".build/index.js",
-		".build/index.d.ts"
+		".build/index.d.ts",
+		".build/tools.js",
+		".build/tools.d.ts"
 	],
 	"scripts": {
 		"fmt": "biome format src test examples scripts package.json tsconfig.json tsconfig.build.json",
@@ -21,7 +27,7 @@
 		"typecheck": "tsc --noEmit",
 		"build": "tsc -p tsconfig.build.json",
 		"archive": "node scripts/pack.ts",
-		"test": "node --test test/package.test.ts test/runs.test.ts",
+		"test": "node --test test/package.test.ts test/runs.test.ts test/tools.test.ts",
 		"example": "node examples/collect.mjs"
 	},
 	"devDependencies": {
@@ -29,5 +35,9 @@
 		"@types/node": "24.19.5",
 		"lefthook": "2.1.10",
 		"typescript": "6.0.3"
+	},
+	"dependencies": {
+		"ajv": "8.20.0",
+		"ajv-formats": "3.0.1"
 	}
 }

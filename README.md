@@ -7,7 +7,7 @@
 
 Theseus is a portable TypeScript interface for running an agent in a script or behind an application. You provide the model, available tools, session store and result verification. A caller can change the engine without changing how it handles tool requests or verifies outcomes.
 
-This developer build runs with scripted models. The application or script performs the authorized operations. There is no bundled provider or tool executor.
+This developer build runs with scripted models. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
 
 ## Run the examples
 
@@ -19,9 +19,10 @@ mise install
 mise run ci
 mise run example
 mise exec -- node examples/calculator.mjs
+mise exec -- node examples/dispatch.mjs
 ```
 
-The [text example](examples/collect.mjs) joins three chunks and prints `red kite`. The [calculator](examples/calculator.mjs) asks for a tool, adds 7 and 5 locally and prints `12`. Neither example needs a model server, credentials or a separate application.
+The [text example](examples/collect.mjs) joins three chunks and prints `red kite`. The [calculator](examples/calculator.mjs) asks for a tool, adds 7 and 5 locally and prints `12`. The [dispatch example](examples/dispatch.mjs) runs the same request through a registered local handler and prints `12`. All three run without credentials, an application or a model server.
 
 ## Drive a run
 
@@ -75,11 +76,50 @@ A candidate ends generation. The caller decides what to display and checks claim
 
 ### Tools and ownership
 
-Supply the tools the model may request, each with a name, description and argument schema. A call has a unique `id`, a `name` and an `arguments` object. The caller validates the arguments against the schema and checks current permission at execution time, including after a restart. Only the caller can authorize an operation. It retains the receipts for any effects.
+Supply the tools the model may request, each with a name, description and argument schema. A call has a unique `id`, a `name` and an `arguments` object. If you handle calls manually, validate each argument object against its schema and check current permission at execution time, including after a restart. Only the caller can authorize an operation. It retains the receipts for any effects.
 
 For each result send the original `runId`, the exact `call` and one `outcome`. Use `{ kind: "value", value: 12 }` for a calculation, `{ kind: "effect", receipt: { line: 1 } }` for a recorded change, or `denied` or `failed` with a reason. Implement `verifyResult` on the trusted side using independent evidence. Verification can run more than once and must never perform the operation.
 
 If a result is missing, keep any available receipts with the caller. Check what happened before returning the batch. Resuming pending calls does not authorize another attempt. Cancellation cannot undo a completed operation.
+
+### Dispatch a tool
+
+Import `createDispatcher` from `@acuo/theseus/tools`. Give it the same store as the harness and a function that returns the currently available handlers. Pass `dispatcher.discover()` to the start command as `tools`. The model sees only the name, description and JSON Schema. Use schemas from a trusted source. The default is draft 7. Use `$schema` to select 2019-09 or 2020-12.
+
+```js
+import { createDispatcher } from "@acuo/theseus/tools";
+
+const dispatcher = createDispatcher({ store, handlers: () => [calculator] });
+const stop = new AbortController();
+
+for await (const event of harness.run({ ...start, tools: dispatcher.discover() })) {
+  if (event.kind !== "calls") continue;
+  const { status, results } = await dispatcher.dispatch(event, stop.signal);
+  if (status !== "complete") break;
+  const { version, runId, revision } = event;
+  for await (const reply of harness.run({ version, runId, revision, kind: "results", results })) {
+    if (reply.kind === "candidate") console.log(reply.text);
+  }
+}
+```
+
+See the [calculator handler](examples/dispatch.mjs) for a complete run. Each handler supplies a `tool` description and two functions.
+
+* `authorize({ runId, call }, signal)` returns `false` to deny a request or an `AbortSignal` controlled by the caller to allow it. Abort the grant to revoke access. Keep the handler object stable while it's available. Removing or replacing it during authorization prevents execution.
+* `execute({ runId, call }, { signal, progress })` receives the same frozen request. Check the signal before acting, including after a wait. Return a single matching result. Call `progress()` to report activity. An optional `trace` callback on the dispatcher receives only a zero-based call index and an event kind.
+
+A local calculator can add the numbers directly. To delegate, have `execute` send the request to the application. The application checks its own current permissions, records any change and returns the result. Keep grants, credentials and original receipts there. Return only information the model may see. Use `verifyResult` to check the contents of each receipt, even when its call ID matches.
+
+The dispatcher checks the full ordered batch against the saved run and schemas before the first authorization. It rechecks the run, handler and grant before each operation. A `complete` report has one matched result per call. That includes explicit `denied` and `failed` outcomes. Submit only a complete batch.
+
+| Other status | What to do |
+| --- | --- |
+| `invalid` | Check the event, schema and arguments. The batch did not run. |
+| `stale` | Reload the run and check existing receipts. This also covers repeated dispatch of a pending batch on the same dispatcher. |
+| `cancelled` | Keep returned evidence. Check which operations finished before Stop. |
+| `missing`, `unexpected` or `error` | A handler returned no result, sent a mismatched response or an adapter threw. Check with the resource owner before continuing. |
+
+For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. Pass a `resumed` event only after checking the pending calls haven't run.
 
 ### Storage and engines
 

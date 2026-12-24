@@ -11,7 +11,7 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 | `mise run check` | Checks formatting, lints, typechecks, builds and tests the package. |
 | `mise run ci` | Reinstalls from the lockfile and runs the same checks as the pull request. |
 | `mise run security` | Runs [Semgrep](https://semgrep.dev/docs/getting-started/quickstart) from your PATH and audits the locked npm dependencies. |
-| `mise run test` | Tests run transitions and installs the packed release in a clean consumer. |
+| `mise run test` | Checks run transitions, tool dispatch and the package in a clean consumer. |
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
 
@@ -21,9 +21,15 @@ Use `mise run test` to exercise the source and the installed archive. The packag
 
 Keep the host's record of actions independent from model output. Cover rejected results, cancellation and stale deliveries when changing a run transition. A change to the wire format needs a compatibility check against saved state.
 
+## Tool dispatch
+
+Run `mise exec -- node examples/dispatch.mjs` after building to exercise the local calculator. Run `mise run test` to compare it with an authorized child process. The installed test sends the same calculation to [the scripted host](test/tool-host.mjs), checks both answers and counts requests, attempts and recorded writes separately. It exercises both an allowed and a denied append.
+
+Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
+
 ## Prepare an independent release
 
-The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry point, its type declarations, package metadata, README and the Apache 2.0 license. The package test installs the same format in a fresh directory and checks its contents, lockfile, integrity and output.
+The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry points, their type declarations, package metadata, README and the Apache 2.0 license. The package test installs the real archive offline in a fresh directory. It uses the locked runtime dependencies cached by the project install and checks the installed bytes, lockfile, declarations, integrity and example output.
 
 Only publish after release approval. Verify ownership of the npm scope and check the name, version and SHA-512 integrity of the exact archive before uploading it. After publication compare the registry's `dist.integrity` with the recorded value. Keep the previous consumer version and lockfile available for rollback. Theseus releases do not bump the application version.
 
