@@ -17,6 +17,12 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
 
+## Command changes
+
+Keep `bin.theseus` in the package manifest and lockfile in sync. The [archive builder](scripts/pack.ts) copies only the listed runtime files, stages the executable with execute permissions and includes the command mapping in the packed manifest. List every compiled module the command imports. Register commands in [the executable](src/cli.ts) with their usage and summary. Load terminal code inside the handler so help and ordinary library imports stay independent of terminal setup. Validate options before opening a session or calling a model.
+
+Run `mise run test` to install in a path with spaces. The [consumer](test/verify.mjs) checks the POSIX link or Windows shims, captures help and an invalid command with a clean profile, then imports the library entries with redirected input. Check the version and exit status after the first install, the runtime-only install, the disposable upgrade and rollback. Keep the `-test-upgrade` archive separate from release builds.
+
 ## Run interface changes
 
 Use `mise run test` to exercise the source and the installed archive. The package test compiles a consumer against the shipped declarations. It compares local events and saved state with a worker that uses a different engine and restarts for each command. The cases include a plain reply, a calculation and a denied request. Run `mise exec -- node examples/calculator.mjs` after building to try the local handoff.
@@ -46,6 +52,14 @@ Check the independent notebook history as well as the model's answer. Iris and M
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.
 
 Cover an unavailable tool, a changed definition, denied access, tool and protocol errors, a mismatched reply, a disconnect and cancellation. Check that the server exits. Keep the server SDK in development dependencies and update the tested versions in the README when either SDK changes. This test exercises the connection and makes no benchmark claim.
+
+## Trace a read
+
+Run `mise run test` to replay two light questions against the installed package. To compare revisions, run `mise run preview` on each revision, copy the same [read fixture](test/reads.mjs) into each printed directory, then run `npm ci --ignore-scripts` and `node reads.mjs` there. Compare matching engine and model rows. The remote model is a scripted child process. No network or devices are involved.
+
+Each row reports the requests in order, reads per question and four simulated times in milliseconds. From a start of zero these are the last necessary tool reply, acceptance after verification, time from that reply to the first complete answer and total time. A model request costs 7, a read costs 11 and verification costs 2. Progress chunks add no requests. The test independently adds 50 to a read, verification, model response or pause in consumption. A pause delays the answer without using more model requests. These values test the accounting. They do not estimate real model latency.
+
+Selection chooses a read. A missing fact can require another lookup. Summary requests compact the context and an explicit correction checks a contradictory draft with the same evidence. The service records requests separately from the consumer. Compare those counts and the answer checks before attributing a change to the engine.
 
 ## Engine changes
 
