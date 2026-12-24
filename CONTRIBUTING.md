@@ -45,6 +45,12 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## Check supported answers
+
+Run `mise run test`. The [installed answer cases](test/answers.mjs) compare the saved candidate with the actual reply for both engines. Check the read-only time with a supplied document and with a verified lookup. Neither needs a user retry. Denying the switch must leave the attempt count at zero even after a second false claim. Verify the success case against the host ledger. A missing reply must keep the original pending call.
+
+To compare with a build predating the answer policy, copy the fixture to its installed preview directory and run `node answers.mjs --original`. This checks which drafts the original package passed through. Run `node answers.mjs` in the new installed preview for the corrected cases.
+
 ## Recovery changes
 
 Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests cover permission changes, stale evidence, Stop and concurrent delivery. `mise run test` also runs [the restart cases](test/restart.mjs) through the installed package with the DSH engine. The fixture uses one writer per file and exits at specific handoffs. Production journal implementations need atomic durable writes. The real process exits cover a local handler and a separate host.
