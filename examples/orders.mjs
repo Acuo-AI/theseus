@@ -54,9 +54,12 @@ function orderService() {
 	return orders;
 }
 
+const holdRequested = (input) =>
+	/^(?:hold order 218|put order 218 on hold)[.!]?$/i.test(input.trim());
+
 async function* scripted({ input, results }) {
 	if (!results.length) {
-		const hold = /^hold order 218[.!]?$/i.test(input.trim());
+		const hold = holdRequested(input);
 		if (!hold && !/^when does order 218 ship\??$/i.test(input.trim())) {
 			yield {
 				kind: "candidate",
@@ -138,6 +141,8 @@ export function createHost({
 		read,
 	});
 	return {
+		expectedEffects: (input) =>
+			holdRequested(input) ? [{ name: "hold", arguments: { order: 218 } }] : [],
 		harness,
 		dispatcher,
 		orders,

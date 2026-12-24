@@ -23,6 +23,8 @@ Keep `bin.theseus` in the package manifest and lockfile in sync. The [archive bu
 
 Run `mise run test` to install in a path with spaces. The [consumer](test/verify.mjs) checks the POSIX link or Windows shims, captures help and an invalid command with a clean profile, then imports the library entries with redirected input. Check the version and exit status after the first install, the runtime-only install, the disposable upgrade and rollback. Keep the `-test-upgrade` archive separate from release builds.
 
+The [pipeline test](test/pipeline.mjs) starts the installed command with separate input and output streams. On Linux and macOS it uses Python 3's standard `pty` module to supply a real terminal for stdin. Run `mise run check` and compare the command's exit status, parsed records and effect count with the [test host's ledger](test/pipeline-host.mjs). Keep the [script interface](README.md#run-a-request-from-a-script) compatible with the independent consumer. Include missing approval, a refusal, a preauthorized action, a lost response and a late effect after Stop. Reopen each saved conversation and check what a follow-up would see. Fail the next results commit, cancellation commit and host shutdown separately. Verify that earlier effects still count exactly once.
+
 ## Run interface changes
 
 Use `mise run test` to exercise the source and the installed archive. The package test compiles a consumer against the shipped declarations. It compares local events and saved state with a worker that uses a different engine and restarts for each command. The cases include a plain reply, a calculation and a denied request. Run `mise exec -- node examples/calculator.mjs` after building to try the local handoff.
@@ -56,6 +58,16 @@ To compare with a build predating the answer policy, copy the fixture to its ins
 Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests cover permission changes, stale evidence, Stop and concurrent delivery. `mise run test` also runs [the restart cases](test/restart.mjs) through the installed package with the DSH engine. The fixture uses one writer per file and exits at specific handoffs. Production journal implementations need atomic durable writes. The real process exits cover a local handler and a separate host.
 
 Check the independent notebook history as well as the model's answer. Iris and Moss require exactly two attempts and two effects across all restarts. Saved receipts need no service reads. A missing receipt may require one lookup. If there's no proof, keep Iris and ask about Moss. A user decision must survive another restart and stay separate from the receipts. Stop after Iris must leave one line.
+
+## Session changes
+
+Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.
+
+Cover a second process trying to resume the same session, a missing journal, a failed commit and an incompatible checkpoint. Check that a copy can recover while the original remains readable. For host-owned storage, interrupt after the host commits its answer and before the session sees it. Reopen from the original store and verify that the local conversation records the answer once.
+
+The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch, during a reservation and after a write. Advance a copy of the untouched journal with delivery retries. Even a higher revision must preserve evidence for each call in a partial batch. Check that a worker interrupted while releasing an unused reservation can finish the release and ask permission again. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
+
+The installed test also loads a [host](test/session-host.mjs) from a second project with its own copy of the package. Remove its journal after a write, then put back the copy from before dispatch. Both attempts to resume must stop. Restore the original journal and check that the notebook still contains Iris exactly once.
 
 ## MCP changes
 

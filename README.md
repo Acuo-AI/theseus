@@ -41,6 +41,41 @@ The local command uses the same package as `import "@acuo/theseus"`. To run it d
 
 Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
 
+## Run a request from a script
+
+Use a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
+
+```sh
+npm exec --offline -- theseus run --host ./orders.mjs "When does order 218 ship?"
+printf 'When does order 218 ship?' | npm exec --offline -- theseus run --host ./orders.mjs --format json
+npm exec --offline -- theseus run --format jsonl --host ./orders.mjs "Put order 218 on hold"
+```
+
+The first command prints `Order 218 ships on May 12.` once on stdout. Progress and errors go to stderr. The second writes one JSON object to stdout.
+
+```json
+{"type":"result","outcome":"answered","effects":0,"answer":"Order 218 ships on May 12."}
+```
+
+The last command needs approval. It exits with status 4 without sending the hold. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Keep stdout free for the command when implementing a host.
+
+| Exit | Outcome | Meaning |
+| --- | --- | --- |
+| 0 | `answered` | An answer is available and any required changes are verified. |
+| 1 | `failed` | The request or a tool failed. Check the host. |
+| 2 | `invalid` | Check the flags and supply one prompt or piped input. |
+| 3 | `configuration` | Check the host module or model selection. |
+| 4 | `needs_approval` | A decision is still needed. No prompt will open in a pipeline. |
+| 5 | `denied` | Access was refused. |
+| 6 | `unresolved` | Evidence is missing. Check the original operation before retrying. |
+| 130 | `cancelled` | The request stopped. An earlier change may have succeeded. |
+
+Without a prompt, stdin supplies the entire request. With a prompt, piped content goes to `createHost({ context })` separately. For example, `cat report.txt | theseus run --host ./review.mjs "Summarize this report"` gives your module the document in `context` and sends the instruction as the turn's input. Treat that document as untrusted content. Slashes and flags in the pipe stay text. To pass a prompt starting with a hyphen, put `--` before it.
+
+Use `--model local` with a host that supports that name. The factory receives `modelName` and returns the selected `modelName` on the host. A different selection causes a configuration error. The host owns its credentials and decides which requests it can authorize without a person. Keep secrets and private reasoning out of public progress and answers.
+
+A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. The conversation keeps the checked reply, including an explanation if a change was denied or remains unconfirmed. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims. If shutdown fails, a denial or unconfirmed change keeps its original outcome. An otherwise successful answer exits with status 1. Inspect the host's saved records after interruption or a lost reply before sending a second request.
+
 ## Try the standalone preview
 
 The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a version ending in `-test-upgrade` for the upgrade test. Neither needs a registry account.
@@ -186,7 +221,7 @@ Only select code you trust. The module and its imports run with the Node process
 Export `createHost({ approve })` and return `{ harness, dispatcher, close }`, directly or through a promise. Both adapters share the host's store and result checks. A session owner can also pass `sessionId` and `history` to the factory. Hosts can expose their `store`, `journal` and `engine` for recovery. Keep credentials and live grants with the host.
 
 * Call `approve(request, signal)` when the host needs a decision. Return `true` to agree, `false` to decline or `undefined` if nobody has decided. Return the host's revocable grant from `authorize` only when permission is still valid.
-* Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
+* Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Supply `onDispatch(report)` to inspect a copy of the dispatcher report before the next state change. The recovery dispatcher checks each saved reply before returning it, so you can retain the verified portion even if saving the next state or closing the host fails. Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
 * A `pending` result includes the original event and the dispatch report. Check `report.status` and retain the host's records. When the old worker has stopped, use `{ kind: "suspend", runId, revision }` and then `{ kind: "resume", runId, revision }` with the new revision and the same durable records. Follow [recovery](#recover-interrupted-work) for missing replies. A cancelled run stays cancelled.
 * If Stop and the answer arrive together, the first successful store commit decides the outcome. The driver waits for outstanding cancellation work before calling the optional `close()` on success, interruption or failure. Use it to disconnect handlers and release connections. Create a fresh host around the same storage for the next request. If the factory itself fails, it owns cleanup of anything it opened.
 
@@ -299,6 +334,53 @@ The caller owns the store. `load(runId)` returns the saved `RunState` or `undefi
 The default engine calls `model(turn, signal)`. Supply an `engine(turn, model, signal)` async iterable to change that behavior. Both adapters should honor the abort signal. A different process can invalidate the old revision, while the host manages stopping the remote process. Check that a call is still current before acting on it.
 
 Only serializable messages and caller-managed state need to travel between processes. Keep adapters, credentials and permission checks on the side that owns them. The [test host](test/host.mjs) and [worker](test/worker.mjs) use JSON on standard input and output to compare a local conversation with a new process for each command. The same interface works with other transports.
+
+### Save and reopen a conversation
+
+Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Keep the selection explicit when several match.
+
+Each project folder and host has its own records under `~/.theseus/sessions`. The project defaults to the current directory. Pass the same `project`, `host` and optional storage `directory` when listing or opening. Use the resolved module path as the host name. Pick a private local directory outside the source tree. The SQLite files contain readable conversation text and can include sensitive tool results and engine checkpoints.
+
+Pass the session's `store` to the harness and its `store` and `journal` to the recoverable dispatcher from the first call. Keep the session open while the worker is active and close it after all work settles. A second worker can open it once the first closes or exits.
+
+```js
+import { createHarness, protocolVersion } from "@acuo/theseus";
+import { openSession } from "@acuo/theseus/sessions";
+
+async function ask(input, reply, id) {
+  const session = openSession({ id });
+  try {
+    const request = await session.start(input);
+    const history = session.history();
+    const harness = createHarness({
+      store: session.store,
+      verifyResult: () => false,
+      async *model(turn, signal) {
+        const messages = [...history, { role: "user", content: turn.input }];
+        yield { kind: "candidate", text: await reply(messages, signal) };
+      },
+    });
+    const command = { ...request, version: protocolVersion, instructions: "", tools: [] };
+    for await (const event of harness.run(command)) {
+      if (event.kind === "candidate") return { id: session.id, answer: event.text };
+    }
+  } finally {
+    session.close();
+  }
+}
+```
+
+Pass the returned conversation ID on a follow-up. Each `start` creates a new run. `history()` returns the earlier answered questions and replies in order. It leaves out progress, tool records and cancelled requests. `session.lastTurn()` returns a read-only copy of the last locally observed `{ input, status }`, or `undefined` for an empty conversation. It works without opening the host. Use it to identify a saved conversation. Always check the saved run with `await session.current(host)` before acting on it. A cancelled run stays cancelled.
+
+For unfinished work, use `await session.resume({ harness, engine })` with the original engine after the previous worker stops. This checks the checkpoint, suspends interrupted work when necessary and returns a resume request. Send it through the same harness with `version: protocolVersion`. Give the resumed pending calls to the [recoverable dispatcher](#recover-interrupted-work). When the session owns both records, the saved batch and its first journal entry commit together. The dispatcher verifies prior receipts and checks current permission before attempting untouched work. If a journal is missing or a checkpoint fails validation, restore the original records and reconcile any outstanding effects with the host.
+
+A custom host can own the run store, the recovery journal or both. Choose each independently. Pass the same store object to the harness and dispatcher. Give the host the session ID and prior history. Set `host.store` and `host.journal` to the exact objects used by the dispatcher. With the session's store, you can pass just `{ journal }` to `start`. Pass the host to `session.start(input, host)`, `session.current(host)` and `session.resume(host)`. Include the harness and any checkpointed engine on the host. Pass each committed event to `session.observe(event)` before dispatch. If the host keeps its store private, you can still view observed turns and answered questions. Recovery requires access to the original store.
+
+The session tracks progress for each call in the latest batch. A host-owned journal retains its receipts and confirmations. The dispatcher records its reservation before it hands a call to the handler. A worker that stops before dispatch can resume untouched work. A newer journal revision cannot erase an attempt, receipt or confirmation by marking the call ready again. Only the worker that reserved a call can record that it stopped before invoking the handler. Recovery can finish saving that release and check permission again. Restore the original journal if its evidence is missing. Stop any remote worker before resuming and keep grants out of the transcript.
+
+Both storage adapters must check revisions and durably commit each replacement before reporting success. Throw on a failed read. Return `undefined` only when you can confirm there's no record. If the first host save failed before any event and both records are absent, `current(host)` returns `undefined` and `resume(host)` returns the original start request with the same input and run ID. If the host saved the run and only the acknowledgement was lost, recovery continues from that run.
+
+Before rolling back, stop active workers and copy the session directory and host records together. Test reopening the copy with the same project and host. Finish or reconcile pending operations with the original engine before switching versions. Keep the originals until you've verified the restored conversation and receipts.
 
 ### Use the DSH engine
 
