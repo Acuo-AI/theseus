@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import { execFileSync, spawnSync } from "node:child_process";
+import { interactive } from "./terminal-client.mjs";
 import {
 	existsSync,
 	mkdirSync,
@@ -14,7 +14,6 @@ import {
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { stripVTControlCharacters } from "node:util";
 import {
 	listSessions,
 	openSession,
@@ -56,65 +55,10 @@ for (const args of [
 }
 assert.deepEqual(saved(), []);
 
-const emulate = [
-	"process.stdin.isTTY=true",
-	"process.stdout.isTTY=true",
-	"process.stdout.rows=24",
-	"process.stdout.columns=80",
-	"process.stdin.setRawMode=raw=>process.stdin.isRaw=raw",
-].join(";");
 const launch = (...args) => start("../terminal-host.mjs", ...args);
-function start(modulePath, ...args) {
-	return startIn(options, modulePath, ...args);
-}
-function startIn(location, modulePath, ...args) {
-	const worker = spawn(
-		process.execPath,
-		[
-			"--import",
-			`data:text/javascript,${encodeURIComponent(emulate)}`,
-			executable,
-			...args,
-			"--host",
-			modulePath,
-		],
-		location,
-	);
-	let screen = "",
-		errors = "",
-		from = 0;
-	worker.stdout.setEncoding("utf8").on("data", (value) => (screen += value));
-	worker.stderr.on("data", (value) => (errors += value));
-	const done = once(worker, "close");
-	const send = (value) => worker.stdin.write(value);
-	async function see(value, keys) {
-		if (keys) send(keys);
-		while (!screen.slice(from).includes(value)) {
-			assert.ok(
-				worker.exitCode === null && worker.signalCode === null,
-				"Missing " +
-					value +
-					" in " +
-					stripVTControlCharacters(screen.slice(from)) +
-					" " +
-					errors,
-			);
-			await delay(10);
-		}
-		from = screen.indexOf(value, from) + value.length;
-	}
-	async function leave(status = 0) {
-		if (!status) send("\x04");
-		const [code] = await done;
-		assert.equal(code, status, errors);
-		assert.doesNotMatch(screen, /private|786501|Obsolete reply/);
-		assert.ok(!screen.includes("\x1b[33m"));
-		assert.ok(screen.endsWith("\x1b[?2004l\x1b[?25h\x1b[?1049l"));
-		assert.equal(errors.length > 0, status !== 0, errors);
-		return screen;
-	}
-	return { see, leave, send };
-}
+const start = (modulePath, ...args) => startIn(options, modulePath, ...args);
+const startIn = (location, modulePath, ...args) =>
+	interactive(location, ...args, "--host", modulePath);
 
 const idle = "Ctrl+D to exit.";
 const first = launch();

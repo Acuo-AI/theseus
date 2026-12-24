@@ -1,5 +1,7 @@
 import { parseArgs } from "node:util";
 import {
+	hostModels,
+	ConnectionError,
 	openConversation,
 	perform,
 	scope,
@@ -8,6 +10,7 @@ import {
 	type Conversation,
 } from "./client.ts";
 import type { HostResult } from "./host.js";
+import { modelAction } from "./connections.ts";
 import { observe } from "./run.ts";
 import {
 	exitStatus,
@@ -39,6 +42,7 @@ export interface Action {
 }
 
 const commands: Action[] = [
+	modelAction(undefined, hostModels),
 	{
 		name: "/new",
 		key: "Ctrl+N",
@@ -170,6 +174,7 @@ export class Terminal {
 	private work: string[] = [];
 	private notice = "";
 	private pending = false;
+	private replaceable = false;
 	private active?: AbortController;
 	private scroll = 0;
 	private page = 1;
@@ -200,7 +205,9 @@ export class Terminal {
 					? "Stopping."
 					: "Ctrl+C to stop."
 				: this.pending
-					? "Enter to continue. Ctrl+D to leave it saved."
+					? this.replaceable
+						? "Enter to continue. Type a new request to replace this one."
+						: "Enter to continue. Ctrl+D to leave it saved."
 					: "/help for keys. Ctrl+D to exit.";
 		const frame = this.screen.draw(
 			{
@@ -290,6 +297,7 @@ export class Terminal {
 			.flatMap((turn) => [`> ${publicText(turn.input)}`, outcomeText(turn)]);
 		this.pending =
 			!!last && last.status !== "answered" && last.status !== "cancelled";
+		this.replaceable = this.pending && session.canReplacePrompt();
 	}
 
 	open(id?: string) {
@@ -387,6 +395,7 @@ export class Terminal {
 				options: this.options,
 				session,
 				input,
+				replacePrompt: this.replaceable && input !== undefined,
 				signal,
 				approve: (request, access) => {
 					if (signal.aborted || controller !== this.active) return;
@@ -407,8 +416,15 @@ export class Terminal {
 				},
 			});
 		} catch (error) {
+			if (
+				error instanceof ConnectionError &&
+				error.code === "context" &&
+				input &&
+				(!session.pendingSettings() || session.canReplacePrompt())
+			)
+				this.editor.insert(input, true);
 			this.notice =
-				error instanceof SetupError
+				error instanceof SetupError || error instanceof ConnectionError
 					? error.message
 					: signal.aborted
 						? "Check the saved request before trying again."
@@ -479,6 +495,7 @@ export class Terminal {
 				const { text, pasted } = this.editor;
 				if (
 					this.pending &&
+					!this.replaceable &&
 					(pasted || !text.startsWith("/") || text.includes("\n"))
 				)
 					return this.show(
