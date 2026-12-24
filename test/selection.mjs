@@ -539,11 +539,15 @@ async function checkCoverage(select, engine, mode) {
 		tool: read,
 		result: {
 			runId: "earlier",
-			call: range,
+			call: { ...range, id: island.id },
 			outcome: { kind: "value", value: true },
 		},
 	};
 	const reauthorized = mode === "reauthorized";
+	const changeDuringCorrection =
+		mode === "during-correction" || mode === "group-correction";
+	const misread = changeDuringCorrection || mode === "corrected";
+	let corrections = 0;
 	const single =
 		reauthorized || mode === "before-save" || mode === "during-correction";
 	const fromHost = mode !== "subset";
@@ -592,12 +596,78 @@ async function checkCoverage(select, engine, mode) {
 		},
 	};
 	const dispatcher = createDispatcher({ store, handlers: () => [handler] });
+	const targets = single ? [range] : [range, island];
+	const answers = {
+		subjects({ results }) {
+			return targets.map((call) => {
+				const label = call.arguments.target;
+				const accepted = results.findLast((r) =>
+					isDeepStrictEqual(r.call, call),
+				);
+				if (accepted)
+					return {
+						kind: "fact",
+						label,
+						sources: [{ callId: accepted.call.id }],
+					};
+				assert.equal(call.name, previous.result.call.name);
+				assert.deepEqual(call.arguments, previous.result.call.arguments);
+				assert.ok(!grant.signal.aborted && verified.includes(label));
+				return {
+					kind: "fact",
+					label,
+					sources: [
+						{
+							document: "Verified reading",
+							value: String(previous.result.outcome.value),
+						},
+					],
+				};
+			});
+		},
+		claims(text) {
+			const parts = Array.from(
+				text.matchAll(/(range|island) is (on|off|denied)\./g),
+			);
+			if (parts.map(([sentence]) => sentence).join(" ") !== text) return;
+			return parts.map(([, label, state]) =>
+				state === "denied"
+					? { kind: "missing", label }
+					: { kind: "value", label, value: String(state === "on") },
+			);
+		},
+		async correct({ turn, evidence }) {
+			corrections++;
+			assert.deepEqual(turn.results, replies);
+			assert.deepEqual(
+				evidence,
+				targets.map(({ arguments: { target: label } }) => ({
+					kind: "value",
+					label,
+					value: String(label === "range"),
+				})),
+			);
+			await Promise.resolve();
+			if (changeDuringCorrection) grant.abort();
+			return evidence
+				.map(
+					({ label, value }) =>
+						`${label} is ${value === "true" ? "on" : "off"}.`,
+				)
+				.join(" ");
+		},
+	};
 	const options = {
 		kind: "reads",
 		reads: [read],
 		previous: fromHost ? [previous] : [],
 		current(result) {
 			if (mode === "mixed" && result.runId !== "earlier") return false;
+			assert.ok(
+				[previous.result, ...replies].some((entry) =>
+					isDeepStrictEqual(result, entry),
+				),
+			);
 			verified.push(result.call.arguments.target);
 			return result.call.arguments.target === "range"
 				? grant.signal
@@ -609,6 +679,8 @@ async function checkCoverage(select, engine, mode) {
 				(reauthorized || mode === "before-save" || mode === "group-revoke")
 			)
 				revokeOnLoad = true;
+			if (misread && !grant.signal.aborted)
+				return single ? "range is off." : "range is off. island is off.";
 			return describe(observations);
 		},
 	};
@@ -617,7 +689,7 @@ async function checkCoverage(select, engine, mode) {
 		engine,
 		async *model({ results }) {
 			if (!results.length)
-				yield { kind: "calls", calls: single ? [range] : [range, island] };
+				yield { kind: "calls", calls: structuredClone(targets) };
 			else if (mode === "subset")
 				yield { kind: "calls", calls: [{ ...island, id: "again" }] };
 			else yield { kind: "candidate", text: describe(results) };
@@ -627,27 +699,7 @@ async function checkCoverage(select, engine, mode) {
 				? grant.signal.aborted
 				: replies.some((r) => isDeepStrictEqual(result, r));
 		},
-		answers:
-			mode === "during-correction"
-				? {
-						subjects: ({ results }) =>
-							results.length
-								? []
-								: [
-										{
-											kind: "fact",
-											label: "Range",
-											sources: [{ document: "Observation", value: "on" }],
-										},
-									],
-						claims: () => [],
-						async correct() {
-							await Promise.resolve();
-							grant.abort();
-							return "Range is on.";
-						},
-					}
-				: undefined,
+		answers,
 	};
 	const send = async (command) => {
 		const harness = createHarness(select(adapters, () => options));
@@ -690,7 +742,10 @@ async function checkCoverage(select, engine, mode) {
 	}
 	assert.equal(event.kind, "candidate");
 	const revoked =
-		single || mode === "while-dispatching" || mode === "group-revoke";
+		single ||
+		changeDuringCorrection ||
+		mode === "while-dispatching" ||
+		mode === "group-revoke";
 	const expected = reauthorized
 		? "range is off."
 		: single
@@ -700,6 +755,7 @@ async function checkCoverage(select, engine, mode) {
 				: "range is on. island is off.";
 	assert.equal(event.text, expected);
 	assert.equal(saved.candidate, expected);
+	assert.equal(corrections, Number(misread));
 	assert.deepEqual(
 		batches,
 		single
@@ -742,6 +798,8 @@ if (import.meta.main) {
 			"mixed",
 			"while-dispatching",
 			"group-revoke",
+			"corrected",
+			"group-correction",
 		])
 			await checkCoverage(selectTools, engine, mode);
 	}

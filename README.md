@@ -301,6 +301,8 @@ Have `current` check the independent record, current definition, permission and 
 
 When some observations are already available, the engine saves the requested group with its checkpoint and dispatches only the missing reads. Use the same selector when resuming. Whether the model answers directly or repeats a subset, `answer` receives the whole group in request order, including any failed or denied reads. Handle those outcomes explicitly. Theseus rechecks earlier observations with `current` and keeps them separate from the new dispatch results.
 
+When using [answer checks](#check-an-answer-before-saving-it), include every requested subject. `turn.results` contains only calls dispatched in this run. A reused observation can share a call ID with a different operation in the current run. Bind a fresh result by its exact current call. For a reused fact, supply the verified host record as a trusted `{ document, value }` source while its grant holds. A denial or failure takes precedence over the earlier record.
+
 Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
 
 ### Recover interrupted work
