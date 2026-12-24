@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { loadHost, runHost, type Host, type RunOptions } from "./host.ts";
 import {
 	connections,
@@ -153,13 +154,18 @@ export async function clientHost(
 	}
 	let host: Host;
 	try {
-		const prompts = new WeakMap<
+		const prompts = new Map<
 			ToolRequest,
 			(signal: AbortSignal) => ReturnType<Decision>
 		>();
 		function prompt(request: ToolRequest, signal: AbortSignal) {
-			const ask = prompts.get(request);
-			return ask ? ask(signal) : approve(request, signal);
+			for (const [operation, ask] of prompts)
+				if (
+					operation.runId === request.runId &&
+					isDeepStrictEqual(operation.call, request.call)
+				)
+					return ask(signal);
+			return approve(request, signal);
 		}
 		host = await loadHost(options.host, {
 			sessionId: session.id,

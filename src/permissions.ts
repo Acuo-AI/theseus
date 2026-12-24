@@ -42,10 +42,7 @@ interface ToolPolicy {
 	tools(): readonly ManagedTool[];
 	settings: ToolSettings;
 	approve?: ApproveTool;
-	prompts?: WeakMap<
-		ToolRequest,
-		(signal: AbortSignal) => ReturnType<ApproveTool>
-	>;
+	prompts?: Map<ToolRequest, (signal: AbortSignal) => ReturnType<ApproveTool>>;
 }
 
 interface Options extends ToolPolicy {
@@ -171,25 +168,35 @@ export function createToolPolicy({
 					return false;
 				const definition = structuredClone(handler.tool);
 				const operation = structuredClone(request);
+				const declined = Promise.withResolvers<false>();
+				async function ask(active: AbortSignal, target?: string) {
+					if (!target?.trim() || !approve) return;
+					const allowed = await approve(request, active, target);
+					if (allowed === false) {
+						settings.deny(operation);
+						declined.resolve(false);
+					}
+					return allowed;
+				}
 				let reviewed: string | undefined;
 				let answer: Promise<boolean | undefined> | undefined;
 				prompts?.set(request, (active) => {
 					if (answer) return answer;
 					reviewed = tool.describe(request);
-					answer = Promise.resolve(
-						reviewed?.trim() && approve
-							? approve(request, active, reviewed)
-							: undefined,
-					);
+					answer = ask(active, reviewed);
 					return answer;
 				});
 				let grant: AbortSignal | false | undefined;
 				try {
-					grant = await handler.authorize(request, signal);
+					grant = await Promise.race([
+						handler.authorize(request, signal),
+						declined.promise,
+					]);
 				} finally {
 					prompts?.delete(request);
 				}
-				if (grant === undefined) return;
+				if (grant === undefined)
+					return answer && (await answer) === false ? false : undefined;
 				if (!(grant instanceof AbortSignal)) return false;
 				const active = AbortSignal.any([signal, grant]);
 				if (active.aborted) return false;
@@ -206,9 +213,7 @@ export function createToolPolicy({
 					target === tool.describe(request);
 				if (!valid()) return false;
 				if (decision === "ask" || answer) {
-					if (!target?.trim() || !approve) return;
-					const allowed = await (answer ?? approve(request, active, target));
-					if (allowed === false) settings.deny(request);
+					const allowed = await (answer ?? ask(active, target));
 					if (!valid()) return false;
 					if (allowed !== true) return;
 				}

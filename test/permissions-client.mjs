@@ -295,8 +295,55 @@ await attempted.leave();
 unlinkSync(path("ordinary"));
 unlinkSync(path("stop-after"));
 unlinkSync(path("unsafe-description"));
-write("log");
 write("legacy");
+for (const mode of ["defer", "copy", "throw", "exit"]) {
+	write("log");
+	policy(mode);
+	const first = terminal();
+	await first.see(idle);
+	await first.see("> Decline", `${hold}\r`);
+	first.send("\r");
+	if (mode === "exit") assert.deepEqual(await first.done, [73, null]);
+	else {
+		await first.see("Permission was denied.");
+		await first.see(idle);
+		await first.leave();
+	}
+	const { last } = latest();
+	policy("allowed");
+	const resumed = terminal("resume", last.id);
+	if (mode === "exit") {
+		await resumed.see("Enter to continue.");
+		resumed.send("\r");
+	}
+	await resumed.see("Permission was denied.");
+	await resumed.see(idle);
+	assert.doesNotMatch(await resumed.leave(), /Allow once/);
+	assert.deepEqual(
+		logged().filter(({ event }) => event === "owner"),
+		[{ event: "owner", order: 218 }],
+	);
+	assert.deepEqual(services(), []);
+	assert.equal(latest().turn.answer, "Permission was denied.");
+	assert.deepEqual(latest().turn.changes, []);
+}
+policy("defer");
+const open = terminal();
+await open.see(idle);
+await open.see("> Decline", `${hold}\r`);
+await open.see("Enter to continue.", "\x1b");
+await open.leave();
+const unanswered = latest();
+assert.ok(unanswered.turn.approval);
+const stop = terminal("resume", unanswered.last.id);
+await stop.see("Enter to continue.");
+await stop.see("> Decline", "\r");
+await stop.see("Stopped.", "\x03");
+await stop.see(idle);
+await stop.leave();
+assert.ok(latest().turn.stopped);
+assert.deepEqual(services(), []);
+write("log");
 policy("denied");
 pipe(5, "denied");
 assert.deepEqual(services(), []);

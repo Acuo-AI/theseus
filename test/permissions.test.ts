@@ -30,7 +30,7 @@ function orders(t: TestContext) {
 	const grant = new AbortController();
 	const receipts: ToolResult[] = [];
 	const prompts: string[] = [];
-	const delegated = new WeakMap<
+	const delegated = new Map<
 		ToolRequest,
 		(signal: AbortSignal) => ReturnType<ApproveTool>
 	>();
@@ -217,6 +217,37 @@ test("an unanswered request resumes and only its verified receipt proves a hold"
 	assert.deepEqual(f.state()?.results, f.receipts);
 	assert.equal(f.record()?.entries[0].kind, "stored");
 });
+
+for (const mode of ["defer", "deny", "ignore", "throw", "wait", "stop"]) {
+	test(`a forwarded decline is durable before the host can ${mode}`, async (t) => {
+		const f = orders(t);
+		const stop = new AbortController();
+		const seen: unknown[] = [];
+		f.hold.handler.authorize = async (request, signal) => {
+			const ask = f.delegated.get(request);
+			assert.ok(ask);
+			const answer = await ask(signal);
+			seen.push(answer, createToolSettings(f.scope).denied(request));
+			if (mode === "defer") return;
+			if (mode === "deny") return false;
+			if (mode === "throw") throw new Error("Host unavailable");
+			if (mode === "wait") return new Promise<never>(() => {});
+			if (mode === "stop") stop.abort();
+			return f.grant.signal;
+		};
+		f.decisions.push(false);
+		const result = await runHost(f.host(), f.start, { signal: stop.signal });
+		assert.deepEqual(seen, [false, true]);
+		if (mode === "stop") assert.equal(result.kind, "cancelled");
+		else {
+			assert.equal(result.kind, "candidate");
+			assert.equal(f.state()?.results[0].outcome.kind, "denied");
+		}
+		assert.deepEqual(f.attempts, []);
+		assert.deepEqual(f.receipts, []);
+		assert.deepEqual(f.prompts, ["Put order 218 on hold?"]);
+	});
+}
 
 test("a script can run a preauthorized operation without prompting", async (t) => {
 	const f = orders(t);

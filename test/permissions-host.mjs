@@ -66,11 +66,17 @@ export function createHost(options) {
 		owner.holdAccess = existsSync("restricted") ? () => "denied" : undefined;
 		owner.approve = async (request, signal) => {
 			record({ event: "owner", order: request.call.arguments.order });
-			if (access() === "denied") return false;
-			if (access() === "allowed") return true;
-			const answer = await options.approve(request, signal);
-			if (access() === "defer") return;
-			return access() === "veto" ? false : answer;
+			const mode = access();
+			if (mode === "denied") return false;
+			if (mode === "allowed") return true;
+			const answer = await options.approve(
+				mode === "copy" ? structuredClone(request) : request,
+				signal,
+			);
+			if (mode === "exit") process.exit(answer === false ? 73 : 74);
+			if (mode === "throw") throw new Error("Host unavailable");
+			if (mode === "defer" || mode === "copy") return;
+			return mode === "veto" ? false : answer;
 		};
 	}
 	const host = orders({
