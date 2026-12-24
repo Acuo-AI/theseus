@@ -3,7 +3,7 @@ import { createHarness } from "@acuo/theseus";
 import { createDispatcher } from "@acuo/theseus/tools";
 import { request, scriptedModel } from "./calculator.mjs";
 
-export async function calculate(handler, verifyResult) {
+export async function calculate(handler, verifyResult, engine) {
 	let saved;
 	const store = {
 		load: (id) => (saved?.runId === id ? saved : undefined),
@@ -14,7 +14,12 @@ export async function calculate(handler, verifyResult) {
 		},
 	};
 	const dispatcher = createDispatcher({ store, handlers: () => [handler] });
-	const harness = createHarness({ store, model: scriptedModel, verifyResult });
+	const harness = createHarness({
+		store,
+		model: scriptedModel,
+		verifyResult,
+		engine,
+	});
 	for await (const event of harness.run({
 		...request,
 		tools: dispatcher.discover(),

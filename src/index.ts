@@ -46,21 +46,50 @@ export type RunState = Turn &
 		status: "running" | "waiting" | "suspended" | "cancelled" | "answered";
 		pending: ToolCall[];
 		candidate?: string;
+		checkpoint?: Json;
 	};
 type Awaitable<T> = T | Promise<T>;
 export interface Store {
 	load(runId: string): Awaitable<RunState | undefined>;
 	commit(state: RunState, previousRevision: number): Awaitable<boolean>;
 }
+export type ModelMessage = {
+	role: "system" | "user" | "assistant" | "tool";
+	content: string;
+	callId?: string;
+	calls?: ToolCall[];
+	reasoning?: string;
+};
+export type ModelContext = {
+	messages: ModelMessage[];
+	purpose: "conversation" | "compaction";
+	toolChoice: "auto" | "none";
+	contextTokens: number;
+	outputTokens: number;
+};
+export type ModelReply = Proposal & {
+	truncated?: boolean;
+	reasoning?: string;
+	text?: string;
+};
 export type Model = (
 	turn: Turn,
 	signal: AbortSignal,
-) => AsyncIterable<Proposal>;
-export type Engine = (
-	turn: Turn,
-	model: Model,
-	signal: AbortSignal,
-) => AsyncIterable<Proposal>;
+	context?: ModelContext,
+) => AsyncIterable<ModelReply>;
+export interface EngineSession {
+	checkpoint?: Json;
+	save(checkpoint: Json): void;
+}
+export interface Engine {
+	(
+		turn: Turn,
+		model: Model,
+		signal: AbortSignal,
+		session?: EngineSession,
+	): AsyncIterable<Proposal>;
+	validate?(state: RunState): void;
+}
 export interface Adapters {
 	store: Store;
 	model: Model;
@@ -313,10 +342,17 @@ function finish(
 	];
 }
 
+const direct: Engine = async function* (turn, model, signal) {
+	for await (const output of model(turn, signal)) {
+		requireValid(!output.truncated, "Model response cut short");
+		yield output;
+	}
+};
+
 export function createHarness({
 	store,
 	model,
-	engine = (turn, call, signal) => call(turn, signal),
+	engine = direct,
 	verifyResult,
 }: Adapters) {
 	const active = new Map<
@@ -343,6 +379,8 @@ export function createHarness({
 		const { runId, version } = command;
 		const saved = await store.load(runId);
 		if (saved !== undefined) checkState(saved, runId);
+		if (saved && (command.kind === "results" || command.kind === "resume"))
+			engine.validate?.(copy(saved));
 		const [state, event] = await transition(
 			command,
 			saved === undefined ? undefined : copy(saved),
@@ -373,7 +411,15 @@ export function createHarness({
 				tools,
 				results,
 			});
-			for await (const output of engine(turn, model, signal)) {
+			let checkpoint: Json | undefined;
+			const session: EngineSession = {
+				checkpoint:
+					state.checkpoint === undefined ? undefined : copy(state.checkpoint),
+				save(value) {
+					checkpoint = copy(value);
+				},
+			};
+			for await (const output of engine(turn, model, signal, session)) {
 				if (!(await current(state)) || signal.aborted) return;
 				const proposal = copy(output);
 				if (proposal.kind === "progress") {
@@ -392,6 +438,9 @@ export function createHarness({
 					continue;
 				}
 				const [next, update] = finish(state, proposal);
+				if (next.status === "waiting" && checkpoint !== undefined)
+					next.checkpoint = checkpoint;
+				else delete next.checkpoint;
 				if ((await commit(next)) && (await current(next)) && !signal.aborted)
 					yield update;
 				return;

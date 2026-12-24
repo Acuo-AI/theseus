@@ -40,12 +40,15 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.deepEqual(
 		release.files.map(({ path }: { path: string }) => path).sort(),
 		[
+			".build/dsh.d.ts",
+			".build/dsh.js",
 			".build/index.d.ts",
 			".build/index.js",
 			".build/tools.d.ts",
 			".build/tools.js",
 			"LICENSE",
 			"README.md",
+			"THIRD-PARTY-NOTICES.md",
 			"package.json",
 		],
 	);
@@ -119,6 +122,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	for (const file of [
 		"examples/calculator.mjs",
 		"examples/dispatch.mjs",
+		"examples/dsh.mjs",
+		"test/engine.mjs",
 		"test/placement.mjs",
 		"test/tool-host.mjs",
 		"test/worker.mjs",
@@ -140,6 +145,14 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		}).trim(),
 		"12",
 	);
+	assert.equal(
+		execFileSync(process.execPath, ["dsh.mjs"], {
+			cwd: consumer,
+			encoding: "utf8",
+		}).trim(),
+		"12",
+	);
+	execFileSync(process.execPath, ["engine.mjs"], { cwd: consumer });
 	execFileSync(process.execPath, ["host.mjs"], { cwd: consumer });
 	execFileSync(process.execPath, ["placement.mjs"], { cwd: consumer });
 	writeFileSync(
@@ -147,6 +160,9 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		`
 import {createHarness, protocolVersion, type Command, type Event, type RunState} from "@acuo/theseus";
 import {createDispatcher, type DispatchReport, type ToolHandler} from "@acuo/theseus/tools";
+import {createDshEngine, type DshOptions} from "@acuo/theseus/dsh";
+const options:DshOptions={contextTokens:8192,outputTokens:1024};
+const engine=createDshEngine(options);
 let saved:RunState|undefined;
 const handler: ToolHandler={
 tool:{name:"add",description:"Add two numbers",schema:{type:"object"}},
@@ -158,6 +174,7 @@ return {...request,outcome:{kind:"value",value:12}};
 }};
 const dispatcher=createDispatcher({store:{load:()=>saved},handlers:()=>[handler]});
 const harness=createHarness({
+engine,
 store:{load:()=>saved,commit(next,expected){
 if((saved?.revision??0)!==expected)return false;
 saved=next;
