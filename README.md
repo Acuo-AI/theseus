@@ -206,7 +206,7 @@ Check `await guide.isCurrent(event)` before showing progress, asking permission 
 
 Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
 
-For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. A correction aborts authorization and execution signals on that assignment instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
+For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Correcting or cancelling the assignment aborts local selection, answer checks, authorization and execution on that instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
 
 Storage can publish a correction before acknowledging it. While an asynchronous save is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
 
@@ -350,6 +350,52 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 | `missing`, `unexpected` or `error` | A handler returned no result, sent a mismatched response or an adapter threw. Check with the resource owner before continuing. |
 
 For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. If you suspend during authorization, wait for the dispatcher to settle. Pass the new `resumed` event for fresh authorization only after checking the pending calls haven't run.
+
+### Choose which tools to run
+
+Wrap the harness adapters in `selectTools` to resolve repeated reads before the default engine or DSH saves calls. Keep passing `dispatcher.discover()` as the start command's tools. The host chooses a policy for the current request. Return `undefined` for ordinary dispatch.
+
+```js
+import { createHarness } from "@acuo/theseus";
+import { selectTools } from "@acuo/theseus/selection";
+
+const harness = createHarness(selectTools(adapters, request => {
+  const task = tasks.get(request.runId);
+  if (!task) return;
+  if (task.backgroundResearch) {
+    return { kind: "background", tool: research.tool, argument: "task" };
+  }
+  if (!task.checkState) return;
+  return {
+    kind: "reads",
+    reads: [reader.tool],
+    discovery: [directory.tool],
+    resolved: task.targetsKnown,
+    previous: task.observations,
+    refresh: task.refresh,
+    current: (result, signal) => task.checkAccessAndFreshness(result, signal),
+    answer: (results, signal) => task.describe(results, signal),
+  };
+}));
+```
+
+Use the complete tool definitions from the host. Include a tool in `reads` only when matching proposals for this question describe one observation. Leave it out when the user asks for separate samples. Mark `resolved` when the available context identifies the targets. Theseus then skips the listed discovery tools even if the model asks for discovery in a separate step. Leave discovery available when membership is unknown. Ask for clarification if more than one target fits. The model still chooses the arguments. Theseus validates the full proposal, keeps the first equivalent read and preserves separate operations in order.
+
+For a follow-up, supply earlier verified `{ tool, result }` pairs in `previous`, oldest first. Keep them scoped to this conversation. A refresh ignores earlier runs. Matching checks the tool definition and all arguments, including the target and requested facts. Object key order and call IDs can differ. Only a matching value can be reused. A later failure or denial takes precedence over an earlier value.
+
+Have `current` check the independent record, current definition, permission and freshness for this request. The check covers every selected value, including the latest batch. One reading can expire while the next is in flight. Return `false` to request a fresh read or a live `AbortSignal` to allow use of the value. Abort the signal if access or freshness changes. The harness checks access again after any answer correction, immediately before handing a candidate to the store. If the grant expires, only the affected reads go back for fresh authorization.
+
+The model can request several observations together or one at a time. Its temporary input includes each current observation with its original run and call IDs. DSH also shows the corresponding calls and values in `context.messages`. If two runs used the same call ID, the earlier pair gets a unique ID in that message list only. The harness saves only actual handoffs and their accepted results.
+
+Discovery can appear before, after or between the readings it helps identify. The model sees the discovery result and the current readings. Theseus keeps the selected calls in proposal order. Other operations can change what a read would return, so an explicit request for the same reading after one of those operations gets a fresh authorization. Refreshing a reading never repeats a write. If the user asked for a write too, report its outcome from the verified results for this run.
+
+The engine saves the ordered group at each handoff and checks it against the saved request and calls when resuming. Use the same selector after a restart. A repeated request for a current observation gives the model another chance to ask for anything missing without executing the repeat. When the model answers or keeps repeating the same request with unchanged evidence, `answer` receives the whole group in request order, including failed or denied reads. Handle those outcomes explicitly.
+
+If a fresh attempt leaves the same facts unverified with no change in the available evidence, Theseus reports that it couldn't verify the current information. It keeps the accepted batch intact and withholds unverified values from the model and answer correction.
+
+When using [answer checks](#check-an-answer-before-saving-it), include every requested subject. The answer policy sees only calls dispatched in this run in `turn.results`. A reused observation can share a call ID with a different operation in the current run. Bind a fresh result by its exact current call. For a reused fact, supply the verified host record as a trusted `{ document, value }` source while its grant holds. A denial or failure takes precedence over the earlier record.
+
+Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
 
 ### Recover interrupted work
 

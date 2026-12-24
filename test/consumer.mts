@@ -1,6 +1,7 @@
 import {
 	createHarness,
 	protocolVersion,
+	type Adapters,
 	type Command,
 	type Event,
 	type RunState,
@@ -14,6 +15,7 @@ import {
 	type DispatchReport,
 	type ToolHandler,
 } from "@acuo/theseus/tools";
+import { selectTools, type Selection } from "@acuo/theseus/selection";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
 import { openSession, listSessions } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -95,6 +97,9 @@ export async function connect() {
 	const remote: ToolHandler = connection.handler;
 	await connection.close();
 	return remote.tool;
+}
+export function configured(adapters: Adapters, options: Selection) {
+	return createHarness(selectTools(adapters, () => options));
 }
 const harness = createHarness({
 	engine,

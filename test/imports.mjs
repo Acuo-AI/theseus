@@ -3,7 +3,9 @@ import { text } from "node:stream/consumers";
 
 for (const entry of [
 	"@acuo/theseus",
+	"@acuo/theseus/assignments",
 	"@acuo/theseus/tools",
+	"@acuo/theseus/selection",
 	"@acuo/theseus/mcp",
 	"@acuo/theseus/dsh",
 ]) {

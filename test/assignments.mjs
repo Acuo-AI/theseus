@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { protocolVersion as version } from "@acuo/theseus";
 import { createAssignment } from "@acuo/theseus/assignments";
 import { createDshEngine } from "@acuo/theseus/dsh";
+import { selectTools } from "@acuo/theseus/selection";
 import { load, save } from "./recovery-host.mjs";
 
 const guide = {
@@ -2225,7 +2226,89 @@ async function expiredGuide(journaled, direct, stage) {
 	assert.equal((await fresh.retryDelivery(result.runId)).text, result.text);
 }
 
+async function stopSelection(stage, cancel, engine) {
+	const store = assignments();
+	const ready = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const hold = async (signal) => {
+		ready.resolve(signal);
+		await release.promise;
+		signal.throwIfAborted();
+	};
+	const options = {
+		assignmentId: "guide",
+		store,
+		engine,
+		applies: () => true,
+		verifyResult: (r) => isDeepStrictEqual(r, fact),
+		async *model(turn) {
+			if (turn.runId !== guide.runId) {
+				assert.deepEqual(turn.evidence, [fact]);
+				yield { kind: "candidate", text: answer };
+			} else if (!turn.results.length)
+				yield { kind: "calls", calls: [fact.call] };
+			else yield { kind: "candidate", text: draft };
+		},
+		answers: {
+			subjects: (turn) =>
+				turn.runId === guide.runId
+					? [
+							{
+								kind: "fact",
+								label: "Distance",
+								sources: [{ callId: fact.call.id }],
+							},
+						]
+					: [],
+			claims: () => [],
+			correct: (_, signal) => hold(signal),
+		},
+	};
+	const owner = createAssignment(
+		selectTools(options, ({ runId }) =>
+			runId === guide.runId
+				? {
+						kind: "reads",
+						reads: guide.tools,
+						async current(_, signal) {
+							if (stage === "current") await hold(signal);
+							return new AbortController().signal;
+						},
+						async answer(_, signal) {
+							if (stage === "answer") await hold(signal);
+							return draft;
+						},
+					}
+				: undefined,
+		),
+	);
+	const calls = await send(owner, guide);
+	const pending = send(owner, {
+		...position(calls),
+		kind: "results",
+		results: [fact],
+	});
+	const signal = await ready.promise;
+	const { current } = store.load("guide");
+	const next = await send(
+		owner,
+		cancel ? { ...position(current), kind: "cancel" } : replace(current),
+	);
+	const stopped = signal.aborted;
+	release.resolve();
+	const original = await pending;
+	assert.equal(stopped, true);
+	assert.equal(next.kind, cancel ? "cancelled" : "candidate");
+	assert.equal(await owner.isCurrent(original), false);
+	if (!cancel) assert.equal(next.text, answer);
+}
+
 if (!process.argv[2]) {
+	for (const stage of ["current", "answer", "correction"])
+		for (const cancel of [false, true]) {
+			await stopSelection(stage, cancel);
+			await stopSelection(stage, cancel, dsh());
+		}
 	for (const split of [false, true]) {
 		for (const direct of [false, true])
 			for (const stage of [

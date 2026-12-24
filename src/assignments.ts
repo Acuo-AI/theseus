@@ -162,8 +162,15 @@ function withEvidence(
 	return { ...context, messages };
 }
 
-function continueEngine(engine: Engine, restored: number): Engine {
+function assignmentEngine(
+	engine: Engine | undefined,
+	local: AbortSignal,
+	restored = 0,
+) {
+	if (!engine) return;
 	const continued: Engine = (turn, model, signal, session) => {
+		const combined = AbortSignal.any([signal, local]);
+		if (!restored) return engine(turn, model, combined, session);
 		const prior = turn.results.slice(0, restored);
 		return engine(
 			{ ...turn, results: turn.results.slice(restored) },
@@ -173,7 +180,7 @@ function continueEngine(engine: Engine, restored: number): Engine {
 					active,
 					withEvidence(context, prior),
 				),
-			signal,
+			combined,
 			session,
 		);
 	};
@@ -920,13 +927,25 @@ export function createAssignment(options: AssignmentOptions) {
 			interrupted = saved;
 			return true;
 		}
+		const { answers } = adapters;
 		const worker = createHarness({
 			...adapters,
-			...(adapters.engine &&
-			original?.restored &&
-			original.current.runId === runId
-				? { engine: continueEngine(adapters.engine, original.restored) }
-				: {}),
+			engine: assignmentEngine(
+				adapters.engine,
+				controller.signal,
+				original?.current.runId === runId ? original.restored : undefined,
+			),
+			answers: answers?.correct
+				? {
+						subjects: (turn) => answers.subjects(turn),
+						claims: (text, turn) => answers.claims(text, turn),
+						correct: (request, signal) =>
+							answers.correct?.(
+								request,
+								AbortSignal.any([signal, controller.signal]),
+							),
+					}
+				: answers,
 			store: {
 				load: current,
 				async commit(next, previous) {
