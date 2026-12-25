@@ -21,7 +21,14 @@ export function tokens(text: string) {
 }
 
 export function size(messages: ModelMessage[]) {
-	return messages.reduce((n, m) => n + tokens(m.content), 0);
+	return messages.reduce(
+		(n, m) =>
+			n +
+			tokens(m.content) +
+			(m.calls?.length ? structure(m.calls) : 0) +
+			(m.callId ? structure(m.callId) : 0),
+		0,
+	);
 }
 
 export function structure(value: unknown) {

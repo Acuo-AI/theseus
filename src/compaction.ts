@@ -35,6 +35,7 @@ export async function compactConversation(
 	source: Compaction,
 	signal: AbortSignal,
 	upcoming?: Upcoming | number,
+	historyTokens?: number,
 ) {
 	try {
 		signal.throwIfAborted();
@@ -46,7 +47,7 @@ export async function compactConversation(
 			typeof upcoming === "number" ? upcoming : available - reserve(upcoming);
 		const reserved = available - limit;
 		const target = pressure(contextTokens, outputTokens) - reserved;
-		const before = size(messages);
+		const before = historyTokens ?? size(messages);
 		if (
 			limit <= tokens(background) ||
 			(upcoming !== undefined &&

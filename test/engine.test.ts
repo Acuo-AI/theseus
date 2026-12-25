@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { createEngine } from "../src/engine.ts";
+import { createEngine, modelMessages } from "../src/engine.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -62,6 +62,71 @@ const continuation =
 	"Continue the assignment using the saved tool results. Do not repeat completed actions.";
 const summary =
 	"Read results verified. Preserve completed writes and continue the assignment.";
+
+test("a resumed turn reads current instructions and reminders and omits a withdrawn observation", async () => {
+	const request = read("private");
+	let updated = false;
+	const engine = createEngine({
+		...budget,
+		context(turn) {
+			assert.equal(turn.instructions, start.instructions);
+			return {
+				instructions: updated ? "Use the new scope." : turn.instructions,
+				history: [
+					{ role: "user", content: "Earlier question." },
+					{ role: "assistant", content: "Earlier answer." },
+				],
+				temporary: [updated ? "Fresh reminder." : "Old reminder."],
+			};
+		},
+	});
+	const observed: ModelContext[] = [];
+	const h = harness(async function* (turn, _, context) {
+		assert.ok(context);
+		observed.push(context);
+		assert.deepEqual(turn.results, []);
+		if (!updated) yield { kind: "calls", calls: [request] };
+		else {
+			assert.deepEqual(turn.tools, [tools[1]]);
+			yield { kind: "candidate", text: "Ready." };
+		}
+	}, engine);
+	await h.send(start);
+	assert.doesNotMatch(JSON.stringify(h.state()), /reminder|Earlier/);
+	const result: ToolResult = {
+		runId: run.runId,
+		call: request,
+		outcome: { kind: "value", value: "Private note." },
+	};
+	h.authorized.push(result);
+	const stream = h
+		.connect()
+		.run({ ...run, kind: "results", results: [result], revision: 2 });
+	assert.equal((await stream.next()).value?.kind, "accepted");
+	await stream.return();
+	await h.send({ ...run, kind: "suspend", revision: 3 });
+	updated = true;
+	const events: Event[] = [];
+	for await (const event of h
+		.connect()
+		.run({ ...run, kind: "resume", revision: 4 }, () => new Set(["write"])))
+		events.push(event);
+	assert.equal(events.at(-1)?.kind, "candidate");
+	assert.equal(observed.length, 2);
+	assert.equal(
+		modelMessages({ results: [] }, observed[0]).at(-1)?.content,
+		"Old reminder.",
+	);
+	const resumed = modelMessages({ results: [] }, observed[1]);
+	assert.equal(resumed[0].content, "Use the new scope.");
+	assert.deepEqual(resumed.slice(1, 3), observed[0].history);
+	assert.equal(resumed.at(-1)?.content, "Fresh reminder.");
+	assert.doesNotMatch(
+		JSON.stringify(resumed),
+		/Old reminder|Complete the assignment|Private note|fixture.txt/,
+	);
+	assert.deepEqual(h.state().results, [result]);
+});
 
 function harness(model: Model, engine: Engine = createEngine(budget)) {
 	let saved: RunState | undefined;
@@ -405,6 +470,11 @@ test("the model sees errors, receipts and previous reasoning without exposing pr
 			{ role: "tool", callId: "write-1", content: '{"line":1}' },
 			{ role: "tool", callId: "b", content: "Not allowed" },
 		]);
+		assert.ok(context);
+		const visible = modelMessages(turn, context);
+		assert.doesNotMatch(JSON.stringify(visible), /internal|"reasoning"|line/);
+		assert.equal(visible.at(-3)?.content, '{"kind":"effect"}');
+		assert.equal(context.messages.at(-3)?.content, '{"line":1}');
 		yield {
 			kind: "candidate",
 			text: "Could not verify.",

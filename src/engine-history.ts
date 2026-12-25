@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { density, framing, pressure, structure, tokens } from "./budget.ts";
+import {
+	density,
+	framing,
+	pressure,
+	size,
+	structure,
+	tokens,
+} from "./budget.ts";
 import type {
 	Json,
+	ModelContext,
 	ModelMessage,
+	RunState,
 	Tool,
 	ToolCall,
 	ToolResult,
@@ -52,6 +61,119 @@ function outcomeKind({ outcome }: ToolResult) {
 	return outcome.kind === "value" && typeof outcome.value === "string"
 		? "text"
 		: outcome.kind;
+}
+
+export function replayBatch(
+	results: ToolResult[],
+	contentText: string,
+): ModelMessage[] {
+	return [
+		{
+			role: "assistant",
+			content: contentText,
+			calls: results.map(({ call }) => call),
+		},
+		...results.map(
+			({ call, outcome }): ModelMessage => ({
+				role: "tool",
+				callId: call.id,
+				content:
+					outcome.kind === "effect"
+						? JSON.stringify({ kind: "effect" })
+						: content(outcome),
+			}),
+		),
+		{ role: "user", content: continuation },
+	];
+}
+
+export function exchanges(messages: ModelMessage[]) {
+	return messages.filter(
+		(message, i) =>
+			message.role !== "tool" &&
+			!message.calls?.length &&
+			!(
+				message.role === "user" &&
+				message.content === continuation &&
+				messages[i - 1]?.role === "tool"
+			),
+	);
+}
+
+export function visibleMessages(
+	messages: ModelMessage[],
+	tools: readonly Tool[],
+	keep = new Set<string>(),
+) {
+	const available = new Set(tools.map(({ name }) => name));
+	const hidden = new Set<string>();
+	const visible: ModelMessage[] = [];
+	let omitted = false;
+	for (const message of messages) {
+		if (message.calls?.length) {
+			hidden.clear();
+			const calls = message.calls.filter((call) => {
+				if (available.has(call.name) || keep.has(call.id)) return true;
+				hidden.add(call.id);
+				return false;
+			});
+			omitted = !calls.length;
+			if (!hidden.size) visible.push(message);
+			else if (calls.length)
+				visible.push({ role: "assistant", content: "", calls });
+		} else if (message.callId) {
+			if (!hidden.has(message.callId)) visible.push(message);
+		} else {
+			const skip =
+				omitted && message.role === "user" && message.content === continuation;
+			omitted = false;
+			if (!skip) visible.push(message);
+		}
+	}
+	return visible;
+}
+
+export function savedBatches(state: RunState, visible?: ModelMessage[]) {
+	const saved = state.checkpoint;
+	if (
+		!saved ||
+		typeof saved !== "object" ||
+		Array.isArray(saved) ||
+		saved.engine !== "theseus"
+	)
+		return [];
+	if (!visible) {
+		const { history, pending } = restore(state, saved);
+		appendResults(history, pending, state.results);
+		visible = messages(history, state);
+	}
+	const stored = new Map(
+		state.results.map((result) => [result.call.id, result]),
+	);
+	return visible.flatMap((message, i) => {
+		if (!message.calls?.length) return [];
+		const ids = message.calls.flatMap((call, j) => {
+			const result = stored.get(call.id);
+			const reply = visible[i + j + 1];
+			if (
+				!result ||
+				!isDeepStrictEqual(call, result.call) ||
+				reply?.role !== "tool" ||
+				reply.callId !== call.id ||
+				!matchesContent(reply.content, result.outcome)
+			)
+				return [];
+			return [call.id];
+		});
+		return ids.length
+			? [
+					{
+						ids,
+						text: ids.length === message.calls.length ? message.content : "",
+					},
+				]
+			: [];
+	});
 }
 
 function matchesContent(text: string, outcome: ToolResult["outcome"]) {
@@ -616,6 +738,7 @@ export function planSummary(
 	turn: Turn,
 	contextTokens: number,
 	outputTokens: number,
+	context?: Pick<ModelContext, "history" | "temporary">,
 ) {
 	const { last, nodes } = history;
 	if (!last) return;
@@ -625,6 +748,8 @@ export function planSummary(
 	const tools = last.tools ?? [];
 	const overhead =
 		(turn.instructions ? framing + density(turn.instructions) : 0) +
+		size(context?.history ?? []) +
+		(context?.temporary ?? []).reduce((sum, item) => sum + tokens(item), 0) +
 		(tools.length ? structure(tools) : 0);
 	const total = nodes.reduce((sum, n) => sum + n.cost, 0);
 	if (total + overhead < threshold || retain >= threshold) return;

@@ -1,6 +1,8 @@
 import { knownKeys, readKey } from "./model-credentials.ts";
 import { z } from "zod";
-import { fitHistory, size, structure, tokens } from "./budget.ts";
+import { fitHistory, structure, tokens } from "./budget.ts";
+import { modelMessages } from "./engine.ts";
+import { exchanges } from "./engine-history.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -356,6 +358,7 @@ export type Usage = {
 	outputTokens?: number;
 	totalTokens?: number;
 	cachedTokens?: number;
+	cacheWriteTokens?: number;
 	reasoningTokens?: number;
 	cost?: number;
 };
@@ -363,9 +366,14 @@ export type ProviderOptions = {
 	env?: NodeJS.ProcessEnv;
 	guard?: ReturnType<typeof protect>;
 	history?: ModelMessage[];
+	requestHistory?(
+		tools: Turn["tools"],
+		signal: AbortSignal,
+	): Promise<ModelMessage[]>;
 	compactHistory?(
 		limit: number,
 		signal: AbortSignal,
+		historyTokens: number,
 	): Promise<ModelMessage[] | undefined>;
 	context?: string;
 	onUsage?: (usage: Usage) => void;
@@ -376,7 +384,11 @@ const usage = z.object({
 	prompt_tokens: count,
 	completion_tokens: count,
 	total_tokens: count,
-	prompt_tokens_details: z.object({ cached_tokens: count }).nullish(),
+	prompt_tokens_details: z
+		.object({ cached_tokens: count, cache_write_tokens: count })
+		.nullish(),
+	cache_read_input_tokens: count,
+	cache_creation_input_tokens: count,
 	completion_tokens_details: z.object({ reasoning_tokens: count }).nullish(),
 	cost: z.number().nonnegative().nullish(),
 });
@@ -391,7 +403,12 @@ function reported(
 		inputTokens: tokens.prompt_tokens,
 		outputTokens: tokens.completion_tokens,
 		totalTokens: tokens.total_tokens,
-		cachedTokens: tokens.prompt_tokens_details?.cached_tokens,
+		cachedTokens:
+			tokens.prompt_tokens_details?.cached_tokens ??
+			tokens.cache_read_input_tokens,
+		cacheWriteTokens:
+			tokens.prompt_tokens_details?.cache_write_tokens ??
+			tokens.cache_creation_input_tokens,
 		reasoningTokens: tokens.completion_tokens_details?.reasoning_tokens,
 		cost: tokens.cost,
 	}).filter(([, amount]) => amount != null);
@@ -401,18 +418,7 @@ function reported(
 type Material = Pick<Turn, "input" | "instructions" | "tools" | "results">;
 
 function messagesFor(turn: Material, context?: ModelContext) {
-	if (context) {
-		const effects = new Set(
-			turn.results
-				.filter(({ outcome }) => outcome.kind === "effect")
-				.map(({ call }) => call.id),
-		);
-		return context.messages.map((message) =>
-			message.role === "tool" && message.callId && effects.has(message.callId)
-				? { ...message, content: JSON.stringify({ kind: "effect" }) }
-				: message,
-		);
-	}
+	if (context) return context.messages;
 	const messages: ModelMessage[] = [];
 	if (turn.instructions)
 		messages.push({ role: "system", content: turn.instructions });
@@ -444,14 +450,15 @@ function prepare(
 	attachment?: string,
 ) {
 	const compact = context?.purpose === "compaction";
-	const messages = messagesFor(turn, context);
-	if (!compact) {
-		const additional = [...history];
-		if (attachment !== undefined)
-			additional.push({ role: "user", content: attachment });
-		const start = messages.findIndex((m) => m.role !== "system");
-		messages.splice(start === -1 ? messages.length : start, 0, ...additional);
-	}
+	const messages = modelMessages(turn, {
+		messages: messagesFor(turn, context),
+		purpose: context?.purpose ?? "conversation",
+		history:
+			attachment === undefined
+				? history
+				: [...history, { role: "user", content: attachment }],
+		temporary: context?.temporary,
+	});
 	const names = new Map<string, string>();
 	const used = new Set([
 		...turn.tools.map((t) => t.name),
@@ -750,17 +757,20 @@ export function prepareProvider(
 		signal.throwIfAborted();
 		const prepareWith = (messages: ModelMessage[]) =>
 			prepare(current, turn, context, messages, attachment);
-		let prepared = prepareWith(past);
+		const previous = context?.history ?? past;
+		let prepared = prepareWith(previous);
 		guard.inspect(prepared.body);
 		if (
 			compactHistory &&
 			!prepared.compact &&
-			past.length &&
-			(!checked || prepared.remaining < 0)
+			previous.length &&
+			(!checked || previous.length !== past.length || prepared.remaining < 0)
 		) {
+			const limit = prepareWith([]).remaining;
 			const next = await compactHistory(
-				prepared.remaining + size(past),
+				limit,
 				signal,
+				limit - prepared.remaining,
 			);
 			signal.throwIfAborted();
 			checked = true;
@@ -772,11 +782,11 @@ export function prepareProvider(
 		}
 		if (prepared.remaining < 0) {
 			const { compact, contextTokens, outputTokens } = prepared;
-			if (compact || !past.length || compactHistory)
+			if (compact || !previous.length || compactHistory)
 				throw new ConnectionError("context");
 			const required = prepareWith([]);
 			const kept = await fitHistory(
-				past,
+				exchanges(previous),
 				required.remaining,
 				{
 					contextTokens,

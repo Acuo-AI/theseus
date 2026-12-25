@@ -81,8 +81,8 @@ const server = createServer(async (req, res) => {
 			return reply({ content: "private draft" }, "length");
 		return reply({ content: mode === "brief" ? brief : summary });
 	}
-	const tool = body.messages.findLast((item) => item.role === "tool");
-	if (tool) {
+	const tool = body.messages.at(-2);
+	if (tool?.role === "tool") {
 		if (tool.content === "May 12")
 			return reply({ content: `${long} Ships on May 12.` });
 		return reply({
