@@ -59,7 +59,11 @@ export function createHost(options) {
 	const { script, scenario } = JSON.parse(
 		readFileSync("scenario.json", "utf8"),
 	);
-	const approve =
-		script && scenario !== "ask" ? () => scenario !== "deny" : options.approve;
-	return connect(orders({ ...options, approve }), options.sessionId);
+	const holdAccess = () =>
+		!script || scenario === "ask"
+			? "ask"
+			: scenario === "deny"
+				? "denied"
+				: "allowed";
+	return connect(orders({ ...options, holdAccess }), options.sessionId);
 }

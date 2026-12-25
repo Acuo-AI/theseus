@@ -19,15 +19,9 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
         with:
           version: 2026.8.2
-      - run: mise run ci
+      - run: mise exec -- npm ci --ignore-scripts
       - id: pack
         run: mise run preview
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: standalone-preview
-          path: ${{ steps.pack.outputs.directory }}
-          if-no-files-found: error
-          include-hidden-files: true
 
   verify:
     name: Verify (${{ matrix.os }})
@@ -45,21 +39,6 @@ jobs:
             runner: windows-latest
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: standalone-preview
-          path: ${{ runner.temp }}/standalone
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: 24.20.0
-          package-manager-cache: false
-      - name: Verify the shared archive before checkout
-        working-directory: ${{ runner.temp }}/standalone
-        shell: bash
-        env:
-          ORIGINAL: ${{ needs.preview.outputs.integrity }}
-          UPGRADE: ${{ needs.preview.outputs.upgrade }}
-        run: npm --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -67,3 +46,42 @@ jobs:
         with:
           version: 2026.8.2
       - run: mise run ci
+      - run: mise run archive
+      - id: pack
+        run: mise run preview
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 00540f199063f70c237b5e79cea89b5d49898f3a
+          path: .build/history
+          persist-credentials: false
+      - name: Rebuild the first preview from its original lock
+        id: history
+        shell: bash
+        run: |
+          umask 022
+          chmod 644 .build/history/{LICENSE,README.md,THIRD-PARTY-NOTICES.md}
+          mise exec -- npm --prefix .build/history ci --offline --ignore-scripts
+          mise exec -- npm --prefix .build/history run build
+          mise exec -- npm --prefix .build/history run preview
+      - name: Compare the local archive and isolate the consumer
+        shell: bash
+        env:
+          PREVIEW: ${{ steps.pack.outputs.directory }}
+          PREVIOUS: .build/history/${{ steps.history.outputs.directory }}
+        run: |
+          archive=$(mise exec -- node -p 'require("./" + process.env.PREVIEW + "/preview.json").original.filename')
+          cmp ".build/$archive" "$PREVIEW/$archive"
+          cp -R "$PREVIEW" "$RUNNER_TEMP/standalone"
+          mkdir "$RUNNER_TEMP/standalone/previous"
+          cp "$PREVIOUS"/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.1.tgz} "$RUNNER_TEMP/standalone/previous/"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.20.0
+          package-manager-cache: false
+      - name: Verify the pinned archives outside the checkout
+        working-directory: ${{ runner.temp }}/standalone
+        shell: bash
+        env:
+          ORIGINAL: ${{ needs.preview.outputs.integrity }}
+          UPGRADE: ${{ needs.preview.outputs.upgrade }}
+        run: npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous

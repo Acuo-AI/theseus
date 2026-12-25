@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { keyboard, terminal } from "./preview-terminal.mjs";
+import { usageCheck } from "./preview-usage.mjs";
 
 const executable = resolve("node_modules/@acuo/theseus/.build/cli.js");
 const app = resolve("preview-orders-app.mjs");
@@ -26,7 +27,7 @@ const held = "Order 218 is on hold.";
 const denied = "Permission was denied.";
 const idle = "Ctrl+D to exit.";
 const summaries = [];
-const captures = resolve("verification");
+const captures = resolve(process.argv[2] ?? "verification");
 mkdirSync(captures, { recursive: true });
 
 function freshProfile(cwd) {
@@ -139,7 +140,9 @@ function pipe(options, scenario, format) {
 				? []
 				: [
 						{ type: "started" },
-						{ type: "progress", message: "Checking order 218." },
+						...(read
+							? [{ type: "progress", message: "Checking order 218." }]
+							: []),
 						{ type: "requested", count: 1 },
 						...(verified ? [{ type: "verified", outcome }] : []),
 					],
@@ -194,6 +197,30 @@ function embed(options, scenario, resume = false) {
 	capture(`app-${scenario}${resume ? "-resume" : ""}.txt`, stdout);
 }
 
+function inspect(options) {
+	const { stdout, stderr } = run(
+		options,
+		[executable, "inspect", "--last"],
+		"",
+		0,
+	);
+	assert.equal(stderr, "");
+	assert.doesNotMatch(stdout, /private-|hidden-|\.sqlite|\.mjs/);
+	return stdout;
+}
+
+async function checkView(see, read) {
+	const report = await see("Esc to go back.", "/inspect\r");
+	assert.match(report, /2 model requests/);
+	assert.ok(report.includes(`1 tool call  1 attempt  ${read ? 1 : 0} read`));
+	await see(idle, "\x1b");
+	const usage = await see("Esc to go back.", "/usage\r");
+	assert.match(usage, /2 model requests/);
+	assert.match(usage, /Tokens unknown/);
+	assert.match(usage, /Cost unknown/);
+	await see(idle, "\x1b");
+}
+
 async function chat(options, scenario, client, resume = false, mode = "dark") {
 	const output = await terminal(
 		options,
@@ -213,6 +240,7 @@ async function chat(options, scenario, client, resume = false, mode = "dark") {
 				await see("Unknown command.", "/unavailable\r");
 				await see(ships, `${prompt}\r`);
 				await see(idle);
+				await checkView(see, true);
 				return;
 			}
 			const approval = await see("> Decline", `${hold}\r`);
@@ -238,6 +266,7 @@ async function chat(options, scenario, client, resume = false, mode = "dark") {
 				} else await see(scenario === "revoke" ? denied : held, "\r");
 			}
 			await see(idle);
+			if (scenario === "allow") await checkView(see, false);
 		},
 	);
 	if (["late", "lost", "stop"].includes(scenario) && !resume)
@@ -336,12 +365,36 @@ async function exercise(client, scenario, option) {
 				read ? ships : blocked ? "I couldn't put order 218 on hold." : held,
 			);
 		}
+		const attempts = events.filter((event) => event.attempted).length;
+		const changes = events.find((event) => event.completed)?.changes ?? 0;
+		if (client !== "app") {
+			const report = inspect(options);
+			const counts =
+				/1 tool call {2}(\d+) attempts? {2}(\d+) reads? {2}(\d+) verified writes?/.exec(
+					report,
+				);
+			assert.ok(counts, report);
+			assert.deepEqual(counts.slice(1).map(Number), [
+				attempts,
+				Number(read),
+				changes,
+			]);
+			assert.match(
+				report,
+				stopped || waiting ? /1 model request\n/ : /2 model requests\n/,
+			);
+			if (scenario === "lost")
+				assert.match(report, /recovered from a saved receipt/);
+			if (scenario === "revoke") assert.match(report, /permission withdrawn/);
+			capture(`inspect-${client}-${scenario}-${option}.txt`, report);
+			assert.deepEqual(ledger(cwd), events);
+		}
 		summaries.push({
 			client,
 			scenario,
 			option,
-			attempts: events.filter((event) => event.attempted).length,
-			changes: events.find((event) => event.completed)?.changes ?? 0,
+			attempts,
+			changes,
 			accepted: state.results.map(({ outcome }) => outcome.kind),
 		});
 	} finally {
@@ -349,6 +402,43 @@ async function exercise(client, scenario, option) {
 	}
 }
 
+async function launch(mode) {
+	const cwd = mkdtempSync(join(tmpdir(), "clean start "));
+	const options = freshProfile(cwd);
+	try {
+		const { stdout, stderr } = run(options, [executable, "doctor"], "", 0);
+		assert.equal(stderr, "");
+		assert.match(stdout, /demo offline/);
+		assert.deepEqual(readdirSync(cwd), []);
+		capture("doctor.txt", stdout);
+		const output = await terminal(options, [], mode, async (see) => {
+			const initial = "> Try Theseus without a model";
+			const down = "\x1b[B";
+			await see(initial);
+			await see("> Connect a model", down);
+			await see("OpenRouter", "\r");
+			await see(initial, "\x1b");
+			await see("> Open an existing project", down + down);
+			await see("trusted host file", "\r");
+			await see("couldn't open", "missing.mjs\r");
+			await see(initial, "\x1b");
+		});
+		capture(`startup-${mode}.ans`, output);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}
+
+async function usage() {
+	const cwd = mkdtempSync(join(tmpdir(), "usage project "));
+	try {
+		return await usageCheck(freshProfile(cwd), capture, inspect);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}
+const totals = await usage();
+for (const mode of ["dark", "light", "plain", "narrow"]) await launch(mode);
 for (const scenario of ["read", "allow", "deny", "revoke", "lost"]) {
 	await exercise("app", scenario);
 	await exercise(
@@ -358,9 +448,12 @@ for (const scenario of ["read", "allow", "deny", "revoke", "lost"]) {
 	);
 	await exercise("terminal", scenario, "dark");
 }
+await exercise("script", "read", "jsonl");
 await exercise("script", "ask", "jsonl");
-for (const mode of ["light", "plain", "narrow"])
+for (const mode of ["light", "plain", "narrow"]) {
 	await exercise("terminal", "read", mode);
+	await exercise("terminal", "allow", mode);
+}
 for (const scenario of ["stop", "late"])
 	await exercise("terminal", scenario, "dark");
 const { original } = JSON.parse(readFileSync("preview.json", "utf8"));
@@ -370,6 +463,7 @@ const record = {
 	version: original.version,
 	integrity: original.integrity,
 	orders: summaries,
+	usage: totals,
 };
 writeFileSync(join(captures, "orders.json"), JSON.stringify(record, null, 2));
 console.log(

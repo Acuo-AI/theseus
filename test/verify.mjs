@@ -5,6 +5,7 @@ import {
 	copyFileSync,
 	cpSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -13,7 +14,8 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { checkHistory, rollback } from "./preview-history.mjs";
 
 const npm = process.env.npm_execpath;
 assert.ok(npm, "Run npm run verify with both expected SHA-512 values");
@@ -23,7 +25,7 @@ const { original, upgrade, bin, dependencies, devDependencies } =
 assert.deepEqual(bin, { theseus: ".build/cli.js" });
 const name = "@acuo/theseus";
 const installed = `node_modules/${name}`;
-const [expected, expectedUpgrade] = process.argv.slice(2);
+const [expected, expectedUpgrade, previous] = process.argv.slice(2);
 assert.equal(
 	original.integrity,
 	expected,
@@ -48,8 +50,16 @@ function checkArchive(record) {
 		"Archive integrity mismatch",
 	);
 }
+assert.match(upgrade.version, /-test-upgrade$/);
+checkHistory(previous, original);
 checkArchive(original);
 checkArchive(upgrade);
+
+const installs = [];
+const examples = [];
+const checks = new Set();
+mkdirSync("verification", { recursive: true });
+const output = mkdtempSync(resolve("verification", "run-"));
 
 const manifests = ["package.json", "package-lock.json"].map((file) => [
 	file,
@@ -83,6 +93,7 @@ function runNpm(...args) {
 
 function run(...args) {
 	execFileSync(process.execPath, args, { stdio: "inherit" });
+	checks.add(args[0]);
 }
 
 function example(file, expected) {
@@ -91,6 +102,7 @@ function example(file, expected) {
 	}).trim();
 	assert.equal(observed, expected);
 	console.log(observed);
+	examples.push({ file, observed });
 }
 
 function checkCommand(record) {
@@ -140,7 +152,16 @@ function checkCommand(record) {
 	assert.equal(help.stderr, "");
 	assert.ok(help.stdout.includes(`Theseus ${record.version}\n`));
 	assert.match(help.stdout, /theseus --help/);
+	assert.match(help.stdout, /theseus inspect --last/);
+	assert.match(help.stdout, /theseus demo .*--recovery .*--model/);
+	assert.match(help.stdout, /theseus resume notebook/);
 	assert.ok(!help.stdout.includes("\x1b"));
+	const doctor = invoke("doctor");
+	assert.ifError(doctor.error);
+	assert.equal(doctor.status, 0, doctor.stderr);
+	assert.equal(doctor.stderr, "");
+	assert.ok(doctor.stdout.includes(`Theseus ${record.version} is installed.`));
+	assert.match(doctor.stdout, /demo offline/);
 	const invalid = invoke("unknown-command", "private-argument");
 	assert.ifError(invalid.error);
 	assert.equal(invalid.status, 2);
@@ -162,6 +183,12 @@ function checkCommand(record) {
 	console.log(
 		`theseus --help, invalid input and quiet imports passed for ${record.version}`,
 	);
+	return {
+		help: { status: help.status, stdout: help.stdout },
+		doctor: { status: doctor.status, stdout: doctor.stdout },
+		invalid: { status: invalid.status, stderr: invalid.stderr },
+		imports: imports.status,
+	};
 }
 
 function install(record, step) {
@@ -201,7 +228,7 @@ function install(record, step) {
 		);
 	}
 	console.log(step, record.name, record.version, record.integrity);
-	checkCommand(record);
+	installs.push({ step, ...record, ...checkCommand(record) });
 	example("collect.mjs", "red kite");
 	if (step === "original") run("answers.mjs");
 	if (runtimeOnly) {
@@ -209,6 +236,8 @@ function install(record, step) {
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
 		run("sessions.mjs");
+		run("notebook.mjs");
+		run("inspection.mjs");
 		run("session-handoffs.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {
@@ -217,8 +246,13 @@ function install(record, step) {
 				JSON.stringify({ private: true }),
 			);
 			cpSync(installed, join(project, installed), { recursive: true });
-			for (const file of ["session-host.mjs", "recovery-host.mjs"])
+			for (const file of [
+				"session-host.mjs",
+				"steering-host.mjs",
+				"recovery-host.mjs",
+			])
 				copyFileSync(file, join(project, file));
+			run("steering.mjs", join(project, "steering-host.mjs"));
 			run(
 				"session-handoffs.mjs",
 				"installed",
@@ -231,14 +265,10 @@ function install(record, step) {
 	}
 }
 
-console.log(
-	process.platform,
-	process.arch,
-	process.version,
-	execFileSync(process.execPath, [npm, "--version"], {
-		encoding: "utf8",
-	}).trim(),
-);
+const npmVersion = execFileSync(process.execPath, [npm, "--version"], {
+	encoding: "utf8",
+}).trim();
+console.log(process.platform, process.arch, process.version, npmVersion);
 install(original, "original");
 run(
 	"node_modules/typescript/bin/tsc",
@@ -256,21 +286,86 @@ run(
 for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
+run("assignments.mjs");
 example("orders.mjs", "Order 218 ships on May 12.");
 run("orders-host.mjs");
+run("preview-orders.mjs", output);
 run("pipeline.mjs");
+run("permissions-client.mjs");
+run("process-client.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
+run("terminal.mjs");
+run("first-launch.mjs");
+run("model-client.mjs");
+run("model-setup.mjs");
+run("compaction.mjs");
+run("web-client.mjs");
 run("reads.mjs");
+run("selection.mjs");
 run("mcp.mjs", resolve("mcp-server.mjs"));
+run("mcp-client.mjs");
 
 for (const [file, bytes] of manifests)
 	assert.deepEqual(readFileSync(file), bytes);
 install(original, "pinned");
+const files = mkdtempSync(resolve("file workspace "));
 try {
-	runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
-	install(upgrade, "updated");
+	run("file-client.mjs", files);
+	try {
+		runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
+		install(upgrade, "updated");
+		run("file-client.mjs", files, "updated");
+	} finally {
+		for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+	}
+	install(original, "restored");
+	run("file-client.mjs", files, "restored");
 } finally {
-	for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+	rmSync(files, { recursive: true, force: true });
 }
-install(original, "restored");
+
+const history = previous ? rollback(previous, original) : null;
+if (!history)
+	console.log(
+		"Pass the saved first preview folder after the two digests to check rollback.",
+	);
+const orders = read(join(output, "orders.json"));
+assert.equal(orders.integrity, expected);
+assert.equal(orders.version, original.version);
+assert.equal(orders.platform, process.platform);
+const comparison = {
+	platform: process.platform,
+	arch: process.arch,
+	node: process.version,
+	npm: npmVersion,
+	keyboard: orders.keyboard,
+	providers: "Loopback fixtures only",
+	installs,
+	examples,
+	checks: [...checks],
+	history,
+	orders: orders.orders,
+	usage: orders.usage,
+};
+writeFileSync(
+	join(output, "comparison.json"),
+	JSON.stringify(comparison, null, 2),
+);
+if (history) {
+	for (const { client, scenario, option, attempts, changes } of orders.orders)
+		console.log(
+			"Order",
+			client,
+			scenario,
+			...(option ? [option] : []),
+			attempts,
+			"attempts,",
+			changes,
+			"changes",
+		);
+	const { requests, summaries, tokens, cost } = orders.usage;
+	console.log("Loopback usage", { requests, summaries, tokens, cost });
+	console.log("Restored", history.restored.version, history.restored.integrity);
+}
+console.log("Comparison saved in", relative(process.cwd(), output));

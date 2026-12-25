@@ -1,3 +1,14 @@
+export const exitStatus = {
+	answered: 0,
+	failed: 1,
+	invalid: 2,
+	configuration: 3,
+	needs_approval: 4,
+	denied: 5,
+	unresolved: 6,
+	cancelled: 130,
+};
+
 export interface CliCommand {
 	name: string;
 	usage: string;
