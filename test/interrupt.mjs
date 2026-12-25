@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { connectMcpTool } from "@acuo/theseus/mcp";
 import { createDispatcher } from "@acuo/theseus/tools";
 
@@ -141,7 +141,7 @@ async function exercise(engine, scenario) {
 for (const scenario of ["cancel", "revoke", "late"]) {
 	const direct = await exercise(undefined, scenario);
 	const replacement = await exercise(
-		createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+		createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 		scenario,
 	);
 	assert.deepEqual(replacement, direct);

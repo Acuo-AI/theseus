@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { createDshEngine } from "../src/dsh.ts";
+import { createEngine } from "../src/engine.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -63,7 +63,7 @@ const continuation =
 const summary =
 	"Read results verified. Preserve completed writes and continue the assignment.";
 
-function harness(model: Model, engine: Engine = createDshEngine(budget)) {
+function harness(model: Model, engine: Engine = createEngine(budget)) {
 	let saved: RunState | undefined;
 	const authorized: ToolResult[] = [];
 	const observed: Event[] = [];
@@ -195,7 +195,7 @@ test("real compaction requests four summaries without losing the five verified r
 		if (n === 5)
 			yield { kind: "candidate", text: "Completed after compaction." };
 		else yield { kind: "calls", calls: [read(n ? `next-${n - 1}` : "read-1")] };
-	}, createDshEngine(small));
+	}, createEngine(small));
 	await h.send(start);
 	for (let i = 0; i < 5; i++)
 		await h.submit([
@@ -287,6 +287,73 @@ test("corrupt checkpoints cannot authorize a resume or consume a receipt", async
 		"cancelled",
 	);
 });
+
+for (const [format, tag] of [
+	["historical", "dsh"],
+	["current", "theseus"],
+]) {
+	test(`a ${format} checkpoint must match the run, calls and receipts before resuming`, async () => {
+		let requests = 0;
+		const calls = [write, read("check"), read("next")];
+		const h = harness(async function* (turn) {
+			requests++;
+			yield { kind: "calls", calls: [calls[turn.results.length]] };
+		});
+		await h.send(start);
+		await h.submit([{ kind: "effect", receipt: { line: 1 } }]);
+		await h.send({ ...run, kind: "suspend", revision: 4 });
+		const resume = { ...run, kind: "resume", revision: 5 } as const;
+		const checkpoint = h.state().checkpoint;
+		assert.ok(
+			checkpoint &&
+				typeof checkpoint === "object" &&
+				!Array.isArray(checkpoint),
+		);
+		assert.equal(checkpoint.engine, "theseus");
+		assert.equal(checkpoint.version, 1);
+		const original = { ...checkpoint, engine: tag };
+		const before = structuredClone(original);
+		const count = h.observed.length;
+		for (const [field, value] of Object.entries({
+			runId: "other",
+			engine: "other",
+			version: 2,
+			resultKinds: ["value"],
+		})) {
+			h.state().checkpoint = { ...original, [field]: value };
+			await assert.rejects(
+				h.send(resume),
+				/Invalid engine checkpoint|Mismatched saved result/,
+			);
+		}
+		h.state().checkpoint = original;
+		h.state().pending = [read("other")];
+		await assert.rejects(h.send(resume), /Mismatched saved call/);
+		h.state().pending = [calls[1]];
+		const saved = h.state().results[0];
+		h.state().results[0] = {
+			...saved,
+			outcome: { kind: "effect", receipt: { line: 2 } },
+		};
+		await assert.rejects(h.send(resume), /Mismatched saved result/);
+		h.state().results[0] = saved;
+		assert.equal(h.state().revision, 5);
+		assert.equal(h.observed.length, count);
+		assert.equal(requests, 2);
+		assert.equal((await h.send(resume))?.kind, "resumed");
+		assert.deepEqual(h.state().checkpoint, before);
+		assert.deepEqual(h.state().pending, [calls[1]]);
+		await h.submit([{ kind: "value", value: "Checked" }]);
+		assert.deepEqual(original, before);
+		const next = h.state().checkpoint;
+		assert.ok(next && typeof next === "object" && !Array.isArray(next));
+		assert.equal(next.engine, "theseus");
+		assert.equal(next.sessionId, checkpoint.sessionId);
+		assert.deepEqual(h.state().results, h.authorized);
+		assert.deepEqual(h.state().pending, [calls[2]]);
+		assert.equal(requests, 3);
+	});
+}
 
 test("a verified result survives interruption before the next engine turn", async () => {
 	let requests = 0;
@@ -546,7 +613,7 @@ test("an unusable summary leaves both results in context for a fresh conversatio
 			);
 			assert.ok(!context.messages.some((m) => m.content.includes("partial")));
 			yield { kind: "candidate", text: "Read both." };
-		}, createDshEngine(small));
+		}, createEngine(small));
 		await h.send(start);
 		for (let i = 0; i < 2; i++)
 			await h.submit([

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	copyFileSync,
+	cpSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -12,14 +13,33 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const [name, lock] = ["package.json", "package-lock.json"];
+export const typecheck = [
+	"node_modules/typescript/bin/tsc",
+	"--ignoreConfig",
+	"--noEmit",
+	"--strict",
+	"--types",
+	"node",
+	"--target",
+	"ES2024",
+	"--module",
+	"NodeNext",
+	"consumer.mts",
+];
 const original = {
 	version: "0.1.0-preview.1",
 	filename: "acuo-theseus-0.1.0-preview.1.tgz",
 	integrity:
 		"sha512-BW7cplMjc1IO7mq+IQSVcccxOv4W0VQFvzjaARo4oCDmPfHXXxALF1gI8niG9A7RsRV0zXd2ZfEG5+PV/4cZzQ==",
 };
+const baseline = {
+	version: "0.1.0-preview.2",
+	filename: "acuo-theseus-0.1.0-preview.2.tgz",
+	integrity:
+		"sha512-nZrUJbtQIyxHGC8VOGbmzhJXBqUrK32pSeGAI6Rv3pppQmMw3BdSUYJyyLonFOs/HFiDMjuCfWM+PXBx4y3+sA==",
+};
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
-export function checkHistory(previous, current) {
+export function checkHistory(previous, current, second) {
 	assert.notEqual(current.version, original.version);
 	assert.doesNotMatch(current.version, /test-upgrade/);
 	assert.notEqual(
@@ -28,17 +48,38 @@ export function checkHistory(previous, current) {
 		"The first preview's disposable upgrade cannot be used as a second preview.",
 	);
 	if (!previous) return;
-	for (const [file, expected] of [
-		[name, "718a39f089f046f558d8e221a5578df5c03b396e073794ad263b62dc1033fc99"],
-		[lock, "ba0644dae4e997fdaf094dc04232da02f67d78ef6c24db3b544260660466ce14"],
+	for (const [directory, file, expected] of [
+		[
+			previous,
+			name,
+			"718a39f089f046f558d8e221a5578df5c03b396e073794ad263b62dc1033fc99",
+		],
+		[
+			previous,
+			lock,
+			"ba0644dae4e997fdaf094dc04232da02f67d78ef6c24db3b544260660466ce14",
+		],
+		[
+			second,
+			name,
+			"2f93dcadec62e5d98246b975b45b4e38950fceb043ba712b0cf73bacfa27fad7",
+		],
+		[
+			second,
+			lock,
+			"0b9abcbe1c20f1bc7e047162d6fea401c060bfbce22bb4c614e3a31a031a16c5",
+		],
 	]) {
-		const bytes = readFileSync(join(previous, file));
+		if (!directory) continue;
+		const bytes = readFileSync(join(directory, file));
 		assert.equal(createHash("sha256").update(bytes).digest("hex"), expected);
 	}
 	for (const [path, record] of [
 		[previous, original],
+		[second, baseline],
 		[process.cwd(), current],
 	]) {
+		if (!path) continue;
 		assert.equal(record.filename, `acuo-theseus-${record.version}.tgz`);
 		const digest = createHash("sha512")
 			.update(readFileSync(join(path, record.filename)))
@@ -50,12 +91,13 @@ export function checkHistory(previous, current) {
 		assert.equal(pin.resolved, `file:${record.filename}`);
 	}
 }
-export function rollback(previous, current) {
+export function rollback(previous, current, second) {
 	const npm = process.env.npm_execpath;
 	assert.ok(npm);
-	checkHistory(previous, current);
+	checkHistory(previous, current, second);
 	const copy = mkdtempSync(join(tmpdir(), "independent consumer "));
-	function install(path, record) {
+	let installed;
+	function install(path, record, development = false) {
 		for (const file of [name, lock, record.filename])
 			copyFileSync(join(path, file), join(copy, file));
 		execFileSync(
@@ -65,7 +107,7 @@ export function rollback(previous, current) {
 				"ci",
 				"--ignore-scripts",
 				"--offline",
-				"--omit=dev",
+				development ? "--include=dev" : "--omit=dev",
 				"--no-audit",
 				"--no-fund",
 			],
@@ -77,7 +119,10 @@ export function rollback(previous, current) {
 				readFileSync(join(copy, file)),
 			);
 		const module = join(copy, "node_modules", "@acuo", "theseus");
-		assert.equal(read(join(module, name)).version, record.version);
+		const manifest = read(join(module, name));
+		assert.equal(manifest.version, record.version);
+		assert.equal(Boolean(manifest.exports["./engine"]), record === current);
+		installed = record;
 		const text = execFileSync(process.execPath, ["collect.mjs"], {
 			cwd: copy,
 			encoding: "utf8",
@@ -104,7 +149,13 @@ export function rollback(previous, current) {
 		function worker(stage, status) {
 			const child = spawnSync(
 				process.execPath,
-				[join(copy, "restart.mjs"), "host", "saved", stage],
+				[
+					join(copy, "restart.mjs"),
+					"host",
+					"saved",
+					stage,
+					installed === current ? "current" : "previous",
+				],
 				{ cwd, encoding: "utf8" },
 			);
 			assert.ifError(child.error);
@@ -117,6 +168,10 @@ export function rollback(previous, current) {
 		assert.deepEqual(ledger.lookups, []);
 		assert.deepEqual(record("receipts"), ledger.effects);
 		assert.equal(record("state").status, "waiting");
+		assert.equal(
+			record("state").checkpoint.engine,
+			installed === current ? "theseus" : "dsh",
+		);
 		const snapshot = () =>
 			["state", "journal", "counts", "service", "receipts"].map(record);
 		let before = snapshot();
@@ -138,6 +193,66 @@ export function rollback(previous, current) {
 		};
 	}
 
+	function upgradeEngine() {
+		if (!second) return;
+		for (const file of [
+			"session-host.mjs",
+			"engine-upgrade.mjs",
+			"consumer.mts",
+			"engine.mjs",
+			"dispatch.mjs",
+			"calculator.mjs",
+		])
+			copyFileSync(file, join(copy, file));
+		const backup = mkdtempSync(join(copy, "sessions "));
+		const upgraded = join(copy, "upgraded");
+		const pending = join(copy, "pending");
+		function worker(cwd, stage, status = 0) {
+			const child = spawnSync(
+				process.execPath,
+				[join(copy, "engine-upgrade.mjs"), stage],
+				{ cwd, encoding: "utf8" },
+			);
+			assert.ifError(child.error);
+			assert.equal(child.status, status, child.stderr);
+			assert.deepEqual(read(join(cwd, "lines.json")), ["Iris"]);
+			assert.equal(read(join(cwd, "receipt.json")).outcome.receipt.line, 1);
+		}
+		install(second, baseline);
+		worker(backup, "save", 23);
+		cpSync(backup, upgraded, { recursive: true });
+		install(process.cwd(), current, true);
+		execFileSync(process.execPath, typecheck, { cwd: copy, stdio: "inherit" });
+		assert.equal(
+			execFileSync(process.execPath, ["engine.mjs"], {
+				cwd: copy,
+				encoding: "utf8",
+			}).trim(),
+			"12",
+		);
+		worker(upgraded, "resume");
+		cpSync(upgraded, pending, { recursive: true });
+		worker(upgraded, "finish");
+		install(second, baseline);
+		worker(pending, "incompatible");
+		worker(backup, "rollback");
+		assert.deepEqual(
+			read(join(upgraded, "receipt.json")),
+			read(join(backup, "receipt.json")),
+		);
+		const lines = read(join(upgraded, "lines.json"));
+		const repeats = lines.length - new Set(lines).size;
+		console.log(
+			"Engine upgrade and rollback",
+			baseline.version,
+			lines.length,
+			"write,",
+			repeats,
+			"repeats",
+		);
+		return { restored: baseline, writes: lines.length, repeats };
+	}
+
 	try {
 		for (const file of ["collect.mjs", "restart.mjs", "recovery-host.mjs"])
 			copyFileSync(file, join(copy, file));
@@ -151,11 +266,11 @@ export function rollback(previous, current) {
 		install(process.cwd(), current);
 		upgraded.verify();
 		pending.verify();
-		newWork.verify();
+		newWork.resume();
 		install(previous, original);
 		upgraded.verify();
 		pending.resume();
-		newWork.resume();
+		newWork.verify();
 		const notebooks = [upgraded, pending, newWork];
 		const attempts = notebooks.reduce(
 			(n, item) => n + item.ledger.attempts.length,
@@ -186,6 +301,7 @@ export function rollback(previous, current) {
 		);
 		return {
 			restored: original,
+			engine: upgradeEngine(),
 			notebooks: notebooks.length,
 			attempts,
 			writes,

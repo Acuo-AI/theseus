@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { listSessions, openSession } from "@acuo/theseus/sessions";
 import { createRecoverableDispatcher } from "@acuo/theseus/tools";
 import { load, notebook, save } from "./recovery-host.mjs";
@@ -158,7 +158,7 @@ async function work(scenario, stage) {
 		const journal = external
 			? supplied("private-journal.json")
 			: session.journal;
-		const engine = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
+		const engine = createEngine({ contextTokens: 8192, outputTokens: 1024 });
 		const start = stage === "start";
 		const launch = start
 			? await session.start("Add Iris and Moss.", { store, journal })

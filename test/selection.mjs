@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { createDispatcher } from "@acuo/theseus/tools";
 import { isDeepStrictEqual } from "node:util";
 import { service } from "./selection-host.mjs";
@@ -1642,8 +1642,8 @@ async function checkMixed(select, engine, remote) {
 
 if (import.meta.main) {
 	const { selectTools } = await import("@acuo/theseus/selection");
-	const dsh = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
-	for (const engine of [undefined, dsh]) {
+	const theseus = createEngine({ contextTokens: 8192, outputTokens: 1024 });
+	for (const engine of [undefined, theseus]) {
 		await checkSelection(selectTools, engine);
 		for (const remote of [false, true]) {
 			await checkMixed(selectTools, engine, remote);
@@ -1667,8 +1667,8 @@ if (import.meta.main) {
 		checkCalls(result, Boolean(select));
 		for (const [engine, remote] of [
 			[undefined, true],
-			[dsh, false],
-			[dsh, true],
+			[theseus, false],
+			[theseus, true],
 		])
 			assert.deepEqual(await replay(engine, remote, select), result);
 		console.log(
