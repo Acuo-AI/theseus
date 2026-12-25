@@ -164,6 +164,7 @@ export function webEngine(engine: Engine): Engine {
 			session,
 		);
 	run.validate = engine.validate;
+	run.compaction = engine.compaction?.bind(engine);
 	return run;
 }
 

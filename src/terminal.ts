@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import {
 	hostModels,
 	mcpAuthority,
+	summaryHost,
 	toolInventory,
 	ConnectionError,
 	openConversation,
@@ -14,6 +15,7 @@ import {
 import { mcpAction } from "./mcp-actions.ts";
 import type { QueuedRequest } from "./queue.js";
 import { foreground, queueAction } from "./terminal-work.ts";
+import { compactAction } from "./compaction.ts";
 import { modelAction } from "./connections.ts";
 import {
 	attachmentContext,
@@ -53,8 +55,11 @@ export interface Action {
 	): void | Promise<void>;
 }
 
+const compact = compactAction<Terminal>(summaryHost);
+
 const commands: Action[] = [
 	modelAction(undefined, hostModels),
+	compact,
 	...toolActions<Terminal>(toolInventory),
 	mcpAction<Terminal>(
 		(shell) => ({
@@ -200,6 +205,9 @@ export class Terminal {
 	private menu?: Menu;
 	private paused?: Menu;
 	private operation?: ReturnType<typeof foreground>;
+	private compactAfter = false;
+	private summarizing = false;
+	private submitted?: string;
 	private waiting: QueuedRequest[] = [];
 	private transcript: string[] = [];
 	private readonly commandLog = new Map<number, string[]>();
@@ -237,11 +245,13 @@ export class Terminal {
 			: running
 				? running.signal.aborted
 					? "Stopping."
-					: this.operation?.editable()
-						? "Enter to correct. Ctrl+Q to queue. Ctrl+C to stop."
-						: this.operation
-							? "Ctrl+Q to queue. Ctrl+C to stop."
-							: "Ctrl+C to stop."
+					: this.summarizing
+						? "Enter to send instead. Ctrl+C to stop."
+						: this.operation?.editable()
+							? "Enter to correct. Ctrl+Q to queue. Ctrl+C to stop."
+							: this.operation
+								? "Ctrl+Q to queue. Ctrl+C to stop."
+								: "Ctrl+C to stop."
 				: this.pending
 					? this.replaceable
 						? "Enter to continue. Type a new request to replace this one."
@@ -252,7 +262,10 @@ export class Terminal {
 		const frame = this.screen.draw(
 			{
 				menu: this.menu,
-				editor: running && !this.operation ? undefined : this.editor,
+				editor:
+					running && !this.operation && !this.summarizing
+						? undefined
+						: this.editor,
 				transcript: [
 					...this.transcript,
 					...this.work,
@@ -464,6 +477,22 @@ export class Terminal {
 		});
 	}
 
+	private async summarize(signal: AbortSignal) {
+		this.summarizing = true;
+		this.draw();
+		try {
+			await compact.run(this, "", signal);
+		} finally {
+			this.summarizing = false;
+		}
+	}
+
+	private resumeInput(): Promise<void> | void {
+		const key = this.submitted;
+		this.submitted = undefined;
+		if (key) return this.key(key);
+	}
+
 	private async send(input?: string, queued?: QueuedRequest, change?: string) {
 		const session = this.session;
 		if (!session) return;
@@ -519,6 +548,10 @@ export class Terminal {
 						this.work.push(text);
 						this.draw();
 					},
+					onCompaction: (message) => {
+						if (this.operation === operation && !signal.aborted)
+							this.show(message);
+					},
 					replacePrompt: this.replaceable && input !== undefined,
 					approve: (label, access) =>
 						this.operation === operation && !access.aborted
@@ -542,6 +575,11 @@ export class Terminal {
 					this.notice = messages.failed;
 				this.work = [];
 				this.restore(session);
+				if (this.compactAfter && !signal.aborted) {
+					this.compactAfter = false;
+					this.operation = undefined;
+					await this.summarize(signal);
+				}
 				if (
 					signal.aborted ||
 					this.pending ||
@@ -579,12 +617,14 @@ export class Terminal {
 		} finally {
 			this.active = undefined;
 			this.operation = undefined;
+			this.compactAfter = false;
 			this.menu = undefined;
 			this.paused = undefined;
 			this.work = [];
 			this.restore(session);
 			this.draw();
 		}
+		return this.resumeInput();
 	}
 
 	private enqueue(input: string) {
@@ -647,6 +687,7 @@ export class Terminal {
 			this.menu = undefined;
 		}
 		if (key === "Ctrl+C" && this.active) {
+			this.submitted = undefined;
 			this.active.abort();
 		} else if (this.menu) {
 			const menu = this.menu;
@@ -684,6 +725,12 @@ export class Terminal {
 				0,
 				this.scroll + (key === "Pageup" ? this.page : -this.page),
 			);
+		} else if (this.summarizing && this.active && !this.active.signal.aborted) {
+			if (key === "Enter" || key === queueAction.key) {
+				if (!this.editor.text.trim()) return;
+				this.submitted = key;
+				this.active.abort();
+			} else this.edit(key, text);
 		} else if (
 			!this.active ||
 			(this.operation && !this.active.signal.aborted)
@@ -710,10 +757,21 @@ export class Terminal {
 					const name = text.split(/\s/, 1)[0];
 					const argument = text.slice(name.length).trim();
 					if (name === queueAction.name) return this.enqueue(argument);
+					if (this.operation && name === compact.name && !argument) {
+						this.editor.take();
+						this.compactAfter = true;
+						this.menu = this.paused;
+						this.paused = undefined;
+						return this.show("I'll summarize after this request.");
+					}
 					if (this.operation && name !== "/help" && name !== "/attach")
 						return this.show("Finish or stop this request first.");
 					this.editor.take();
 					const action = this.actions.find((item) => item.name === name);
+					if (action === compact && !argument)
+						return this.invoke((signal) => this.summarize(signal))?.then(() =>
+							this.resumeInput(),
+						);
 					if (action)
 						return this.invoke((signal) => action.run(this, argument, signal));
 					this.notice = "Unknown command. See /help.";

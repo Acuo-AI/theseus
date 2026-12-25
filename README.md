@@ -244,10 +244,15 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 | `/permissions` | | Check access, require approval or revoke permission. |
 | `/new` | Ctrl+N | Start another conversation and keep this one. |
 | `/queue MESSAGE` | Ctrl+Q | Keep the current request and run this one afterward. |
+| `/compact` | | Summarize earlier messages for the next reply. |
 | `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
 | `/help` | F1 | See the installed commands and controls. |
 
 Ctrl+C leaves queued work saved. Press Enter on an empty line to start the next request. Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
+
+Use `/compact` to shorten a long conversation for the model. Theseus also summarizes earlier exchanges automatically as the conversation approaches the model’s limit. Your selected model may charge for these requests. You can scroll back or reopen the conversation to read the full transcript.
+
+If a request is underway, `/compact` waits for it to finish or pause. A summary can’t run tools, grant permission or change the record of a completed action. Press Ctrl+C to stop a manual summary, or send a new message to continue instead. If the summary stops or fails, Theseus keeps the previous context. Keep chatting or retry `/compact`.
 
 Run `theseus resume` to choose a conversation or `theseus resume orders` to select one by name. The exact command `theseus resume notebook` opens the [notebook demo](#recover-an-interrupted-notebook-reply). To find a project conversation with that title, enter `/sessions notebook` in chat. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
 
@@ -687,7 +692,7 @@ Only serializable messages and caller-managed state need to travel between proce
 
 ### Save and reopen a conversation
 
-Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Use `previewSession(scope, id)` to read the saved requests, accepted replies and any stopped or unfinished work without opening a host. Keep the selection explicit when several match. In an open conversation, `session.transcript()` separates a pending `approval`, confirmed `changes` and `unconfirmed` actions. Each known action keeps its public description and target details. Use `session.history()` for the accepted exchanges sent to the model.
+Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Use `previewSession(scope, id)` to read the saved requests, accepted replies and any stopped or unfinished work without opening a host. Keep the selection explicit when several match. In an open conversation, `session.transcript()` separates a pending `approval`, confirmed `changes` and `unconfirmed` actions. Each known action keeps its public description and target details. Use `session.history()` for the full list of accepted exchanges. Pass `session.modelHistory()` to the model to reuse any saved summary along with newer replies.
 
 Each project folder and host has its own records under `~/.theseus/sessions`. The project defaults to the current directory. Pass the same `project`, `host` and optional storage `directory` when listing or opening. Use the resolved module path as the host name. Pick a private local directory outside the source tree. The SQLite files contain readable conversation text and can include sensitive tool results and engine checkpoints.
 
@@ -701,7 +706,7 @@ async function ask(input, reply, id) {
   const session = openSession({ id });
   try {
     const request = await session.start(input);
-    const history = session.history();
+    const history = session.modelHistory();
     const harness = createHarness({
       store: session.store,
       verifyResult: () => false,
@@ -733,6 +738,8 @@ Both storage adapters must check revisions and durably commit each replacement b
 Before rolling back, stop active workers and copy the session directory and host records together. Test reopening the copy with the same project and host. Finish or reconcile pending operations with the original engine before switching versions. Keep the originals until you've verified the restored conversation and receipts.
 
 ### Use the DSH engine
+
+A custom engine can provide `compaction(model)` to make summarization available in the terminal. Return `{ contextTokens, outputTokens, summarize(messages, signal) }`. Return the finished summary as text and honor cancellation. The DSH engine provides this hook automatically.
 
 Select the engine when you create the harness. Set the context window and output budget in tokens for your model. The output budget must fit inside the window.
 

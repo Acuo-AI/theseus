@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { fitHistory, structure, tokens } from "./budget.ts";
+import { fitHistory, size, structure, tokens } from "./budget.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -283,6 +283,10 @@ export type ProviderOptions = {
 	env?: NodeJS.ProcessEnv;
 	guard?: ReturnType<typeof protect>;
 	history?: ModelMessage[];
+	compactHistory?(
+		limit: number,
+		signal: AbortSignal,
+	): Promise<ModelMessage[] | undefined>;
 	context?: string;
 	onUsage?: (usage: Usage) => void;
 };
@@ -648,6 +652,7 @@ export function prepareProvider(
 		env = process.env,
 		guard = protect([selected], env),
 		history = [],
+		compactHistory,
 		context: attachment,
 		onUsage,
 	}: ProviderOptions = {},
@@ -656,6 +661,7 @@ export function prepareProvider(
 	const key = credential(current, env);
 	guard.inspect([history, attachment]);
 	let past = structuredClone(history);
+	let checked = false;
 	async function plan(
 		turn: Material,
 		signal: AbortSignal,
@@ -666,9 +672,28 @@ export function prepareProvider(
 			prepare(current, turn, context, messages, attachment);
 		let prepared = prepareWith(past);
 		guard.inspect(prepared.body);
+		if (
+			compactHistory &&
+			!prepared.compact &&
+			past.length &&
+			(!checked || prepared.remaining < 0)
+		) {
+			const next = await compactHistory(
+				prepared.remaining + size(past),
+				signal,
+			);
+			signal.throwIfAborted();
+			checked = true;
+			if (next) {
+				prepared = prepareWith(next);
+				guard.inspect(prepared.body);
+				past = next;
+			}
+		}
 		if (prepared.remaining < 0) {
 			const { compact, contextTokens, outputTokens } = prepared;
-			if (compact || !past.length) throw new ConnectionError("context");
+			if (compact || !past.length || compactHistory)
+				throw new ConnectionError("context");
 			const required = prepareWith([]);
 			const kept = await fitHistory(
 				past,

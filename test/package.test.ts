@@ -53,6 +53,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/client.js",
 		".build/command-client.js",
 		".build/commands.js",
+		".build/compaction.js",
 		".build/connections.js",
 		".build/dsh.d.ts",
 		".build/dsh.js",

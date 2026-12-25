@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { compactConversation, compactionMessages } from "./compaction.ts";
 import { loadHost, runHost, type Host, type RunOptions } from "./host.ts";
 import {
 	connections,
@@ -40,7 +41,7 @@ import {
 	type ManagedTool,
 	type ToolChoice,
 } from "./permissions.ts";
-import type { Model, Tool } from "./index.js";
+import type { Compaction, Model, Tool } from "./index.js";
 import type { PendingEvent, ToolRequest } from "./tools.js";
 
 export class SetupError extends Error {}
@@ -61,6 +62,41 @@ export type ClientOptions = ModelOptions & {
 };
 export type Conversation = ReturnType<typeof openSession>;
 type Preflight = ReturnType<typeof modelDriver>["preflight"];
+
+function requestOptions(options: ClientOptions, saved?: RequestSettings) {
+	if (!saved) return options;
+	return {
+		...options,
+		model: saved.model,
+		selection:
+			saved.connection === undefined
+				? undefined
+				: connections().restore(
+						connection(saved.connection),
+						saved.deferred,
+						options,
+					),
+	};
+}
+
+export function summaryHost(
+	shell: { options: ClientOptions },
+	session: Conversation,
+) {
+	return clientHost(
+		requestOptions(shell.options, session.pendingSettings()),
+		session,
+		() => undefined,
+	);
+}
+
+function reportCompaction(
+	result: Awaited<ReturnType<typeof compactConversation>>,
+	report?: (message: string) => void,
+) {
+	if (result === "compacted" || result === "failed")
+		report?.(compactionMessages[result]);
+}
 
 export function scope(options: ClientOptions) {
 	try {
@@ -165,9 +201,9 @@ export async function clientHost(
 		attach: (context: string) => void,
 	) => void,
 	commands?: CommandClient,
+	onCompaction?: (message: string) => void,
 ): Promise<Host> {
 	const profiles = connections();
-	const history = session.history();
 	const { store, journal } = session;
 	const approve: Decision = (request, signal, target) => {
 		if (target !== undefined) {
@@ -197,7 +233,10 @@ export async function clientHost(
 			inventory: host.inventory?.bind(host),
 			listModels: host.listModels?.bind(host),
 			expectedEffects: host.expectedEffects?.bind(host),
-			harness: { run: (input) => host.harness.run(input, visible) },
+			harness: {
+				compaction: host.harness.compaction,
+				run: (input) => host.harness.run(input, visible),
+			},
 			close: () => host.close?.(),
 		};
 	}
@@ -208,13 +247,29 @@ export async function clientHost(
 			};
 			if (selected.connection.keyEnv) active.add(selected.connection.keyEnv);
 			const guard = profiles.guard(selected.connection, serverKeys());
-			const prepare = (context?: string) =>
-				modelDriver(selected, {
-					history,
+			const prepare = (context?: string) => {
+				let summary: Compaction | undefined;
+				const driver = modelDriver(selected, {
+					history: session.modelHistory(),
 					context,
 					onUsage,
 					guard,
+					async compactHistory(limit, signal) {
+						if (!summary) return;
+						const result = await compactConversation(
+							session,
+							summary,
+							signal,
+							limit,
+						);
+						signal.throwIfAborted();
+						reportCompaction(result, onCompaction);
+						if (result === "compacted") return session.modelHistory();
+					},
 				});
+				summary = driver.engine.compaction?.(driver.model);
+				return driver;
+			};
 			let driver = prepare(context);
 			bind?.(selected, guard.inspect, driver.preflight, (next) => {
 				driver = prepare(next);
@@ -264,7 +319,7 @@ export async function clientHost(
 		}
 		host = await loadHost(options.host, {
 			sessionId: session.id,
-			history,
+			history: session.modelHistory(),
 			approve: prompt,
 			localCommand,
 			mcpTools({ access, verify } = {}) {
@@ -431,12 +486,14 @@ export async function perform({
 	onDispatch,
 	onUsage,
 	onOutput,
+	onCompaction,
 	evidence = { results: [], expected: [] },
 }: RunOptions &
 	CommandClient & {
 		options: ClientOptions;
 		session: Conversation;
 		onUsage?: (usage: Usage) => void;
+		onCompaction?: (message: string) => void;
 		input?: string;
 		replacePrompt?: boolean;
 		queued?: string;
@@ -447,20 +504,7 @@ export async function perform({
 	}) {
 	signal?.throwIfAborted();
 	const saved = input === undefined ? session.pendingSettings() : undefined;
-	const selected = saved
-		? {
-				...options,
-				model: saved.model,
-				selection:
-					saved.connection === undefined
-						? undefined
-						: connections().restore(
-								connection(saved.connection),
-								saved.deferred,
-								options,
-							),
-			}
-		: options;
+	const selected = requestOptions(options, saved);
 	if (input === undefined && !selected.host && !selected.selection)
 		throw new SetupError(
 			"Restore the original model settings before continuing.",
@@ -474,21 +518,24 @@ export async function perform({
 	let check: ((value: unknown) => void) | undefined;
 	let preflight: Preflight | undefined;
 	let attach: ((context: string) => void) | undefined;
-	const host = await clientHost(
-		selected,
-		session,
-		approve,
-		saved?.context ?? context,
-		onUsage,
-		(selection, inspect, prepare, update) => {
-			inspect(input);
-			attach = update;
-			preflight = prepare;
-			check = inspect;
-			active = selection;
-		},
-		{ evidence, onOutput },
-	);
+	const open = () =>
+		clientHost(
+			selected,
+			session,
+			approve,
+			saved?.context ?? context,
+			onUsage,
+			(selection, inspect, prepare, update) => {
+				inspect(input);
+				attach = update;
+				preflight = prepare;
+				check = inspect;
+				active = selection;
+			},
+			{ evidence, onOutput },
+			onCompaction,
+		);
+	let host = await open();
 	const activity =
 		selected.host || selected.tools
 			? undefined
@@ -530,12 +577,36 @@ export async function perform({
 	let delegated = false;
 	try {
 		signal?.throwIfAborted();
+		let observed = observedHost(host, evidence);
+		if (
+			input !== undefined &&
+			!preflight &&
+			host.harness.compaction &&
+			session.lastTurn()
+		) {
+			const result = await compactConversation(
+				session,
+				host.harness.compaction,
+				signal ?? new AbortController().signal,
+				{ input, context, tools: observed.dispatcher.discover() },
+			);
+			signal?.throwIfAborted();
+			reportCompaction(result, onCompaction);
+			if (result === "compacted") {
+				delegated = true;
+				await host.close?.();
+				signal?.throwIfAborted();
+				host = await open();
+				delegated = false;
+				signal?.throwIfAborted();
+				observed = observedHost(host, evidence);
+			}
+		}
 		const prompt = input ?? session.lastTurn()?.input;
 		evidence.expected = structuredClone(
 			saved?.expected ??
 				(prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? [])),
 		);
-		const observed = observedHost(host, evidence);
 		if (preflight && input !== undefined) {
 			const tools = observed.dispatcher.discover();
 			check?.([tools, evidence.expected]);

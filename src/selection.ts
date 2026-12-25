@@ -646,6 +646,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			plan.access = undefined;
 		}
 	};
+	selected.compaction = engine?.compaction;
 	selected.validate = (state) => {
 		const { group, checkpoint } = restore(
 			state,

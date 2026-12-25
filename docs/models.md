@@ -63,7 +63,9 @@ theseus --host ./orders.mjs --model local
 
 The example has May 12 on file. A successful read produces a `verified` event with the outcome `value`. The answer alone can't establish that a read happened. In the interactive example, ask “Put order 218 on hold” and decline the request. A model that skips the tool can't confirm a hold. Run the example without `--model` to use its offline script.
 
-The default context window is 8,192 tokens with 1,024 reserved for output. Set `--context` to the model's window and `--output` to a smaller positive token budget. Theseus estimates the space for earlier messages, your request, piped input, tools and their results. If earlier turns no longer fit, it asks the selected model to summarize them in smaller requests. These can incur additional charges. Summaries can't invoke tools. The full conversation stays available in the terminal. Usage comes from the server when it supplies counts.
+The default context window is 8,192 tokens with 1,024 reserved for output. Set `--context` to the model's window and `--output` to a smaller positive token budget. Theseus estimates the space for earlier messages, your request, piped input, tools and their results. Usage comes from the server when it supplies counts.
+
+As you approach the limit, Theseus asks the selected model to summarize earlier exchanges. You can also type `/compact` to do this yourself. A long conversation may take several requests, each of which can incur charges. Summaries can't invoke tools. Theseus saves the shorter context for follow-ups and keeps the full conversation available when you resume. If a summary fails, try `/compact` again or choose a model with a larger context window.
 
 | If this happens | What to check |
 | --- | --- |

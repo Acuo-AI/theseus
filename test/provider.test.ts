@@ -888,6 +888,37 @@ test("tool arguments and IDs cannot reconstruct credentials after display normal
 		);
 });
 
+test("a short summary leaves room for recent exchanges without reducing the output budget", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		sse(res, chunk({ content: "Earlier orders." }, "stop"), stats, "[DONE]");
+		res.end();
+	});
+	const config = { ...fixture.local, contextTokens: 512, outputTokens: 256 };
+	const history: ModelContext["messages"] = [
+		{ role: "user", content: "Find the June shipment." },
+		{ role: "assistant", content: "Earlier order records. ".repeat(80) },
+		{ role: "user", content: "Use Moss instead. Read only." },
+		{ role: "assistant", content: "Moss ships June 18." },
+		{ role: "user", content: "Which month?" },
+		{ role: "assistant", content: "June." },
+	];
+	const model = createProvider(config, { history });
+	await collect(model({ ...turn, tools: [], instructions: "" }, signal));
+	assert.ok(fixture.requests.length > 1);
+	for (const { body } of fixture.requests) {
+		const messages = body.messages as { content: string }[];
+		const size = messages.reduce(
+			(sum, item) => sum + 8 + Math.ceil(item.content.length / 4),
+			0,
+		);
+		assert.equal(body.max_tokens, config.outputTokens);
+		assert.ok(size + config.outputTokens <= config.contextTokens);
+	}
+	const last = fixture.requests.at(-1)?.body
+		.messages as ModelContext["messages"];
+	assert.deepEqual(last.slice(-5, -1), history.slice(-4));
+});
+
 for (const route of ["local", "hosted"] as const) {
 	test(
 		route +

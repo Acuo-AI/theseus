@@ -76,6 +76,62 @@ export async function summarize(
 	return summary;
 }
 
+function isReply(message?: ModelMessage) {
+	return (
+		message?.role === "assistant" &&
+		!message.calls?.length &&
+		!message.content.startsWith(background)
+	);
+}
+
+export function planHistory(
+	messages: ModelMessage[],
+	limit: number,
+	source: SummarySource,
+) {
+	const latest = messages.slice(-2);
+	const reserved =
+		messages.length > 2 &&
+		latest[0].role === "user" &&
+		isReply(latest[1]) &&
+		size(latest) + tokens(background) + source.outputTokens <= limit;
+	const last = messages.findLast((message) => message.role === "user");
+	const protectedSize = reserved
+		? size(latest)
+		: last
+			? tokens(last.content)
+			: 0;
+	async function compact(signal: AbortSignal, current?: () => boolean) {
+		const earlier = reserved ? messages.slice(0, -2) : messages;
+		const summary = await summarize(earlier, source, signal, current);
+		if (!summary) return;
+		let remaining = limit - tokens(summary.content);
+		if (remaining < 0 || (reserved && size(latest) > remaining)) return;
+		const kept: ModelMessage[] = [];
+		let summaryIncluded = false;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const request = messages[i];
+			if (request.role !== "user") continue;
+			const cost = tokens(request.content);
+			if (cost > remaining) break;
+			remaining -= cost;
+			const reply = messages[i + 1];
+			const replyCost = isReply(reply) ? tokens(reply.content) : Infinity;
+			if (replyCost <= remaining) {
+				kept.push(reply);
+				remaining -= replyCost;
+			} else if (!summaryIncluded) {
+				kept.push(summary);
+				summaryIncluded = true;
+			}
+			kept.push(request);
+		}
+		if (!summaryIncluded) kept.push(summary);
+		return kept.reverse();
+	}
+	return { protectedSize, compact };
+}
+
 export async function fitHistory(
 	messages: ModelMessage[],
 	limit: number,
@@ -83,24 +139,5 @@ export async function fitHistory(
 	signal: AbortSignal,
 ) {
 	if (!messages.length || limit <= tokens(background)) return;
-	const latest = messages.slice(-2);
-	const retain =
-		messages.length > 2 &&
-		size(latest) + tokens(background) + source.outputTokens <= limit;
-	const tail = retain ? latest : [];
-	const earlier = messages.slice(0, messages.length - tail.length);
-	const summary = await summarize(earlier, source, signal);
-	if (!summary) return;
-	const kept = [summary, ...tail];
-	let room = limit - size(kept);
-	if (room < 0) return;
-	for (let i = earlier.length - 1; i >= 0; i--) {
-		const item = earlier[i];
-		if (item.role !== "user") continue;
-		const cost = tokens(item.content);
-		if (cost > room) break;
-		room -= cost;
-		kept.unshift(item);
-	}
-	return kept;
+	return planHistory(messages, limit, source).compact(signal);
 }

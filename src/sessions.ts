@@ -119,6 +119,13 @@ function database(path: string) {
 				PRIMARY KEY (session, run, offset),
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
+			CREATE TABLE IF NOT EXISTS summaries (
+				session TEXT PRIMARY KEY,
+				run TEXT NOT NULL,
+				revision INTEGER NOT NULL,
+				messages TEXT NOT NULL CHECK(json_valid(messages)),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
 			CREATE TABLE IF NOT EXISTS handoffs (
 				session TEXT NOT NULL,
 				run TEXT NOT NULL,
@@ -266,6 +273,23 @@ function finished(turn: Turn) {
 	return turn.status === "answered" || turn.status === "cancelled";
 }
 
+function validContext(messages: unknown): messages is ModelMessage[] {
+	return (
+		Array.isArray(messages) &&
+		messages.length > 0 &&
+		messages.every(
+			(message) =>
+				(message?.role === "user" || message?.role === "assistant") &&
+				typeof message.content === "string" &&
+				Object.keys(message).length === 2,
+		) &&
+		messages.at(-1).role === "assistant" &&
+		(messages.length === 1
+			? messages[0].content.trim().length > 0
+			: messages.some((message) => message.role === "user"))
+	);
+}
+
 function decode(
 	row: Record<string, SQLOutputValue> | undefined,
 ): Entry | undefined {
@@ -345,6 +369,8 @@ export function openSession(options: SessionOptions = {}) {
 			review?: Review;
 		}
 	>();
+
+	let activity = 0;
 
 	function lastTurn() {
 		const state = last()?.state;
@@ -744,12 +770,12 @@ export function openSession(options: SessionOptions = {}) {
 		});
 	}
 
-	function history(): ModelMessage[] {
+	function answered(after: number): ModelMessage[] {
 		const turns = db
 			.prepare(
-				"SELECT run,external,state FROM turns WHERE session=? ORDER BY position",
+				"SELECT run,external,state FROM turns WHERE session=? AND position>? ORDER BY position",
 			)
-			.all(id);
+			.all(id, after);
 		const messages: ModelMessage[] = [];
 		for (const row of turns) {
 			const turn = decode(row)?.state;
@@ -761,6 +787,74 @@ export function openSession(options: SessionOptions = {}) {
 			}
 		}
 		return messages;
+	}
+
+	function history() {
+		return answered(0);
+	}
+
+	function summary() {
+		const row = db
+			.prepare(`
+			SELECT summaries.revision, summaries.messages, turns.position
+			FROM summaries JOIN turns USING(session, run)
+			WHERE session=? AND json_extract(turns.state, '$.status')='answered'
+		`)
+			.get(id);
+		if (!row) return;
+		const messages: unknown = JSON.parse(String(row.messages));
+		if (!validContext(messages)) return;
+		return {
+			revision: row.revision,
+			position: Number(row.position),
+			messages,
+		};
+	}
+
+	function modelHistory() {
+		const prior = summary();
+		if (!prior) return history();
+		return [...prior.messages, ...answered(prior.position)];
+	}
+
+	function stageContext() {
+		const prior = summary();
+		const lastAnswered = db
+			.prepare(`
+			SELECT run FROM turns WHERE session=? AND json_extract(state, '$.status')='answered'
+			ORDER BY position DESC LIMIT 1
+		`)
+			.get(id);
+		const turn = last()?.state;
+		const started = activity;
+		function current() {
+			if (!db.isOpen || started !== activity) return false;
+			const latest = last()?.state;
+			return (
+				turn?.runId === latest?.runId &&
+				turn?.revision === latest?.revision &&
+				turn?.status === latest?.status &&
+				prior?.revision === summary()?.revision
+			);
+		}
+		function commit(messages: ModelMessage[]) {
+			if (!lastAnswered || !db.isOpen || !validContext(messages)) return false;
+			return save(() => {
+				if (!current()) return false;
+				db.prepare(`
+					INSERT INTO summaries(session,run,revision,messages) VALUES(?,?,1,?)
+					ON CONFLICT(session) DO UPDATE SET run=excluded.run,revision=revision+1,messages=excluded.messages
+				`).run(id, lastAnswered.run, JSON.stringify(messages));
+				return true;
+			});
+		}
+		const tail = answered(prior?.position ?? 0);
+		return {
+			messages: [...(prior?.messages ?? []), ...tail],
+			summarized: prior !== undefined && !tail.length,
+			current,
+			commit,
+		};
 	}
 
 	function reflect(
@@ -958,6 +1052,7 @@ export function openSession(options: SessionOptions = {}) {
 		replacePrompt = false,
 		queued?: string,
 	) {
+		activity++;
 		const previous = last();
 		if (replacePrompt) await replaceInput(owner);
 		else if (previous && !finished(previous.state)) {
@@ -1000,6 +1095,7 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	async function resume(owner: Owner & { harness: Harness }, review?: Review) {
+		activity++;
 		const prior = last();
 		const saved = await read(owner, true);
 		if (!saved && prior?.external && prior.state.revision === 0) {
@@ -1045,6 +1141,7 @@ export function openSession(options: SessionOptions = {}) {
 			if (state) return queue.forRun(state.runId);
 		},
 		async bind(host, runId, prior, settings) {
+			activity++;
 			const owner = { journal: host.journal, engine: host.engine };
 			if (prior) {
 				for (const attempt of [...prior.previous, prior.current]) {
@@ -1109,6 +1206,8 @@ export function openSession(options: SessionOptions = {}) {
 		store,
 		journal,
 		history,
+		modelHistory,
+		stageContext,
 		transcript: () => transcript(db, id),
 		recordActivity,
 		lastTurn,

@@ -25,6 +25,7 @@ import Tools from "@deepseek-ai/dsh-tools";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { protocolVersion } from "./index.ts";
 import type {
 	Engine,
 	EngineSession,
@@ -289,6 +290,31 @@ function blocks(reply: ModelReply): ContentBlock[] {
 	return output;
 }
 
+async function summaryText(
+	replies: AsyncIterable<ModelReply>,
+	signal: AbortSignal,
+) {
+	let text: string | undefined;
+	for await (const reply of replies) {
+		signal.throwIfAborted();
+		ensure(
+			!reply.truncated && !("calls" in reply) && text === undefined,
+			"Incomplete summary",
+		);
+		if (reply.kind === "progress") continue;
+		ensure(
+			reply.kind === "candidate" &&
+				typeof reply.text === "string" &&
+				reply.text.trim(),
+			"Missing summary",
+		);
+		text = reply.text;
+	}
+	signal.throwIfAborted();
+	ensure(text !== undefined, "Missing summary");
+	return text;
+}
+
 class CallerModel extends LlmAdapter {
 	private readonly input: Input;
 	constructor(input: Input) {
@@ -329,29 +355,41 @@ class CallerModel extends LlmAdapter {
 			results: turn.results.filter((r) => active.has(r.call.id)),
 		});
 		const compact = options.purpose === "compaction";
+		if (
+			!compact &&
+			!messages.some(
+				({ role, content }) => role === "user" && content === turn.input,
+			)
+		) {
+			messages.splice(-1, 0, { role: "user", content: turn.input });
+		}
 		const replies = model(request, signal, {
 			...budget,
 			messages,
 			purpose: compact ? "compaction" : "conversation",
 			toolChoice: compact ? "none" : "auto",
 		});
-		for await (const reply of replies) {
+		const responses: AsyncIterable<ModelReply> | ModelReply[] = compact
+			? [
+					{
+						kind: "candidate",
+						text: await summaryText(replies, signal),
+					},
+				]
+			: replies;
+		for await (const reply of responses) {
 			signal.throwIfAborted();
 			if (reply.truncated) {
 				yield { type: "finish", reason: { kind: "max-tokens" } };
 				return;
 			}
 			if (reply.kind === "progress") {
-				if (!compact) await progress(reply.text);
+				await progress(reply.text);
 				continue;
 			}
 			ensure(
 				reply.kind === "calls" || reply.kind === "candidate",
 				"Invalid model response",
-			);
-			ensure(
-				!compact || reply.kind === "candidate",
-				"Compaction cannot invoke tools",
 			);
 			for (const [index, block] of blocks(reply).entries()) {
 				yield { type: "block-start", index, blockType: block.type };
@@ -588,5 +626,26 @@ export function createDshEngine({
 	engine.validate = (saved: RunState) => {
 		restore(saved, saved.checkpoint, saved.pending);
 	};
+	engine.compaction = (model) => ({
+		...budget,
+		async summarize(messages, signal) {
+			signal.throwIfAborted();
+			const turn: Turn = {
+				version: protocolVersion,
+				runId: randomUUID(),
+				input: messages.at(-1)?.content ?? "",
+				instructions: "",
+				tools: [],
+				results: [],
+			};
+			const replies = model(turn, signal, {
+				...budget,
+				messages: structuredClone(messages),
+				purpose: "compaction",
+				toolChoice: "none",
+			});
+			return summaryText(replies, signal);
+		},
+	});
 	return engine;
 }

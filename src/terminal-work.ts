@@ -30,6 +30,7 @@ type Options = {
 	answered(): void;
 	restore(input: string): void;
 	progress(text: string): void;
+	onCompaction?(message: string): void;
 	approve(
 		label: ApprovalLabel,
 		signal: AbortSignal,
@@ -48,6 +49,7 @@ export function foreground({
 	answered,
 	restore,
 	progress,
+	onCompaction,
 	approve,
 }: Options) {
 	const evidence: Evidence = { results: [], expected: [] };
@@ -96,6 +98,7 @@ export function foreground({
 				queued: queued?.id,
 				approve: permission,
 				onDispatch: view.dispatch,
+				onCompaction,
 				onEvent(event) {
 					loaded = true;
 					view.event(event);

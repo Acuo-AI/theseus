@@ -108,7 +108,7 @@ test("invalid or rejected setup preserves the previous selection and never follo
 		[addHosted.replace(" --key-env HOST_TOKEN", ""), "setup"],
 		[addHosted.replace(url, `${url}?token=value`), "setup"],
 		[addHosted.replace("127.0.0.1", "user:pass@127.0.0.1"), "setup"],
-		[addLocal.replace("4096", "32"), "setup"],
+		[addLocal.replace("--context 4096", "--context 32"), "setup"],
 		[`${addLocal} --output 1`, "usage"],
 		[`${addLocal} --key synthetic-value`, "usage"],
 		[addLocal.replace("local/id", "missing"), "model"],
@@ -273,7 +273,10 @@ test("retry accepts budget corrections only for the original provider, model, UR
 	const { read, addLocal, addHosted } = await fixture(t);
 	const original = await read().select(addLocal, signal);
 	const edited = await read().select(
-		addLocal.replace("4096", "8192").replace("512", "768"),
+		addLocal.replace(
+			"--context 4096 --output 512",
+			"--context 8192 --output 768",
+		),
 		signal,
 	);
 	assert.deepEqual(

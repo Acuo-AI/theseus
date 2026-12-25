@@ -274,6 +274,7 @@ for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
 run("terminal.mjs");
 run("model-client.mjs");
+run("compaction.mjs");
 run("web-client.mjs");
 run("reads.mjs");
 run("selection.mjs");

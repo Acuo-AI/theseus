@@ -171,7 +171,8 @@ test("extensions use one registration for help, arguments, shortcuts and Stop", 
 		},
 	});
 	shell.key("F1");
-	for (let i = 0; i < 20; i++) shell.key("Down");
+	for (let i = 0; i < shell.actions.length + 8; i++) shell.key("Pagedown");
+	assert.ok(rendered.includes("/compact  Summarize"));
 	assert.ok(rendered.includes("/choose  Ctrl+T"));
 	assert.ok(rendered.includes("Ctrl+D"));
 	shell.key("Escape");

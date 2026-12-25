@@ -350,7 +350,11 @@ export function modelDriver(
 					yield event;
 				}
 			} catch (error) {
-				if (error instanceof ConnectionError) failure = error;
+				if (
+					error instanceof ConnectionError &&
+					args[2]?.purpose !== "compaction"
+				)
+					failure = error;
 				throw error;
 			}
 		};
@@ -364,5 +368,6 @@ export function modelDriver(
 		}
 	};
 	engine.validate = driver.validate;
+	engine.compaction = driver.compaction;
 	return { engine, model, preflight };
 }
