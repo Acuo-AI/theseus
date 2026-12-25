@@ -203,6 +203,110 @@ test("a file change claim needs an effect on the right path from the right opera
 	assert.equal(result.outcome, "unresolved");
 });
 
+test("file and document can be filenames, directories or labels", async (t) => {
+	const f = fixture(t);
+	const review = fileReview(f.project);
+	const access = f.open();
+	const paths = [
+		"file.txt",
+		"document.txt",
+		".txt",
+		"file-copy.txt",
+		"document/plan.txt",
+		"plan.txt",
+	];
+	mkdirSync(join(f.project, "document"));
+	const edits: ToolResult[] = [];
+	for (const path of paths) {
+		writeFileSync(join(f.project, path), checklist);
+		const result = await access.call(
+			f.request("edit_file", { ...change, path }),
+		);
+		assert.ok(result && result.outcome.kind === "effect");
+		edits.push(result);
+	}
+	for (const [index, path] of paths.entries()) {
+		for (const answer of [
+			`I edited ${path}.`,
+			`I edited the file named "${path}".`,
+			`I updated the document: ./${path}.`,
+			`I changed ${path} to show 09:00.`,
+		]) {
+			assert.equal(review.supported(answer, []), false, answer);
+			assert.ok(review.supported(answer, [edits[index]]), answer);
+			assert.equal(
+				review.supported(
+					answer,
+					edits.filter((_, i) => i !== index),
+				),
+				false,
+				answer,
+			);
+		}
+	}
+});
+
+test("the stated replacement must agree with the verified edit", async (t) => {
+	const f = fixture(t);
+	const review = fileReview(f.project);
+	const access = f.open();
+	const edit = await access.call(f.request("edit_file", change));
+	assert.ok(edit && edit.outcome.kind === "effect");
+	for (const reply of [
+		"I updated 行程 list.txt to show 09:00.",
+		"I changed 行程 list.txt to reflect the new 09:00 departure.",
+		'I updated "行程 list.txt" to display the time as "09:00".',
+		"行程 list.txt has been edited to say `09:00` instead of `08:45`.",
+		"The time in 行程 list.txt was changed from 08:45 to now show 09:00.",
+		"I replaced 08:45 with the new time of 09:00 in 行程 list.txt.",
+		"I edited 行程 list.txt so it now reads 09:00.",
+		"I updated 行程 list.txt so it lists a 09:00 departure.",
+		"I changed 行程 list.txt from the old 08:45 departure to a 09:00 departure.",
+	]) {
+		assert.equal(review.supported(reply, []), false, reply);
+		assert.ok(review.supported(reply, [edit]), reply);
+		assert.equal(
+			review.supported(reply.replace("09:00", "10:00"), [edit]),
+			false,
+			reply,
+		);
+	}
+	const revised = await access.call(
+		f.request("edit_file", { path: name, oldText: "09:00", newText: "19:00" }),
+	);
+	assert.ok(revised && revised.outcome.kind === "effect");
+	assert.equal(
+		review.supported("I updated 行程 list.txt to show 9:00.", [revised]),
+		false,
+	);
+	const path = "reminders";
+	writeFileSync(join(f.project, path), "Book the ticket");
+	const read = await access.call(f.request("read_file", { path }));
+	assert.ok(read);
+	const renamed = await access.call(
+		f.request("edit_file", {
+			path,
+			oldText: "Book the ticket",
+			newText: "Check in",
+		}),
+	);
+	assert.ok(renamed && renamed.outcome.kind === "effect");
+	assert.equal(
+		review.supported('I changed reminders to display "Check in".', [
+			read,
+			edit,
+		]),
+		false,
+	);
+	assert.ok(
+		review.supported('I changed reminders to display "Check in".', [renamed]),
+	);
+	assert.equal(
+		review.supported('I changed reminders to display "Depart now".', [renamed]),
+		false,
+	);
+});
+
 test("a claim about an extensionless file needs a matching receipt", async (t) => {
 	const f = fixture(t);
 	const review = fileReview(f.project);
@@ -226,6 +330,23 @@ test("a claim about an extensionless file needs a matching receipt", async (t) =
 		assert.equal(review.supported(sentence, [edit]), false, sentence);
 		assert.ok(review.supported(sentence, [create]), sentence);
 	}
+	for (const sentence of [
+		"I changed README to 09:20.",
+		"I changed `README` to 09:20.",
+		"I replaced README with 09:20.",
+		"The README has been changed to 09:20.",
+		"I changed Makefile to 09:20.",
+	])
+		assert.equal(review.supported(sentence, []), false, sentence);
+	assert.ok(review.supported("I changed README to show `Go`.", [edit]));
+	assert.equal(
+		review.supported("I changed README to read Wait.", [edit]),
+		false,
+	);
+	assert.equal(
+		review.supported("I changed README to show `Wait`.", [edit]),
+		false,
+	);
 	const replacement = "I replaced `Ready` with `Go` in `README`.";
 	assert.equal(review.supported(replacement, [create]), false);
 	assert.ok(review.supported(replacement, [edit]));
@@ -274,8 +395,14 @@ test("instructions, questions, quotations, read-only observations and ordinary r
 		"I changed my mind.",
 		'I wrote "Hello there".',
 		"I wrote HTML code.",
+		"I wrote HTML.",
 		"I generated SQL examples.",
 		"I changed AM to PM.",
+		"I changed K4 to K5.",
+		"I changed `red` to `blue` in my answer.",
+		"I changed the departure to 09:20.",
+		"The schedule was updated to show 09:20.",
+		"The guide says “I changed README to 09:20.”",
 		"I replaced `red` with `blue` in this answer.",
 		'I replaced "red" with "blue" in this answer.',
 		"I created a new plan for us.",

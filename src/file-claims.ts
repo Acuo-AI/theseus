@@ -37,18 +37,24 @@ const passive = new RegExp(
 const history =
 	/\b(?:was|were)\s+(?:created|generated|written|saved)\s+with\b/i;
 const file =
-	/^(?:(?:a|an|the|your|new|requested|existing|updated)\s+)*(?:file|document)\b(?:\s+(?:called|named))?[\s:]*/i;
+	/^(?:(?:a|an|the|your|new|requested|existing|updated)\s+)*(?:file|document)(?=$|[\s:])(?:\s+(?:called|named)(?=$|[\s:]))?[\s:]*/i;
 
 const locationPhrase =
-	/\s+(?:in|inside|within)\s+(.+?)(?=\s+(?:from|to|with)\s+|$)/i;
+	/\s+(?:in|inside|within)\s+(.+?)(?=\s+(?:from|to|with|so|now)\s+|$)/i;
 const changesText = /^(?:changed|replaced|edited|updated|modified)$/;
+const exchange = /^(?:changed|replaced)$/;
+const quotedText =
+	/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^'\n]*'|\x60[^\x60\n]*\x60/g;
+const clock = /(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])/g;
+const explicitValue = new RegExp(`${quotedText.source}|${clock.source}`);
 
 type Replacement = { before?: string; after: string };
+type KnownPath = (path: string) => boolean;
 
-function targetOf(clean: string, verb: string) {
+function targetOf(clean: string, verb: string, known: KnownPath) {
 	const location = locationPhrase.exec(clean)?.[1];
 	const subject = changesText.test(verb)
-		? clean.split(/\s+(?:from|to|with)\s+/i, 1)[0]
+		? clean.split(/\s+(?:from|to|with|so|now)\s+/i, 1)[0]
 		: clean;
 	const labels = subject.split(/\s+(?:to|in|inside|within|into|at|as)\s+/i);
 	if (location && operations.edit_file.includes(verb)) labels.unshift(location);
@@ -57,6 +63,8 @@ function targetOf(clean: string, verb: string) {
 	);
 	let implicit: string | undefined;
 	for (const phrase of labels) {
+		const exact = literal(phrase);
+		if (known(exact)) return exact;
 		const label = phrase.replace(file, "").trim();
 		if (
 			file.test(phrase) &&
@@ -70,6 +78,8 @@ function targetOf(clean: string, verb: string) {
 			/^(?:(?:a|an|the|your|new|requested|existing)\s+)+/i,
 			"",
 		);
+		const titlePath = literal(title);
+		if (known(titlePath)) return titlePath;
 		const quoted = /^["'“‘\x60]([^"'“”‘’\x60]+)["'”’\x60]/u.exec(title)?.[1];
 		const bare =
 			/^(?:[A-Z][A-Z0-9_-]+|[A-Z][a-zA-Z]+file)(?=$|\s+(?:file|with|for you|as requested)\b)/.exec(
@@ -92,7 +102,14 @@ function targetOf(clean: string, verb: string) {
 			quoted &&
 			title.startsWith("\x60") &&
 			!/^\S+\s+(?:with|to)\s+/i.test(clean);
-		const named = (quoted || bare) && (direct || phrase === location || code);
+		const name = quoted || bare;
+		const subjectName =
+			exchange.test(verb) &&
+			!location &&
+			name &&
+			/^(?:[A-Z][A-Z0-9_-]{2,}|[A-Z][a-zA-Z]+file)$/.test(name);
+		const named =
+			name && (direct || phrase === location || code || subjectName);
 		if (
 			named ||
 			/[\\/]|^\.|[^\s.]\.\p{L}/u.test(path) ||
@@ -114,12 +131,22 @@ function replacement(object: string, verb: string): Replacement | undefined {
 		.replace(/\s+(?:as requested|for you|successfully)$/i, "");
 	const pair =
 		/\bfrom\s+(.+?)\s+to\s+(.+)$/i.exec(text) ??
-		(/^(?:changed|replaced)$/.test(verb) && locationPhrase.test(object)
+		(exchange.test(verb) && locationPhrase.test(object)
 			? /^(\S+)\s+(?:with|to)\s+(.+)$/i.exec(text)
 			: null);
-	if (pair) return { before: literal(pair[1]), after: literal(pair[2]) };
-	const value = /\s+(?:to|with)\s+(?:read\s+|say\s+)?(\S+)$/i.exec(text)?.[1];
-	if (value && !/^[a-z]+$/.test(value)) return { after: literal(value) };
+	const value =
+		pair?.[2] ??
+		/\s+(?:to|with|now|so)\s+(?:(?:read|say)\s+)?(.+)$/i.exec(text)?.[1];
+	if (!value) return;
+	const explicit = explicitValue.exec(value)?.[0];
+	const after = literal(explicit ?? value);
+	if (pair)
+		return {
+			before: literal(explicitValue.exec(pair[1])?.[0] ?? pair[1]),
+			after,
+		};
+	if (explicit || (!/\s/.test(value) && !/^[a-z]+$/.test(value)))
+		return { after };
 }
 
 function matchesReplacement(call: ToolCall, change?: Replacement) {
@@ -127,22 +154,24 @@ function matchesReplacement(call: ToolCall, change?: Replacement) {
 	const { oldText, newText } = call.arguments;
 	if (typeof oldText !== "string" || typeof newText !== "string") return false;
 	const { before, after } = change;
-	if (before === undefined)
-		return (
-			newText === after || (newText.includes(after) && !oldText.includes(after))
-		);
+	if (before === undefined) {
+		const time = after.match(clock)?.[0] === after;
+		const contains = (value: string) =>
+			time
+				? (value.match(clock)?.includes(after) ?? false)
+				: value.includes(after);
+		return newText === after || (contains(newText) && !contains(oldText));
+	}
 	if (oldText === before) return newText === after;
 	return (
 		oldText.includes(before) && oldText.replace(before, () => after) === newText
 	);
 }
 
-function claims(text: string) {
-	const quoted =
-		/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^'\n]*'|\x60[^\x60\n]*\x60/g;
+function claims(text: string, known: KnownPath) {
 	const sentences = text
 		.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|~~~[\s\S]*?~~~|^\s*>.*$/gm, "")
-		.replace(quoted, (quote) => quote.replaceAll(" ", "\0"))
+		.replace(quotedText, (quote) => quote.replaceAll(" ", "\0"))
 		.replaceAll("**", "")
 		.split(separator);
 	const claimed = [];
@@ -162,7 +191,7 @@ function claims(text: string) {
 		if (!verb || !object) continue;
 		for (const part of object.split(/,\s+|\s+and\s+/i)) {
 			const clean = part.replace(/[.!]+$/u, "").trim();
-			const target = targetOf(clean, verb);
+			const target = targetOf(clean, verb, known);
 			if (target !== undefined)
 				claimed.push({ target, verb, change: replacement(clean, verb) });
 		}
@@ -175,7 +204,21 @@ export function fileReview(project = process.cwd()) {
 	let pending = "";
 	let held = false;
 	function supported(answer: string, results: ToolResult[]) {
-		return claims(answer).every(({ target, verb, change }) =>
+		const paths = new Set<string>();
+		for (const { call, outcome } of results) {
+			if (
+				!["read_file", "inspect_path", "edit_file", "create_file"].includes(
+					call.name,
+				)
+			)
+				continue;
+			const path = call.arguments.path;
+			if (typeof path === "string") paths.add(resolve(root, path));
+			if (outcome.kind === "effect" && typeof outcome.receipt.path === "string")
+				paths.add(resolve(root, outcome.receipt.path));
+		}
+		const known = (path: string) => paths.has(resolve(root, path));
+		return claims(answer, known).every(({ target, verb, change }) =>
 			results.some(({ call, outcome }) => {
 				if (
 					outcome.kind !== "effect" ||

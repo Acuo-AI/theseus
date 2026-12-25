@@ -44,6 +44,7 @@ const claim = "Done. I created update.txt.";
 const unsupported = [
 	["Create update.txt with the word ready.", claim],
 	["Create README.", "I created `README`."],
+	["Change README.", "I changed README to 09:20."],
 	["Update plan.txt.", "All set, I updated plan.txt."],
 	[
 		"Change the time in plan.txt.",
@@ -53,6 +54,13 @@ const unsupported = [
 		"Change 08:45 to 09:20 in checklist.txt.",
 		"I replaced 08:45 with 09:20 in checklist.txt.",
 	],
+];
+const reportedEdits = [
+	["checklist.txt", "I updated checklist.txt to show 10:00.", false],
+	["file.txt", "I edited file.txt.", true],
+	[".txt", "I edited file.txt.", false],
+	["document.txt", "I edited .txt.", false],
+	["README", "I changed README to show 09:20.", true],
 ];
 const unconfirmed =
 	"The result is unconfirmed. Check the saved work before retrying.";
@@ -95,17 +103,25 @@ function verifyFiles() {
 			},
 			saved,
 			saved,
+			...reportedEdits.map(([path]) => ({ ...saved, path })),
 		]);
 	} finally {
 		db.close();
 	}
 	const confirmed = listSessions(scope)
 		.flatMap(({ id }) => previewSession(scope, id))
-		.filter((turn) => turn.changes.length > 0);
-	assert.equal(confirmed.length, 3);
-	assert.deepEqual(confirmed[0].changes, [effect]);
+		.filter((turn) => turn.changes.length > 0)
+		.reverse();
+	assert.equal(confirmed.length, 3 + reportedEdits.length);
 	assert.deepEqual(confirmed[1].changes, [effect]);
+	assert.deepEqual(confirmed[2].changes, [effect]);
 	assert.equal(confirmed[1].answer, unconfirmed);
+	assert.deepEqual(
+		confirmed.slice(3).map((turn) => turn.answer),
+		reportedEdits.map(([, reply, supported]) =>
+			supported ? reply : unconfirmed,
+		),
+	);
 }
 
 async function headless(args, code = 0, input = "") {
@@ -576,7 +592,7 @@ async function testFiles() {
 			await clean.see(idle);
 			assert.doesNotMatch(
 				await clean.leave(),
-				/Done\.|I created|I replaced|I updated|has been changed/,
+				/Done\.|I created|I replaced|I updated|I changed|has been changed/,
 			);
 			assert.equal(preview().turn.answer, unconfirmed);
 			assert.deepEqual(preview().turn.changes, []);
@@ -584,6 +600,27 @@ async function testFiles() {
 		assert.equal(requests.length, total + 2 * unsupported.length);
 		for (const path of ["update.txt", "README", "checklist.txt", "plan.txt"])
 			assert.ok(!existsSync(join(project, path)));
+		for (const [path, reply, supported] of reportedEdits) {
+			writeFileSync(join(project, path), original);
+			const chat = launch();
+			await chat.see(idle);
+			request("edit_file", { ...attempt, path });
+			await chat.see(`Edit "${path}"?`, `${edit}\r`);
+			await chat.see("> Decline");
+			answer(reply);
+			await chat.see(
+				supported ? reply : "The result is unconfirmed.",
+				"\x1b[B\r",
+			);
+			await chat.see(idle);
+			assert.equal((await chat.leave()).includes(reply), supported);
+			const { turn } = preview();
+			assert.equal(turn.answer, supported ? reply : unconfirmed);
+			assert.deepEqual(turn.changes, [
+				{ description: "Edit a file", details: [`Path ${path}`] },
+			]);
+			assert.equal(readFileSync(join(project, path), "utf8"), updated);
+		}
 		assert.equal(calls.length, 0);
 	} finally {
 		server.closeAllConnections();
