@@ -60,7 +60,7 @@ jobs:
         run: |
           umask 022
           chmod 644 .build/history/{LICENSE,README.md,THIRD-PARTY-NOTICES.md}
-          mise exec -- npm --prefix .build/history ci --offline --ignore-scripts
+          mise exec -- npm --prefix .build/history ci --prefer-offline --ignore-scripts --no-audit --no-fund
           mise exec -- npm --prefix .build/history run build
           mise exec -- npm --prefix .build/history run preview
       - name: Compare the local archive and isolate the consumer
