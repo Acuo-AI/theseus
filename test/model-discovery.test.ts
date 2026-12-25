@@ -180,7 +180,13 @@ for (const provider of Object.keys(providers) as Provider[]) {
 				assert.equal(calls[1].url, preset.url + "/models?after_id=first");
 			}
 			assert.doesNotMatch(
-				readFileSync(join(directory, "models.json"), "utf8"),
+				readFileSync(
+					join(
+						directory,
+						provider === "openai" ? "models.json" : "models-v2.json",
+					),
+					"utf8",
+				),
 				/fixture-value-only/,
 			);
 			assert.throws(

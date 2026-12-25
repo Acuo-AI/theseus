@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	mkdtempSync,
@@ -9,7 +10,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import {
 	connections,
@@ -298,4 +299,111 @@ test("retry accepts budget corrections only for the original provider, model, UR
 			original.connection,
 		);
 	}
+});
+
+test("previous clients keep their choices when newer providers are saved", async (t) => {
+	const { file, read, addHosted, addLocal, seen } = await fixture(t);
+	const { connection: office } = await read().select(addLocal, signal);
+	const { connection: hosted } = await read().select(addHosted, signal);
+	const before = readFileSync(file, "utf8");
+	const router = {
+		...hosted,
+		name: "router",
+		provider: "openrouter" as const,
+	};
+	await read().select(router, signal);
+	assert.equal(readFileSync(file, "utf8"), before);
+	assert.deepEqual(read().resolve(), router);
+	const second = { ...office, name: "second" };
+	await read().select(second, signal);
+	await read().select("local", signal);
+	const previous = JSON.parse(readFileSync(file, "utf8"));
+	assert.equal(previous.selected, "local");
+	assert.deepEqual(previous.profiles, [office, hosted, second]);
+	assert.deepEqual(read().list(), [office, hosted, router, second]);
+	await read().select("router", signal);
+	const updated = { ...office, contextTokens: 16384 };
+	const added = { ...office, name: "saved-during-rollback" };
+	writeFileSync(
+		file,
+		JSON.stringify({
+			profiles: [updated, hosted, second, added],
+			selected: "second",
+			revision: randomUUID(),
+		}),
+	);
+	assert.deepEqual(read().resolve(), second);
+	assert.deepEqual(read().list(), [updated, hosted, router, second, added]);
+	await read().select("router", signal);
+	assert.deepEqual(read().resolve(), router);
+	assert.equal(seen.at(-1)?.auth, "Bearer synthetic-value");
+	await read().select("local", signal);
+	assert.deepEqual(read().resolve(), updated);
+	assert.deepEqual(read().resolve("router"), router);
+});
+
+test("deferred saves respect choices across the two generations of clients", async (t) => {
+	const { file, read, addHosted, addLocal } = await fixture(t);
+	const { connection: hosted } = await read().select(addHosted, signal);
+	const pending = addLocal.replace("/v1/", "/unsupported");
+	const first = await read().select(pending, signal);
+	const cloud = { ...hosted, name: "cloud", provider: "anthropic" as const };
+	await read().select(cloud, signal);
+	read().restore(first.connection, first.deferred, {}).confirm?.();
+	assert.deepEqual(read().resolve(), cloud);
+	assert.equal(read().resolve("local").model, "local/id");
+	const previous = JSON.parse(readFileSync(file, "utf8"));
+	assert.equal(previous.selected, hosted.name);
+	assert.deepEqual(previous.profiles, [hosted, first.connection]);
+	const second = await read().select(
+		pending.replace("add local ", "add recheck "),
+		signal,
+	);
+	await read().select("hosted", signal);
+	read().restore(second.connection, second.deferred, {}).confirm?.();
+	assert.deepEqual(read().resolve(), hosted);
+	assert.deepEqual(read().resolve("recheck"), second.connection);
+	const named = await read().select(
+		pending.replace("add local ", "add cloud "),
+		signal,
+	);
+	await read().select(cloud, signal);
+	read().restore(named.connection, named.deferred, {}).confirm?.();
+	assert.deepEqual(read().resolve(), cloud);
+});
+
+test("an earlier mixed profile keeps its order and stored key when separated", async (t) => {
+	const { file, read, addLocal, addHosted } = await fixture(t);
+	const office = read().parse(addLocal);
+	const hosted = read().parse(addHosted);
+	const native = {
+		...office,
+		name: "native",
+		keyId: randomUUID(),
+	};
+	const router = { ...hosted, name: "router", provider: "openrouter" };
+	const profiles = [office, native, router, hosted];
+	const mixed = JSON.stringify({ selected: office.name, profiles });
+	writeFileSync(file, mixed);
+	assert.deepEqual(read().list(), profiles);
+	assert.equal(readFileSync(file, "utf8"), mixed);
+	await read().select("router", signal);
+	const original = JSON.parse(readFileSync(file, "utf8"));
+	assert.equal(original.selected, office.name);
+	assert.deepEqual(original.profiles, [office, hosted]);
+	assert.deepEqual(read().resolve(), router);
+	assert.deepEqual(read().list(), profiles);
+	await read().select("hosted", signal);
+	assert.deepEqual(read().resolve(), hosted);
+	assert.deepEqual(read().list(), profiles);
+	const extra = join(dirname(file), "models-v2.json");
+	assert.doesNotMatch(readFileSync(extra, "utf8"), /synthetic-value/);
+	if (process.platform !== "win32")
+		assert.equal(statSync(extra).mode & 0o077, 0);
+	const before = readFileSync(file, "utf8");
+	writeFileSync(extra, "invalid");
+	assert.throws(() => read().resolve(), { code: "storage" });
+	await assert.rejects(read().select("local", signal), { code: "storage" });
+	assert.equal(readFileSync(file, "utf8"), before);
+	assert.equal(readFileSync(extra, "utf8"), "invalid");
 });

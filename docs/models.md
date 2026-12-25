@@ -70,6 +70,12 @@ theseus run --model hosted "What is 12 times 8?"
 
 With an explicit `--host`, choose a model that host supports. A model change preserves the host's tools and permissions.
 
+## Switch between versions
+
+The previous CLI can use local and OpenAI connections saved in `~/.theseus/models.json`. It can read keys from environment variables. Connections that use Anthropic, OpenRouter or a pasted key are saved separately in `~/.theseus/models-v2.json`. Pasted keys stay in your device's credential store.
+
+Leave these files in place when you switch versions. If you select OpenRouter after using a local model, the previous CLI still opens with the local model. When you upgrade again, OpenRouter is still selected unless you chose another connection with `/model` while using the previous CLI. You can use `--model NAME` for one request without changing that choice.
+
 ## Check a connection
 
 1. In a fresh conversation, ask the model to remember a short public phrase. Switch connections, ask it to repeat the phrase and check the reply. Try the same saved names with `theseus run --model` after restarting.

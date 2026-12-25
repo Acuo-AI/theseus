@@ -118,7 +118,9 @@ for (const provider of [
 	])
 		delete env[name];
 	if (provider === "openrouter") env.OPENROUTER_API_KEY = "synthetic-key-788a";
-	const file = join(dir, ".theseus", "models.json");
+	const original = join(dir, ".theseus", "models.json");
+	const extra = join(dir, ".theseus", "models-v2.json");
+	const file = provider === "local" ? original : extra;
 	const launch = () =>
 		interactive({
 			cwd: dir,
@@ -147,6 +149,7 @@ for (const provider of [
 				if (provider === "cancel") {
 					await client.see("Paste API key", esc);
 					assert.ok(!existsSync(file));
+					assert.ok(!existsSync(original));
 					assert.ok(!existsSync(join(dir, "vault-id")));
 					assert.doesNotMatch(await client.leave(), /synthetic-key/);
 					continue;
@@ -157,6 +160,7 @@ for (const provider of [
 			if (provider === "locked") {
 				await client.see("Unlock your credential store", "\r");
 				assert.ok(!existsSync(file));
+				assert.ok(!existsSync(original));
 				assert.doesNotMatch(await client.leave(), /synthetic-key/);
 				continue;
 			}
@@ -189,7 +193,45 @@ for (const provider of [
 		await next.see("Choose a model", "/model\r");
 		await next.see("The next request will use", "\r");
 		await next.see(idle);
+		if (!local) {
+			assert.ok(!existsSync(original));
+			await next.see(
+				"will use office",
+				"/model add office local nearby-model --url http://127.0.0.1:11434/v1\r",
+			);
+			await next.see(idle);
+			const before = readFileSync(original, "utf8");
+			const previous = JSON.parse(before);
+			assert.equal(previous.selected, "office");
+			assert.deepEqual(previous.profiles, [
+				{
+					name: "office",
+					model: "nearby-model",
+					provider: "local",
+					url: "http://127.0.0.1:11434/v1",
+					contextTokens: 8192,
+					outputTokens: 1024,
+				},
+			]);
+			await next.see("will use second/model", "/model second/model\r");
+			await next.see(idle);
+			assert.equal(readFileSync(original, "utf8"), before);
+			await next.see("will use office", "/model office\r");
+			await next.see(idle);
+			assert.deepEqual(
+				JSON.parse(readFileSync(original, "utf8")).profiles,
+				previous.profiles,
+			);
+			assert.doesNotMatch(readFileSync(extra, "utf8"), /synthetic-key/);
+		}
 		assert.doesNotMatch(await next.leave(), /synthetic-key/);
+		if (!local) {
+			const again = launch();
+			await again.see(idle);
+			await again.see("will use second/model", "/model second/model\r");
+			await again.see(idle);
+			assert.doesNotMatch(await again.leave(), /synthetic-key/);
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

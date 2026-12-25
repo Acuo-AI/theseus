@@ -331,7 +331,11 @@ In a private test application, keep the verified archive alongside the applicati
 
 For diagnostics, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
 
-To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`. To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
+To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`.
+
+Keep both [model settings files](docs/models.md#switch-between-versions) in `~/.theseus`. The previous CLI uses your last compatible selection. Check it with `/model` before sending a message. Connections that need the newer CLI are available again when you upgrade.
+
+To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
 
 ## Drive a run
 

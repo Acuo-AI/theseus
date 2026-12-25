@@ -315,7 +315,7 @@ export class Terminal {
 			profiles.list();
 		} catch {
 			const text =
-				"Check ~/.theseus/models.json and its permissions. Run theseus doctor for details.";
+				"Check the model settings and permissions in ~/.theseus. Run theseus doctor for details.";
 			if (this.setup === "model") this.welcome(text);
 			else this.show(text);
 			return;
