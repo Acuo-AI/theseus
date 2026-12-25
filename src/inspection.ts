@@ -8,10 +8,11 @@ import type {
 } from "./inspection-record.js";
 import type { DispatchReport, RecoveryReport, ToolRequest } from "./tools.js";
 
+type Source = "host" | "connection";
 type Context = {
 	run: Inspection;
 	request?: Request;
-	correction?: Request;
+	source?: Source | "correction";
 	pause?: () => (() => void) | undefined;
 };
 const key = Symbol.for("@acuo/theseus/inspection/v1");
@@ -49,18 +50,15 @@ export function reportUsage(usage: Usage) {
 	if (Object.keys(counts).length) request.usage = counts;
 }
 
-export function measuredModel(model: Model): Model {
+export function measuredModel(model: Model, source: Source = "host"): Model {
 	return (...args) => {
 		const run = activeInspection();
-		return run ? run.model(model, ...args) : model(...args);
+		return run ? run.model(source, model, ...args) : model(...args);
 	};
 }
 
 export function measuredConnection(model: Model): Model {
-	return (...args) => {
-		const scope = shared[key]?.getStore();
-		return scope?.correction ? scope.run.model(model, ...args) : model(...args);
-	};
+	return measuredModel(model, "connection");
 }
 
 type Options = {
@@ -130,31 +128,32 @@ export class Inspection {
 		this.checkpoint();
 	}
 
-	private request(purpose: Request["purpose"], correction?: Request) {
-		const current: Request =
-			correction && !correction.modelCalled
-				? correction
-				: { purpose, result: "interrupted", wait: 0 };
-		if (correction) {
-			current.purpose = purpose;
-			current.modelCalled = true;
+	private request(purpose: Request["purpose"], wrapper?: Request) {
+		const current: Request = { purpose, result: "interrupted", wait: 0 };
+		if (wrapper) {
+			const index = this.data.requests.indexOf(wrapper);
+			if (index !== -1) this.data.requests.splice(index, 1);
+			if (purpose === "correction") current.modelCalled = true;
 		}
-		if (current !== correction) this.data.requests.push(current);
+		this.data.requests.push(current);
 		this.checkpoint();
 		return current;
 	}
 
-	async *model(model: Model, ...args: Parameters<Model>) {
+	async *model(source: Source, model: Model, ...args: Parameters<Model>) {
 		const outer = context().getStore();
 		const resume = outer?.run === this ? outer.pause?.() : undefined;
 		const version = this.revision;
 		const summary = args[2]?.purpose === "compaction";
-		const correction = outer?.run === this ? outer.correction : undefined;
-		const purpose = this.data.revising ? "revision" : "conversation";
-		const request = this.request(
-			summary ? "summary" : correction ? "correction" : purpose,
-			correction,
-		);
+		const wrapper =
+			outer?.run === this &&
+			(outer.source === "correction" ||
+				(outer.source === "host" && source === "connection"))
+				? outer.request
+				: undefined;
+		const purpose =
+			wrapper?.purpose ?? (this.data.revising ? "revision" : "conversation");
+		const request = this.request(summary ? "summary" : purpose, wrapper);
 		if (!summary) delete this.data.revising;
 		let waiting: number | undefined = this.now();
 		const stop = () => {
@@ -168,6 +167,7 @@ export class Inspection {
 		const scope: Context = {
 			run: this,
 			request,
+			source,
 			pause() {
 				if (waiting === undefined) return;
 				stop();
@@ -235,12 +235,12 @@ export class Inspection {
 		let answer: string | undefined;
 		try {
 			answer = await context().run(
-				{ run: this, request: correction, correction },
+				{ run: this, request: correction, source: "correction" },
 				action,
 			);
 			return answer;
 		} finally {
-			if (!correction.modelCalled) {
+			if (this.data.requests.includes(correction)) {
 				correction.result = signal.aborted
 					? "interrupted"
 					: typeof answer === "string" && answer.trim()

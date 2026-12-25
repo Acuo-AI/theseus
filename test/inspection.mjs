@@ -328,7 +328,7 @@ async function checkSummaries(requests) {
 	}
 }
 
-async function checkCorrections() {
+async function checkConnectedHost() {
 	const requests = [];
 	const server = createServer(async (req, res) => {
 		const { messages, tools } = JSON.parse(await text(req));
@@ -337,32 +337,43 @@ async function checkCorrections() {
 			(item) => item.content === "Check the evidence.",
 		);
 		const read = messages.at(-1).role === "tool";
-		const retry = correction && input === "Retry." && requests.length === 2;
+		const greeting = input.startsWith("Greet me");
+		const retry = greeting
+			? input !== "Greet me." && requests.length === 0
+			: correction && input === "Retry." && requests.length === 2;
+		const missing =
+			(correction && input === "Missing usage.") ||
+			input === "Greet me after a retry without usage.";
 		const usage = retry
 			? { total_tokens: 4, cost: 0.02 }
-			: correction && input === "Missing usage."
+			: missing
 				? undefined
 				: { total_tokens: 10, cost: 0.05 };
-		requests.push({ correction, usage });
-		res.writeHead(retry ? 429 : 200, { "Content-Type": "application/json" });
+		const status = retry ? 429 : 200;
+		requests.push({ input, status, correction, usage });
+		res.writeHead(status, { "Content-Type": "application/json" });
 		if (retry) {
 			res.end(JSON.stringify({ error: { message: canary }, usage }));
 			return;
 		}
-		const message = read
-			? { content: correction ? "08:45" : "09:45" }
-			: {
-					tool_calls: [
-						{
-							id: canary,
-							type: "function",
-							function: { name: tools[0].function.name, arguments: "{}" },
-						},
-					],
-				};
+		const answer = greeting ? "Hello friend." : correction ? "08:45" : "09:45";
+		const message =
+			read || greeting
+				? { content: answer }
+				: {
+						tool_calls: [
+							{
+								id: canary,
+								type: "function",
+								function: { name: tools[0].function.name, arguments: "{}" },
+							},
+						],
+					};
 		res.end(
 			JSON.stringify({
-				choices: [{ message, finish_reason: read ? "stop" : "tool_calls" }],
+				choices: [
+					{ message, finish_reason: read || greeting ? "stop" : "tool_calls" },
+				],
 				usage,
 			}),
 		);
@@ -384,22 +395,70 @@ async function checkCorrections() {
 		);
 		const target = resolve("inspection-host.mjs");
 		const idle = "Ctrl+D to exit.";
-		for (const [input, calls, tokens, cost] of [
-			["Correct locally.", 2, 20, 0.1],
-			["Check the time.", 3, 30, 0.15],
-			["Missing usage.", 3, 20, 0.1],
-			["Retry.", 4, 34, 0.17],
-		]) {
+		async function ask(input, calls, tokens, cost, greeting = false) {
 			requests.length = 0;
-			const chat = interactive(options, "--host", target, "--model", "local");
+			const env = {
+				...options.env,
+				TEST_INSPECTION_RETRY: greeting ? "1" : "0",
+			};
+			const chat = interactive(
+				{ ...options, env },
+				"--host",
+				target,
+				"--model",
+				"local",
+			);
 			await chat.see(idle);
-			await chat.see("08:45", `${input}\r`);
+			await chat.see(greeting ? "Hello friend." : "08:45", `${input}\r`);
 			await chat.see(idle);
 			const report = await command(last);
 			await chat.see("Esc to go back.", "/usage\r");
 			await chat.see(idle, "\x1b");
 			const usage = stripVTControlCharacters(await chat.leave());
 			assert.equal(requests.length, calls);
+			assert.ok(requests.every((entry) => entry.input === input));
+			const supplied = requests.filter((entry) => entry.usage).length;
+			const partial =
+				supplied < calls
+					? ` (partial, ${supplied} of ${calls} recorded requests)`
+					: "";
+			for (const line of [
+				`${calls} model request${calls === 1 ? "" : "s"}`,
+				`${tokens} tokens${partial}`,
+				`Cost ${cost}${partial}`,
+			]) {
+				assert.ok(report.split("\n").includes(line), report);
+				assert.ok(usage.includes(line), usage);
+			}
+			if (!partial) assert.doesNotMatch(usage, /partial/);
+			return report;
+		}
+		for (const [input, calls, tokens, cost] of [
+			["Greet me.", 1, 10, 0.05],
+			["Greet me after a retry.", 2, 14, 0.07],
+			["Greet me after a retry without usage.", 2, 4, 0.02],
+		]) {
+			const report = await ask(input, calls, tokens, cost, true);
+			assert.deepEqual(
+				requests.map((entry) => entry.status),
+				calls === 1 ? [200] : [429, 200],
+			);
+			assert.equal((report.match(/Conversation {2}/g) ?? []).length, calls);
+			assert.doesNotMatch(report, /Correction/);
+			assert.match(report, /Conversation {2}answer/);
+			if (calls === 2)
+				assert.match(
+					report,
+					/Conversation {2}failed.*\nConversation {2}answer/,
+				);
+		}
+		for (const [input, calls, tokens, cost] of [
+			["Correct locally.", 2, 20, 0.1],
+			["Check the time.", 3, 30, 0.15],
+			["Missing usage.", 3, 20, 0.1],
+			["Retry.", 4, 34, 0.17],
+		]) {
+			const report = await ask(input, calls, tokens, cost);
 			assert.deepEqual(
 				requests.map((item) => item.correction),
 				requests.map((_, i) => i >= 2),
@@ -412,20 +471,6 @@ async function checkCorrections() {
 			assert.match(report, /Correction {2}answer/);
 			if (calls === 4)
 				assert.match(report, /Correction {2}failed.*\nCorrection {2}answer/);
-			const supplied = requests.filter((entry) => entry.usage).length;
-			const partial =
-				supplied < calls
-					? ` (partial, ${supplied} of ${calls} recorded requests)`
-					: "";
-			for (const line of [
-				`${calls} model requests`,
-				`${tokens} tokens${partial}`,
-				`Cost ${cost}${partial}`,
-			]) {
-				assert.ok(report.split("\n").includes(line), report);
-				assert.ok(usage.includes(line), usage);
-			}
-			if (!partial) assert.doesNotMatch(usage, /partial/);
 		}
 	} finally {
 		server.closeAllConnections();
@@ -550,7 +595,7 @@ try {
 	await inspectChat();
 	await recover();
 	await checkSteering();
-	await checkCorrections();
+	await checkConnectedHost();
 	await adapters();
 } finally {
 	rmSync(root, { recursive: true, force: true });

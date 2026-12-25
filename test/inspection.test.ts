@@ -229,6 +229,68 @@ test("missing reports, missing prices, invalid values and historical gaps never 
 	assert.match(describeUsage([{ ...previous, partial: true }]), /partial/i);
 });
 
+test("a retrying wrapper attributes each streamed request to its original purpose", async () => {
+	let now = 0;
+	let fail = false;
+	const run = new Inspection({ now: () => now });
+	const adapter = measuredConnection(async function* () {
+		now += 2;
+		yield { kind: "progress", text: sensitive };
+		if (fail) {
+			fail = false;
+			reportUsage({ totalTokens: 4, cost: 0.02 });
+			throw new Error(sensitive);
+		}
+		now += 3;
+		reportUsage({ totalTokens: 10, cost: 0.05 });
+		yield { kind: "candidate", text: sensitive };
+	});
+	const retry = measuredModel(async function* (turn, signal) {
+		now += 5;
+		fail = true;
+		try {
+			yield* adapter(turn, signal);
+		} catch {
+			now += 7;
+			yield* adapter(turn, signal);
+		}
+		now += 11;
+	});
+	await run.observe(async () => {
+		for (const purpose of ["conversation", "compaction"] as const) {
+			for await (const reply of retry(turn, signal, { ...context, purpose })) {
+				assert.equal(reply.text, sensitive);
+				now += 13;
+			}
+		}
+		run.corrected();
+		for await (const reply of retry(turn, signal, context))
+			assert.equal(reply.text, sensitive);
+		for await (const reply of adapter(turn, signal))
+			assert.equal(reply.text, sensitive);
+	});
+	const facts = run.finish("answered");
+	assert.deepEqual(
+		facts.requests.map(({ purpose, result, wait }) => [purpose, result, wait]),
+		[
+			["conversation", "failed", 2],
+			["conversation", "answer", 5],
+			["summary", "failed", 2],
+			["summary", "answer", 5],
+			["revision", "failed", 2],
+			["revision", "answer", 5],
+			["conversation", "answer", 5],
+		],
+	);
+	assert.match(describeRun(facts), /Model wait 26 ms {2}Host time 147 ms/);
+	const usage = describeUsage([facts]);
+	assert.match(usage, /7 model requests/);
+	assert.match(usage, /2 summary requests/);
+	assert.match(usage, /52 tokens/);
+	assert.match(usage, /Cost 0\.26/);
+	assert.doesNotMatch(usage, /partial|private-canary/);
+});
+
 test("correction attempts keep failed usage and exclude host work from model waits", async () => {
 	let now = 0;
 	let calls = 0;

@@ -38,6 +38,22 @@ export function createHost({ connectModel, modelName }) {
 		},
 	};
 	const dispatcher = createDispatcher({ store, handlers: () => [tool] });
+	if (connected && process.env.TEST_INSPECTION_RETRY === "1") {
+		const harness = createHarness({
+			store,
+			engine: connected.engine,
+			async *model(...args) {
+				try {
+					yield* connected.model(...args);
+				} catch {
+					args[1].throwIfAborted();
+					yield* connected.model(...args);
+				}
+			},
+			verifyResult: () => false,
+		});
+		return { store, modelName, harness, dispatcher };
+	}
 	const harness = createHarness({
 		store,
 		model:
