@@ -31,7 +31,7 @@ A direct answer has no tool reply time. With an older conversation or an interru
 
 ## Read the totals
 
-Theseus uses the reported token total, or adds input and output when both are available. Cached and reasoning tokens are shown separately and aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
+Theseus uses the reported token total, or adds input and output when both are available. Tokens read from cache, tokens written to cache and reasoning tokens are shown separately when reported. They aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
 
 Each partial figure shows how many requests supplied it. Older conversations can also have gaps. A reported zero counts. A missing price stays unknown. Cost uses the amount supplied by the connection, without applying a price list or converting currencies. Treat a provider’s estimate as an estimate. Check the provider’s bill for the final charge.
 

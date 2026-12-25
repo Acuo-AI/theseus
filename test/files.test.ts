@@ -2069,6 +2069,15 @@ test("the record, project and fresh grant must agree on each selected value", as
 	assert.ok(result);
 	const { source, value } = fileValue(result);
 	assert.deepEqual(await f.open().read(req, signal), result);
+	assert.ok(
+		await open.verifyResult({
+			...result,
+			call: {
+				...result.call,
+				arguments: { select: { from: 1, kind: "range" }, path: name },
+			},
+		}),
+	);
 	const tampered: ToolCall["arguments"][] = [
 		{ content: "false" },
 		{ coverage: { kind: "full", lines: 2 } },

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Store, ToolResult } from "./index.js";
+import type { Store, Tool, ToolResult } from "./index.js";
 import type { Preference, ToolSettings } from "./tool-settings.js";
 import type { RecoveryOptions, ToolHandler, ToolRequest } from "./tools.js";
 
@@ -278,9 +278,43 @@ export function createToolPolicy({
 			isDeepStrictEqual(result, denied(result))) ||
 		(owner(result)?.verifyResult(result) ?? false);
 
+	function mayShowResult(definition: Tool) {
+		const tool = find(definition.name);
+		const saved = settings.read(definition.name);
+		if (
+			!saved.visible ||
+			!tool ||
+			!isDeepStrictEqual(tool.handler.tool, definition)
+		)
+			return false;
+		const access = status(tool.access(), saved);
+		return access === "allowed" || access === "ask";
+	}
+
+	async function canReplay(result: ToolResult, definition: Tool) {
+		const name = result.call.name;
+		const tool = find(name);
+		if (!tool) return false;
+		const request = { runId: result.runId, call: result.call };
+		const allowed = () => {
+			const saved = settings.read(name);
+			return (
+				find(name) === tool &&
+				isDeepStrictEqual(tool.handler.tool, definition) &&
+				saved.visible &&
+				!settings.denied(request) &&
+				status(tool.access(), saved) === "allowed" &&
+				status(tool.access(request), saved) === "allowed"
+			);
+		};
+		return allowed() && (await tool.verifyResult(result)) === true && allowed();
+	}
+
 	return {
 		handlers,
 		inventory,
+		canReplay,
+		mayShowResult,
 		read,
 		lookup,
 		verifyResult,

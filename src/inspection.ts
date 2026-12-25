@@ -37,6 +37,7 @@ export function reportUsage(usage: Usage) {
 		"outputTokens",
 		"totalTokens",
 		"cachedTokens",
+		"cacheWriteTokens",
 		"reasoningTokens",
 		"cost",
 	] as const) {

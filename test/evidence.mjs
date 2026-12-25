@@ -10,8 +10,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHarness } from "@acuo/theseus";
+import { createEngine } from "@acuo/theseus/engine";
 import { runHost } from "@acuo/theseus/host";
 import { createFileReader, selectTools } from "@acuo/theseus/selection";
+import { openSession } from "@acuo/theseus/sessions";
 import { createDispatcher } from "@acuo/theseus/tools";
 
 const path = "bookings.jsonl";
@@ -197,6 +199,115 @@ async function find(base, name) {
 	);
 }
 
+async function history(base, source) {
+	const directory = join(base, "conversation");
+	const connection = { provider: "local", model: "scripted" };
+	const reader = open(base, "archive");
+	const session = openSession({ directory });
+	const { store, id } = session;
+	const dispatcher = createDispatcher({ ...reader, store });
+	const tools = dispatcher.discover();
+	const label = "send the booking list";
+	const call = {
+		name: "read_file",
+		id: "page",
+		arguments: fetch(source, page),
+	};
+	const note = {
+		name: "read_file",
+		id: "note",
+		arguments: fetch({ path: "desk.txt" }, { kind: "range", from: 1 }),
+	};
+	const file = join(base, "schedule", note.arguments.path);
+	writeFileSync(file, "Earlier memo.\n");
+	let inspected = false;
+	const harness = createHarness(
+		selectTools(
+			{
+				store,
+				engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+				verifyResult: reader.verifyResult,
+				model: reader.model(async function* (turn, _, context) {
+					session.recordModel(turn.runId, context);
+					if (!turn.results.length)
+						yield { kind: "calls", calls: [call, note] };
+					else yield { kind: "candidate", text: "Sent." };
+				}),
+				answers: {
+					subjects: () => [
+						{
+							kind: "deliverable",
+							label,
+							destination: "desk",
+							version: "1",
+							required: { rows: 258 },
+						},
+					],
+					claims: () => [{ kind: "completed", label }],
+					inspectDelivery() {
+						inspected = true;
+					},
+				},
+			},
+			() => ({
+				kind: "reads",
+				reads: tools,
+				current: (_, signal) => signal,
+				answer: () => "Sent.",
+			}),
+		),
+	);
+	try {
+		const start = await session.start("Send the booking list.", undefined, {
+			expected: [],
+			connection,
+		});
+		const result = await runHost({ harness, dispatcher }, start);
+		assert.equal(inspected, true);
+		assert.equal(
+			result.text,
+			"I can’t confirm the request to send the booking list.",
+		);
+	} finally {
+		session.close();
+	}
+	const next = openSession({ directory, id });
+	try {
+		const replay = (policy) =>
+			next.requestHistory(
+				{ tools, connection, verifyResult: policy.canReplay },
+				new AbortController().signal,
+			);
+		const reopened = open(base, "archive");
+		const visible = await replay(reopened);
+		assert.deepEqual(visible.find((m) => m.calls)?.calls, [call, note]);
+		const prior = JSON.parse(visible.find((m) => m.role === "tool").content);
+		assert.deepEqual(prior.source, source);
+		assert.equal(lines(prior.content).length, page.to);
+		assert.doesNotMatch(JSON.stringify(visible), /private seat/);
+		writeFileSync(file, "Revised memo.\n");
+		const current = await replay(reopened);
+		assert.deepEqual(current.find((m) => m.calls)?.calls, [call]);
+		assert.deepEqual(
+			current.filter((m) => m.role === "tool").map((m) => m.callId),
+			[call.id],
+		);
+		assert.doesNotMatch(JSON.stringify(current), /desk\.txt|memo/);
+		const plain = next.modelHistory();
+		assert.deepEqual(await replay(open(base, "other")), plain);
+		for (const decision of ["ask", "denied"]) {
+			const changed = open(base, "archive", (target) =>
+				target ? decision : "allowed",
+			);
+			assert.deepEqual(await replay(changed), plain);
+		}
+		reopened.inventory()[0].change({ mode: "revoke" });
+		assert.deepEqual(await replay(open(base, "archive")), plain);
+	} finally {
+		next.close();
+	}
+}
+
 async function receive(base) {
 	const source = JSON.parse(readFileSync(join(base, "source.json"), "utf8"));
 	assert.deepEqual(Object.keys(source).sort(), ["path", "reference"]);
@@ -269,6 +380,7 @@ async function run(base) {
 		() => "Read the first page.",
 	);
 	const snapshot = value(first.results[0]);
+	await history(base, snapshot.source);
 	writeFileSync(join(base, "source.json"), JSON.stringify(snapshot.source));
 	execFileSync(process.execPath, [process.argv[1], "receive", base], {
 		stdio: "inherit",

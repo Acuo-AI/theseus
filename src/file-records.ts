@@ -10,6 +10,7 @@ import {
 	type FileTarget,
 } from "./file-paths.ts";
 import type { ToolResult } from "./index.js";
+import { ordered } from "./tool-settings.ts";
 import type { ToolRequest } from "./tools.js";
 
 type FileResult = {
@@ -103,7 +104,7 @@ export function fileRecords(
 					call.name,
 					Object.keys(call.arguments)
 						.sort()
-						.map((key) => [key, call.arguments[key]]),
+						.map((key) => [key, ordered(call.arguments[key])]),
 					...(scope ? [scope.access] : []),
 				]),
 			),

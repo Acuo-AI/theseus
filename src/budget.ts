@@ -1,7 +1,3 @@
-import {
-	estimateContent,
-	ROLE_OVERHEAD,
-} from "@deepseek-ai/dsh-token-meter/estimate";
 import type { ModelMessage } from "./index.js";
 
 type SummarySource = {
@@ -14,16 +10,43 @@ export const background = "Earlier context only. Verify actions separately.\n";
 const instruction =
 	"Summarize facts, targets, decisions, corrections, denials and open tasks. No tools.";
 
+export const framing = 4;
+
+export function density(text: string) {
+	return Math.ceil(text.length / 4);
+}
+
 export function tokens(text: string) {
-	return ROLE_OVERHEAD + estimateContent([{ type: "text", text }]);
+	return framing * 2 + density(text);
 }
 
 export function size(messages: ModelMessage[]) {
-	return messages.reduce((n, m) => n + tokens(m.content), 0);
+	return messages.reduce(
+		(n, m) =>
+			n +
+			tokens(m.content) +
+			(m.calls?.length ? structure(m.calls) : 0) +
+			(m.callId ? structure(m.callId) : 0),
+		0,
+	);
 }
 
 export function structure(value: unknown) {
-	return estimateContent([{ type: "text", text: JSON.stringify(value) }]);
+	return framing + density(JSON.stringify(value));
+}
+
+export function pressure(
+	contextTokens: number,
+	outputTokens: number,
+	reserved = outputTokens,
+) {
+	const available = contextTokens - outputTokens;
+	return Math.floor(
+		Math.min(
+			contextTokens * 0.8,
+			contextTokens - reserved - Math.min(65536, Math.floor(available / 4)),
+		),
+	);
 }
 
 export async function summarize(
@@ -88,25 +111,23 @@ export function planHistory(
 	messages: ModelMessage[],
 	limit: number,
 	source: SummarySource,
+	evidence: readonly number[] = [],
 ) {
 	const latest = messages.slice(-2);
+	const latestSize = size(latest) + (evidence[messages.length - 1] ?? 0);
 	const reserved =
 		messages.length > 2 &&
 		latest[0].role === "user" &&
 		isReply(latest[1]) &&
-		size(latest) + tokens(background) + source.outputTokens <= limit;
+		latestSize + tokens(background) + source.outputTokens <= limit;
 	const last = messages.findLast((message) => message.role === "user");
-	const protectedSize = reserved
-		? size(latest)
-		: last
-			? tokens(last.content)
-			: 0;
+	const protectedSize = reserved ? latestSize : last ? tokens(last.content) : 0;
 	async function compact(signal: AbortSignal, current?: () => boolean) {
 		const earlier = reserved ? messages.slice(0, -2) : messages;
 		const summary = await summarize(earlier, source, signal, current);
 		if (!summary) return;
 		let remaining = limit - tokens(summary.content);
-		if (remaining < 0 || (reserved && size(latest) > remaining)) return;
+		if (remaining < 0 || (reserved && latestSize > remaining)) return;
 		const kept: ModelMessage[] = [];
 		let summaryIncluded = false;
 		for (let i = messages.length - 1; i >= 0; i--) {
@@ -116,7 +137,9 @@ export function planHistory(
 			if (cost > remaining) break;
 			remaining -= cost;
 			const reply = messages[i + 1];
-			const replyCost = isReply(reply) ? tokens(reply.content) : Infinity;
+			const replyCost = isReply(reply)
+				? tokens(reply.content) + (evidence[i + 1] ?? 0)
+				: Infinity;
 			if (replyCost <= remaining) {
 				kept.push(reply);
 				remaining -= replyCost;
@@ -137,7 +160,8 @@ export async function fitHistory(
 	limit: number,
 	source: SummarySource,
 	signal: AbortSignal,
+	evidence?: readonly number[],
 ) {
 	if (!messages.length || limit <= tokens(background)) return;
-	return planHistory(messages, limit, source).compact(signal);
+	return planHistory(messages, limit, source, evidence).compact(signal);
 }

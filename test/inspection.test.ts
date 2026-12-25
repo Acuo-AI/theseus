@@ -167,6 +167,7 @@ test("a failure, a new attempt, a summary and a correction preserve usage withou
 		reportUsage({
 			inputTokens: 5,
 			cachedTokens: 2,
+			cacheWriteTokens: 3,
 			outputTokens: 3,
 			reasoningTokens: 1,
 			cost: 0.2,
@@ -200,6 +201,7 @@ test("a failure, a new attempt, a summary and a correction preserve usage withou
 	assert.match(total, /50 tokens/);
 	assert.match(total, /Cost 0\.7 .*partial/i);
 	assert.match(total, /4 cached.*partial/i);
+	assert.match(total, /6 written to cache.*partial/i);
 	assert.match(total, /2 reasoning.*partial/i);
 });
 
