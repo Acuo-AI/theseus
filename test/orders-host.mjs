@@ -116,6 +116,32 @@ for (const decision of [
 	}
 }
 
+for (const when of ["before approval", "during approval", "after approval"]) {
+	let denied = when === "before approval";
+	let approvals = 0;
+	const host = createHost({
+		holdAccess: (request) =>
+			denied && request?.call.arguments.order === 218 ? "denied" : "ask",
+		approve() {
+			approvals++;
+			if (when === "during approval") denied = true;
+			return true;
+		},
+	});
+	const { commit } = host.journal;
+	host.journal.commit = (next, previous) => {
+		if (when === "after approval" && next.entries[0].kind === "started")
+			denied = true;
+		return commit(next, previous);
+	};
+	const result = await runHost(host, hold);
+	assert.equal(result.kind, "candidate");
+	assert.equal(approvals, Number(when !== "before approval"));
+	assert.equal(host.orders.attempts, 0);
+	assert.equal(host.orders.changes, 0);
+	assert.equal(host.store.load(hold.runId).results[0].outcome.kind, "denied");
+}
+
 async function restart(factory, orders, model) {
 	const { runId, revision } = orders.store.load(hold.runId);
 	const pause = await runHost(await factory({ approve: permit, orders }), {

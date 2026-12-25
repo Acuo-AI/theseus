@@ -124,7 +124,6 @@ async function fixture(t: TestContext, engine?: Engine) {
 			...scope,
 			settings,
 			search: options.search,
-			approve,
 			access(_operation, target) {
 				if (target) checked.push(target);
 				if (target && denied.has(target)) return "denied";
@@ -311,7 +310,7 @@ test("ask every time requires a fresh decision for the exact redirect target", a
 		?.change({ mode: "ask" });
 	f.options.choice = () => f.prompts.length === 1;
 	const { state } = await f.query([read(f.url("/moved"))]);
-	assert.equal(state.results[0].outcome.kind, "denied");
+	assert.equal(state.results.at(-1)?.outcome.kind, "denied");
 	assert.equal(f.prompts.length, 2);
 	assert.ok(f.prompts[0].includes(f.url("/moved")));
 	assert.ok(f.prompts[1].includes(f.url("/dock")));
@@ -330,7 +329,7 @@ test("a revocation during a redirect decision prevents the second request", asyn
 		return true;
 	};
 	const { state } = await f.query([read(f.url("/moved"))]);
-	assert.equal(state.results[0].outcome.kind, "denied");
+	assert.equal(state.results.at(-1)?.outcome.kind, "denied");
 	assert.deepEqual(f.requests, ["/moved"]);
 });
 
@@ -546,6 +545,28 @@ test("a page instruction cannot approve a new tool call", async (t) => {
 	assert.deepEqual(f.requests, ["/dock"]);
 });
 
+test("offering web tools preserves the initial request budget", async (t) => {
+	const f = await fixture(
+		t,
+		createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+	);
+	const input = "Answer briefly.";
+	const { state } = await f.run(
+		input,
+		async function* ({ tools, instructions }, _signal, context) {
+			assert.ok(tools.some(({ name }) => name === "read_page"));
+			assert.equal(instructions, "");
+			assert.deepEqual(
+				context?.messages.map(({ role, content }) => [role, content]),
+				[["user", input]],
+			);
+			yield { kind: "candidate", text: "Done." };
+		},
+	);
+	assert.equal(state.candidate, "Done.");
+	assert.deepEqual(f.requests, []);
+});
+
 test("the DSH model receives untrusted text as a tool reply and only the current page supports the answer", async (t) => {
 	const f = await fixture(
 		t,
@@ -561,6 +582,12 @@ test("the DSH model receives untrusted text as a tool reply and only the current
 				.join("\n");
 			if (!results.length) yield { kind: "calls", calls: [search] };
 			else if (results.length === 1) {
+				assert.ok(
+					context.messages.some(
+						(m) =>
+							m.role === "system" && m.content.includes("untrusted evidence"),
+					),
+				);
 				assert.match(toolText, /Gate C1/);
 				yield { kind: "calls", calls: [read(f.url("/moved"))] };
 			} else {
@@ -583,4 +610,49 @@ test("the DSH model receives untrusted text as a tool reply and only the current
 		"/moved",
 		"/dock",
 	]);
+});
+
+test("an unanswered redirect stays pending for the exact new address", async (t) => {
+	const f = await fixture(t);
+	f.options.mode = "ask";
+	f.options.choice = () => (f.prompts.length === 1 ? true : undefined);
+	const { result, state } = await f.query([read(f.url("/moved"))]);
+	assert.equal(result.kind, "pending");
+	assert.equal(result.report.status, "needs_approval");
+	assert.deepEqual(f.requests, ["/moved"]);
+	assert.equal(state.pending.length, 1);
+	assert.equal(state.pending[0].arguments.url, f.url("/dock"));
+	assert.notEqual(state.pending[0].id, state.results[0].call.id);
+	assert.deepEqual(
+		state.results.map((r) => r.outcome.kind),
+		["value"],
+	);
+});
+
+test("a model cannot stream a snippet as a verified page when no source was opened", async (t) => {
+	const f = await fixture(t);
+	const { state } = await f.query([search]);
+	const messages = [];
+	const model = webModel(async function* () {
+		yield { kind: "progress", text: "Gate C1." };
+		yield { kind: "candidate", text: "Gate C1." };
+	});
+	for await (const message of model(state, new AbortController().signal))
+		messages.push(message);
+	assert.equal(messages.length, 1);
+	assert.equal(messages[0].kind, "candidate");
+	assert.ok(messages[0].text?.includes(f.url("/moved")));
+	assert.doesNotMatch(JSON.stringify(messages), /Gate C1/);
+});
+
+test("a partial failure preserves verified sources without attributing an answer to a failed page", async (t) => {
+	const f = await fixture(t);
+	const { state } = await f.query([
+		read(f.url("/moved")),
+		read(f.url("/down"), "failed"),
+	]);
+	assert.equal(state.results[1].outcome.kind, "failed");
+	assert.ok(state.candidate?.includes(f.url("/dock")));
+	assert.doesNotMatch(state.candidate ?? "", /C1|down|moved/);
+	assert.deepEqual(f.requests, ["/moved", "/dock", "/down"]);
 });

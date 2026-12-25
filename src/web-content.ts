@@ -4,8 +4,6 @@ import { z } from "zod";
 
 export const webErrors = {
 	denied: "Permission to open this destination was denied.",
-	approval:
-		"Following the redirect needs approval. Continue in an interactive session.",
 	address: "Check the address and try an HTTP or HTTPS page.",
 	connection: "Check your search connection and enable JSON results.",
 	search:

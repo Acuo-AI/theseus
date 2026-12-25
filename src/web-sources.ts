@@ -1,4 +1,5 @@
-import type { Model, ModelContext, ToolResult } from "./index.js";
+import type { Engine, Model, ModelContext, ToolResult } from "./index.js";
+import { redirect } from "./web-records.ts";
 import {
 	webErrors,
 	type pageContent,
@@ -38,28 +39,71 @@ function source(result: ToolResult) {
 		return value as Search;
 }
 
-function evidence(results: ToolResult[]) {
+function pageUrls(results: ToolResult[]) {
 	const pages = new Set<string>();
+	for (const result of results) {
+		const page = source(result);
+		if (page?.kind === "page") pages.add(page.url);
+	}
+	return pages;
+}
+
+const link = /https?:\/\/[^\s<>"`]+/gu;
+const bare = (url: string) => url.replace(/[.,!?)\]]+$/, "");
+
+export function withoutPageLinks(text: string, results: ToolResult[]) {
+	const pages = pageUrls(results);
+	if (!pages.size) return text;
+	return text.replace(link, (url) => {
+		if (pages.has(url)) return "";
+		const address = bare(url);
+		return pages.has(address) ? url.slice(address.length) : url;
+	});
+}
+
+export function webLimitation(
+	results: ToolResult[],
+	status: "failed" | "denied",
+) {
+	const failure = results.find(
+		(result) => result.outcome.kind === status && webDiagnostic(result),
+	);
+	if (!failure) return;
+	const pages = pageUrls(results);
+	const message = webDiagnostic(failure);
+	if (!pages.size) return message;
+	return [message, "", "Pages I could read", ...pages].join("\n");
+}
+
+function evidence(results: ToolResult[], active: ToolResult[]) {
+	const pages = pageUrls(results);
 	const opened = new Set<string>();
 	const resource = (url: string) => (URL.parse(url)?.href ?? url).split("#")[0];
 	const links = new Set<string>();
-	const snippets = new Map<string, Search>();
+	const snippets = new Map<
+		string,
+		Search | { kind: "redirect"; url: string }
+	>();
 	for (const result of results) {
 		const value = source(result);
 		if (result.call.name === "read_page")
 			opened.add(resource(String(result.call.arguments.url)));
-		if (value?.kind === "page") {
-			pages.add(value.url);
-			opened.add(resource(value.url));
-		}
+		if (value?.kind === "page") opened.add(resource(value.url));
+		if (value?.kind === "search")
+			for (const hit of value.results) links.add(hit.url);
 	}
-	const visible = results.map((result) => {
+	const visible = active.map((result) => {
+		const next = redirect(result);
+		if (next) {
+			const value = { kind: "redirect" as const, url: next.url };
+			snippets.set(result.call.id, value);
+			return { ...result, outcome: { kind: "value" as const, value } };
+		}
 		const value = source(result);
 		if (value?.kind !== "search") return result;
 		const search: Search = {
 			kind: "search",
 			results: value.results.map((hit) => {
-				links.add(hit.url);
 				if (!opened.has(resource(hit.url))) return hit;
 				return { ...hit, snippet: "" };
 			}),
@@ -76,6 +120,7 @@ function evidence(results: ToolResult[]) {
 				snippets.get(message.callId);
 			return search ? { ...message, content: JSON.stringify(search) } : message;
 		});
+		if (context.purpose === "compaction") return { ...context, messages };
 		const first = messages[0];
 		if (first?.role === "system")
 			messages[0] = { ...first, content: `${first.content}\n${instructions}` };
@@ -83,7 +128,8 @@ function evidence(results: ToolResult[]) {
 		return { ...context, messages };
 	}
 	function cite(draft: string) {
-		const limitation = results.map(webDiagnostic).find(Boolean);
+		const limitation =
+			webLimitation(results, "denied") ?? webLimitation(results, "failed");
 		if (limitation) return limitation;
 		if (!pages.size) {
 			if (!snippets.size) return draft;
@@ -93,27 +139,55 @@ function evidence(results: ToolResult[]) {
 				...links,
 			].join("\n");
 		}
-		const cited = new Set(draft.match(/https?:\/\/[^\s<>"`]+/gu));
-		for (const url of cited) cited.add(url.replace(/[.,!?)\]]+$/, ""));
+		const cited = new Set(draft.match(link));
+		for (const url of cited) cited.add(bare(url));
 		const missing = [...pages].filter((url) => !cited.has(url));
 		return missing.length
 			? `${draft.trimEnd()}\n\n${missing.join("\n")}`
 			: draft;
 	}
-	return { visible, contextFor, cite };
+	return {
+		visible,
+		contextFor,
+		cite,
+		waitingForPage: !pages.size && snippets.size > 0,
+	};
 }
 
-export function webModel(model: Model): Model {
+export function webEngine(engine: Engine): Engine {
+	const run: Engine = (turn, model, signal, session) =>
+		engine(turn, webModel(model, turn.results), signal, session);
+	run.validate = engine.validate;
+	return run;
+}
+
+export function webModel(model: Model, accepted?: ToolResult[]): Model {
 	return async function* (turn, signal, context) {
+		const results = accepted ?? turn.results;
 		if (
-			!turn.tools.some(
-				({ name }) => name === "read_page" || name === "search_web",
+			!results.some(
+				({ call }) => call.name === "read_page" || call.name === "search_web",
 			)
 		) {
 			yield* model(turn, signal, context);
 			return;
 		}
-		const { visible, contextFor, cite } = evidence(turn.results);
+		if (context?.purpose !== "compaction") {
+			const completed = new Set(results.map(({ call }) => call.id));
+			const calls = results.flatMap((result) => {
+				const next = redirect(result);
+				return next && !completed.has(next.call.id) ? [next.call] : [];
+			});
+			if (calls.length) {
+				signal.throwIfAborted();
+				yield { kind: "calls", calls };
+				return;
+			}
+		}
+		const { visible, contextFor, cite, waitingForPage } = evidence(
+			results,
+			turn.results,
+		);
 		const request = {
 			...turn,
 			instructions: [turn.instructions, instructions]
@@ -123,6 +197,7 @@ export function webModel(model: Model): Model {
 		};
 		for await (const reply of model(request, signal, contextFor(context))) {
 			signal.throwIfAborted();
+			if (waitingForPage && reply.kind === "progress") continue;
 			if (
 				reply.kind === "candidate" &&
 				!reply.truncated &&

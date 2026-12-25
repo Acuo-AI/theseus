@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Tool, ToolResult } from "./index.js";
-import type { ApproveTool, ManagedTool } from "./permissions.js";
+import type { ManagedTool } from "./permissions.js";
 import type { SessionScope } from "./sessions.js";
-import type { ToolSettings } from "./tool-settings.js";
+import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
 import type { ToolRequest } from "./tools.js";
 import {
 	address,
@@ -10,7 +12,7 @@ import {
 	WebError,
 	webErrors,
 } from "./web-content.ts";
-import { webRecords } from "./web-records.ts";
+import { webRecords, type Redirect } from "./web-records.ts";
 
 export type SearchConnection = {
 	url: string;
@@ -44,7 +46,6 @@ export type WebOperation = keyof typeof operations;
 type Access = ReturnType<ManagedTool["access"]>;
 type Options = SessionScope & {
 	settings: ToolSettings;
-	approve?: ApproveTool;
 	access?(operation: WebOperation, target?: string): Access;
 	search?: SearchConnection;
 };
@@ -56,11 +57,64 @@ function definition(name: WebOperation): Tool {
 		description,
 		schema: {
 			type: "object",
-			properties: { [argument]: { type: "string", pattern: "\\S" } },
+			properties: {
+				[argument]: {
+					title: name === "read_page" ? "Address" : "Search",
+					type: "string",
+					pattern: "\\S",
+				},
+			},
 			required: [argument],
 			additionalProperties: false,
 		},
 	};
+}
+
+export function webTitle(tool: Tool) {
+	if (!Object.hasOwn(operations, tool.name)) return;
+	const name = tool.name as WebOperation;
+	if (isDeepStrictEqual(tool, definition(name))) return operations[name].title;
+}
+
+export function webSettings(
+	settings: ToolSettings,
+	scope: SessionScope,
+	search?: SearchConnection,
+): ToolSettings {
+	if (!search) return settings;
+	const provider = createToolSettings({
+		...scope,
+		host: search.url,
+		askInitially: () => true,
+	});
+	const owner = (name: string) => (name === "search_web" ? provider : settings);
+	return {
+		...settings,
+		read: (name) => owner(name).read(name),
+		change: (name, saved, patch) => owner(name).change(name, saved, patch),
+	};
+}
+
+export function standaloneWeb(
+	settings: ToolSettings,
+	scope: SessionScope,
+	search?: SearchConnection,
+) {
+	return webTools({
+		...scope,
+		settings,
+		search,
+		access(name, target) {
+			if (
+				name === "search_web" &&
+				target &&
+				search &&
+				URL.parse(target)?.origin !== URL.parse(search.url)?.origin
+			)
+				return "ask";
+			return "allowed";
+		},
+	});
 }
 
 function quote(value: string) {
@@ -119,26 +173,33 @@ function destinationUrl(url: URL) {
 
 async function load(
 	initial: URL | WebError,
+	previous: Redirect | undefined,
 	service: SearchConnection | undefined,
 	signal: AbortSignal,
 	check: () => void,
-	follow: (from: URL, to: URL) => Promise<void>,
+	recheck: () => Promise<boolean>,
+	follow: (to: URL, visited: Set<string>) => Redirect | undefined,
 ) {
 	if (initial instanceof WebError) throw initial;
 	const transport = service?.request ?? fetch;
 	const key = service?.key?.();
-	const seen = new Set<string>();
+	const seen = new Set(previous?.visited);
 	let target = initial;
 	for (;;) {
 		const resource = destinationUrl(target);
 		if (seen.has(resource)) throw new WebError("redirect");
 		seen.add(resource);
 		const options: RequestInit = {
-			headers: headers(target, target === initial ? key : undefined, !!service),
+			headers: headers(
+				target,
+				!previous && target === initial ? key : undefined,
+				!!service,
+			),
 			redirect: "manual",
 			credentials: "omit",
 			signal,
 		};
+		if (!(await recheck())) throw new WebError("denied");
 		check();
 		const reply = await transport(resource, options);
 		let next: URL;
@@ -150,7 +211,9 @@ async function load(
 				const value = service
 					? searchResults(await reply.json())
 					: await pageContent(reply, target);
-				if (key) protect(JSON.stringify(value), key);
+				if (key && value.kind === "search")
+					for (const hit of value.results)
+						for (const field of Object.values(hit)) protect(field, key);
 				check();
 				return value;
 			}
@@ -162,14 +225,15 @@ async function load(
 		} finally {
 			if (!reply.bodyUsed) await reply.body?.cancel().catch(() => {});
 		}
-		await follow(target, next);
+		if (seen.has(destinationUrl(next))) throw new WebError("redirect");
+		const pending = follow(next, seen);
+		if (pending) return pending;
 		target = next;
 	}
 }
 
 export function webTools({
 	settings,
-	approve,
 	access = () => "ask",
 	search,
 	...scope
@@ -178,14 +242,25 @@ export function webTools({
 
 	function managed(name: WebOperation): ManagedTool {
 		const service = name === "search_web" && search ? { ...search } : undefined;
-		const targets = new WeakMap<ToolRequest, URL | WebError>();
+		const targets = new WeakMap<
+			ToolRequest,
+			{ target: URL | WebError; previous?: Redirect }
+		>();
 		function selected(request: ToolRequest) {
 			let result = targets.get(request);
 			if (!result) {
+				const previous = records.previous(request);
 				try {
-					result = destination(request, service);
+					result = {
+						target: previous
+							? address(previous.url)
+							: destination(request, service),
+						previous,
+					};
 				} catch (error) {
-					result = error instanceof WebError ? error : new WebError("address");
+					result = {
+						target: error instanceof WebError ? error : new WebError("address"),
+					};
 				}
 				targets.set(request, result);
 			}
@@ -195,15 +270,19 @@ export function webTools({
 			title: operations[name].title,
 			access(request) {
 				if (!request) return access(name);
-				const target = selected(request);
+				const { target, previous } = selected(request);
+				if (previous?.visited.some((url) => access(name, url) === "denied"))
+					return "denied";
 				return access(
 					name,
 					target instanceof URL ? destinationUrl(target) : undefined,
 				);
 			},
 			describe(request) {
-				const target = selected(request);
+				const { target, previous } = selected(request);
 				if (target instanceof WebError) return target.message;
+				if (previous)
+					return `Follow the redirect from ${quote(previous.visited.at(-1) ?? "")} to ${quote(target.href)}?`;
 				if (service)
 					return `Search ${target.origin}${target.pathname} for ${quote(String(request.call.arguments.query))}?`;
 				return `Open ${quote(target.href)}?`;
@@ -211,7 +290,8 @@ export function webTools({
 			handler: {
 				tool: definition(name),
 				authorize: (_request, signal) => signal,
-				async execute(request, { signal, permitted }) {
+				async execute(request, { signal, permitted, recheck }) {
+					const { target, previous } = selected(request);
 					const redirects = new Map<string, Access>();
 					function check() {
 						signal.throwIfAborted();
@@ -219,7 +299,7 @@ export function webTools({
 						for (const [url, decision] of redirects)
 							if (access(name, url) !== decision) throw new WebError("denied");
 					}
-					async function follow(from: URL, to: URL) {
+					function follow(to: URL, visited: Set<string>): Redirect | undefined {
 						check();
 						const mode = settings.read(name).mode;
 						const url = destinationUrl(to);
@@ -231,17 +311,24 @@ export function webTools({
 							throw new WebError("denied");
 						redirects.set(url, decision);
 						if (mode === "ask" || decision === "ask") {
-							const question = `Follow the redirect from ${quote(from.href)} to ${quote(to.href)}?`;
-							const choice = await approve?.(request, signal, question);
-							check();
-							if (choice === false) throw new WebError("denied");
-							if (choice !== true) throw new WebError("approval");
+							return {
+								kind: "redirect",
+								url: to.href,
+								visited: [...visited],
+								call: {
+									id: randomUUID(),
+									name,
+									arguments: service
+										? request.call.arguments
+										: { url: to.href },
+								},
+							};
 						}
 					}
 					let outcome: ToolResult["outcome"];
 					try {
 						const value = await interruptible(signal, () =>
-							load(selected(request), service, signal, check, follow),
+							load(target, previous, service, signal, check, recheck, follow),
 						);
 						check();
 						outcome = { kind: "value", value };
