@@ -92,6 +92,13 @@ jobs:
         with:
           node-version: 24.20.0
           package-manager-cache: false
+      - name: Cache locked dependencies for all three consumers with the selected npm
+        working-directory: ${{ runner.temp }}/standalone
+        shell: bash
+        run: |
+          npm --prefix ./previous ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
+          npm --prefix ./second ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
+          npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
       - name: Compare the installed engines and verify rollback offline
         working-directory: ${{ runner.temp }}/standalone
         shell: bash
