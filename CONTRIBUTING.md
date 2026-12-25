@@ -152,6 +152,10 @@ Check the independent notebook history as well as the model's answer. Iris and M
 
 ### Assignment changes
 
+The [installed checklist comparison](test/checklist.mjs) restarts both placements on disposable copies of the same notebook task. Compare the open steps before and after an unchanged read. Lose the reply to the first write, correct the second step and change its dependencies. Check the actual lines, grants and receipts after compaction. The summary claims the task is finished while Fern is still missing. Denying a grant or withdrawing a read must leave the dependent step open.
+
+Compare the model inputs with just the checklist messages grouped separately. Both placements must contain the same instructions and evidence, including after restart. The fixture reports completion separately from calls, consecutive matching messages and elapsed milliseconds. It estimates input and output tokens as one per four UTF-16 code units of serialized fixture data, rounded up per request and reply. These are local measurements without a provider or cache.
+
 Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and the Theseus engine, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
 
 Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.

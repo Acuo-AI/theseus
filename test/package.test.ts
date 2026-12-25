@@ -120,6 +120,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/attachments.js",
 		".build/budget.js",
 		".build/check-connections.js",
+		".build/checklist.d.ts",
+		".build/checklist.js",
 		".build/cli.js",
 		".build/client.js",
 		".build/command-client.js",
@@ -259,7 +261,11 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		originalLock,
 	);
 	const installed = join(consumer, "node_modules", source.name);
-	for (const history of ["stable-history.mjs", "retained-evidence.mjs"]) {
+	for (const history of [
+		"stable-history.mjs",
+		"retained-evidence.mjs",
+		"checklist.mjs",
+	]) {
 		copyFileSync(join("test", history), join(consumer, history));
 		execFileSync(process.execPath, [history], {
 			cwd: consumer,

@@ -5,6 +5,20 @@ import {
 } from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
+	reviseChecklist,
+	validateChecklist,
+	workingChecklist,
+	type Checklist,
+	type ChecklistItem,
+	type ChecklistOptions,
+} from "./checklist.ts";
+export type {
+	Checklist,
+	ChecklistItem,
+	ChecklistOptions,
+	ChecklistStep,
+} from "./checklist.ts";
+import {
 	createHarness,
 	protocolVersion,
 	type Adapters,
@@ -34,6 +48,7 @@ export type AssignmentState = {
 	revision: number;
 	current: RunState;
 	previous: RunState[];
+	checklist?: Checklist;
 	unresolved?: ToolRequest;
 	deferred?: ToolRequest[];
 	proposal?: {
@@ -52,8 +67,13 @@ export interface AssignmentStore {
 export interface AssignmentOptions extends Omit<Adapters, "model" | "store"> {
 	assignmentId: string;
 	store: AssignmentStore;
+	checklist?: ChecklistOptions;
 	model(
-		turn: Turn & { assignmentId: string; evidence: ToolResult[] },
+		turn: Turn & {
+			assignmentId: string;
+			evidence: ToolResult[];
+			checklist?: ChecklistItem[];
+		},
 		signal: AbortSignal,
 		context?: ModelContext,
 	): ReturnType<Model>;
@@ -109,6 +129,7 @@ function proposalEvidence(record: AssignmentState) {
 }
 
 function checkRecord(record: AssignmentState, id: string) {
+	if (record.checklist !== undefined) validateChecklist(record.checklist);
 	if (
 		record.assignmentId !== id ||
 		!Number.isSafeInteger(record.revision) ||
@@ -218,10 +239,13 @@ function assignmentEngine(
 	local: AbortSignal,
 	restored: number,
 	mayShowResult?: (definition: Tool) => boolean,
+	additionalInput?: () => readonly string[] | undefined,
 ) {
 	if (!engine) return;
 	const continued: Engine = (turn, model, signal, session) => {
 		const combined = AbortSignal.any([signal, local]);
+		const input = additionalInput?.();
+		if (session && input?.length) session.additionalInput = input;
 		if (!restored) return engine(turn, model, combined, session);
 		const prior = turn.results.slice(0, restored);
 		return engine(
@@ -242,8 +266,15 @@ function assignmentEngine(
 }
 
 export function createAssignment(options: AssignmentOptions) {
-	const { assignmentId, store, model, recovery, applies, ...adapters } =
-		options;
+	const {
+		assignmentId,
+		store,
+		model,
+		recovery,
+		applies,
+		checklist: planning,
+		...adapters
+	} = options;
 	if (!assignmentId.trim()) throw new Error("Provide an assignment ID");
 	let active = {
 		revision: 0,
@@ -767,12 +798,13 @@ export function createAssignment(options: AssignmentOptions) {
 				return { evidence, request };
 			}
 			const attempts = [...saved.previous];
-			if (saved.previous.length || saved.restored)
+			if (saved.previous.length || saved.restored || saved.checklist)
 				attempts.push({
 					...saved.current,
-					results: saved.previous.length
-						? saved.current.results
-						: restoredResults(saved),
+					results:
+						saved.previous.length || saved.checklist
+							? saved.current.results
+							: restoredResults(saved),
 					pending: [],
 				});
 			for (const previous of attempts) {
@@ -855,7 +887,19 @@ export function createAssignment(options: AssignmentOptions) {
 								item.kind === "confirmed" && isDeepStrictEqual(item.call, call),
 						),
 				),
-			collect,
+			async collect(retry?: ToolRequest) {
+				const checked = await collect(retry);
+				const allowed = recovery?.mayShowResult;
+				if (!saved.checklist || !allowed) return checked;
+				const evidence = checked.evidence.filter(
+					({ call, outcome }) =>
+						outcome.kind !== "value" ||
+						saved.current.tools.some(
+							(tool) => tool.name === call.name && allowed(tool),
+						),
+				);
+				return { ...checked, evidence };
+			},
 			reconcile,
 			check: (request: ToolRequest) => checkRequested(request, false),
 			retry: (request: ToolRequest) => checkRequested(request, true),
@@ -877,7 +921,7 @@ export function createAssignment(options: AssignmentOptions) {
 	async function validProposal(saved: AssignmentState) {
 		const state = saved.current;
 		const journal =
-			saved.previous.length &&
+			(saved.previous.length || saved.checklist) &&
 			state.pending.length &&
 			state.status !== "cancelled" &&
 			recovery?.journal;
@@ -965,6 +1009,7 @@ export function createAssignment(options: AssignmentOptions) {
 			revision: saved.revision + 1,
 			current: next,
 			previous: saved.previous,
+			...(saved.checklist ? { checklist: saved.checklist } : {}),
 			...(reviewDelivery ? { reviewDelivery: true } : {}),
 			...(saved.restored ? { restored: saved.restored } : {}),
 		};
@@ -1103,9 +1148,14 @@ export function createAssignment(options: AssignmentOptions) {
 			};
 		} else action = command;
 		const { runId } = action;
+		const checklist =
+			command.kind === "start" || command.kind === "correct"
+				? reviseChecklist(original?.checklist, command.input, planning)
+				: original?.checklist;
 		let prefix =
 			original?.current.runId === runId ? restoredResults(original) : [];
 		let evidence: ToolResult[] = [];
+		let plan: ReturnType<typeof workingChecklist> | undefined;
 		const previousEvidence = () =>
 			evidence.filter((item) => item.runId !== runId);
 		const retained = () => evidence.filter((item) => item.runId === runId);
@@ -1120,7 +1170,9 @@ export function createAssignment(options: AssignmentOptions) {
 		];
 		let rebuild = false;
 		if (
-			(original?.previous.length || original?.restored) &&
+			(original?.previous.length ||
+				original?.restored ||
+				original?.checklist) &&
 			(action.kind === "resume" || action.kind === "results")
 		) {
 			const { current } = original;
@@ -1195,6 +1247,7 @@ export function createAssignment(options: AssignmentOptions) {
 						controller.signal,
 						visible.length,
 						recovery?.mayShowResult,
+						() => plan?.input,
 					),
 			answers: checkedAnswers,
 			store: {
@@ -1242,6 +1295,12 @@ export function createAssignment(options: AssignmentOptions) {
 						await replaceUnused(saved);
 					} else if (saved) return false;
 					const history = saved?.previous ?? [];
+					if (
+						plan &&
+						next.status === "answered" &&
+						next.candidate !== undefined
+					)
+						next.candidate = plan.answer(next.candidate, planning?.claims);
 					let proposal: AssignmentState["proposal"];
 					if (
 						previous &&
@@ -1263,6 +1322,7 @@ export function createAssignment(options: AssignmentOptions) {
 						assignmentId,
 						revision: revision + 1,
 						current: next,
+						...(checklist ? { checklist } : {}),
 						...(reviewDelivery &&
 						(next.status === "running" || next.status === "suspended")
 							? { reviewDelivery: true }
@@ -1292,31 +1352,47 @@ export function createAssignment(options: AssignmentOptions) {
 				},
 			},
 			async *model(turn, signal, context) {
-				const live = await current(turn.runId);
+				const live = await load();
 				if (
-					live?.revision !== modelRevision ||
+					live?.current.runId !== turn.runId ||
+					live.current.revision !== modelRevision ||
 					controller.signal.aborted ||
-					signal.aborted
+					signal.aborted ||
+					(plan && (interrupted || (await changed(live))))
 				)
 					return;
-				yield* model(
+				const projection = context?.purpose === "compaction" ? undefined : plan;
+				const prepared = withEvidence(
+					context,
+					previousEvidence(),
+					turn.tools,
+					recovery?.mayShowResult,
+				);
+				const replies = model(
 					{
 						...turn,
 						assignmentId,
 						evidence: structuredClone(previousEvidence()),
+						...(projection
+							? { checklist: structuredClone(projection.items) }
+							: {}),
 					},
 					AbortSignal.any([signal, controller.signal]),
-					withEvidence(
-						context,
-						previousEvidence(),
-						turn.tools,
-						recovery?.mayShowResult,
-					),
+					projection?.present(prepared) ?? prepared,
 				);
+				for await (const reply of replies)
+					yield projection?.propose(reply) ?? reply;
 			},
 		});
+		async function* advance() {
+			try {
+				yield* worker.run(action);
+			} catch (error) {
+				if (!interrupted) throw error;
+			}
+		}
 		try {
-			for await (const event of worker.run(action)) {
+			for await (const event of advance()) {
 				const saved = await load();
 				if (
 					saved?.current.runId !== runId ||
@@ -1346,10 +1422,16 @@ export function createAssignment(options: AssignmentOptions) {
 				if (requested) await inspect.retry(requested);
 				if (requested && (await current(runId))?.revision !== modelRevision)
 					break;
-				yield { ...event, assignmentId };
+				yield event.kind === "candidate" && checklist
+					? {
+							...event,
+							text: saved.current.candidate ?? event.text,
+							assignmentId,
+						}
+					: { ...event, assignmentId };
 				if (
 					saved.current.status !== "running" ||
-					(!saved.previous.length && !saved.restored) ||
+					(!saved.previous.length && !saved.restored && !saved.checklist) ||
 					(await current(runId))?.revision !== modelRevision
 				)
 					continue;
@@ -1364,6 +1446,7 @@ export function createAssignment(options: AssignmentOptions) {
 					interrupted = saved;
 					break;
 				}
+				if (checklist) plan = workingChecklist(checklist, evidence, runId);
 			}
 			if (
 				interrupted &&

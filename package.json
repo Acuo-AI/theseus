@@ -54,6 +54,8 @@
 		".build/assignments.js",
 		".build/attachments.js",
 		".build/budget.js",
+		".build/checklist.d.ts",
+		".build/checklist.js",
 		".build/cli.js",
 		".build/client.js",
 		".build/command-client.js",

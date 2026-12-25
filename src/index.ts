@@ -98,6 +98,7 @@ export interface Compaction {
 export interface EngineSession {
 	candidateAccess?: AbortSignal;
 	checkpoint?: Json;
+	additionalInput?: readonly string[];
 	originalTools?: Tool[];
 	save(checkpoint: Json): void;
 }

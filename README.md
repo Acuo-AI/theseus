@@ -471,6 +471,41 @@ If an interrupted worker releases a reservation before ever invoking the tool, a
 
 Plain `createHarness` runs still use protocol 1. Check [engine compatibility](#upgrade-an-existing-host) before switching builds. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
 
+### Keep a working checklist
+
+Pass `checklist` to `createAssignment` or `assignmentFactory` when the host knows which operations a request needs. Give each step a stable ID and name its prerequisites by ID. Put the instructions the model needs in the description. Keep private arguments and receipts out of it.
+
+```js
+const add = (text) => ({ name: "append", arguments: { text } });
+const first = { id: "first", description: "Add Iris", operation: add("Iris") };
+const checklist = {
+  steps(input, previous) {
+    if (input === "Use Fern for the second line.") {
+      return [previous[0], {
+        id: "second", description: "Add Fern", dependsOn: ["first"],
+        operation: add("Fern"),
+      }];
+    }
+    if (previous.length) return;
+    return [first, {
+      id: "second", description: "Add Moss", dependsOn: ["first"],
+      operation: add("Moss"),
+    }];
+  },
+};
+const notebook = createAssignment({ ...options, assignmentId: "notebook", checklist });
+```
+
+The host gets the new input and a copy of the current steps on `start` and `correct`. Return the full revised list, `[]` to clear it or `undefined` to leave it alone. Keep IDs for unchanged work. Remove obsolete steps and update any dependencies that pointed to them. Theseus checks the graph before saving the edit with the request. It drops superseded operations and waits for dependencies before handing off calls from the model.
+
+A step needs a verified receipt for the same tool name and arguments. For a read, set `expected: "value"` to require a verified observation instead. Keep returning true from `applies` for earlier results the plan still needs. Each turn rebuilds progress from the original results and recovery journal. A changed operation needs its own proof. A denied write stays open. A summary can't complete a step or authorize an action.
+
+The model adapter receives `turn.checklist` with the current steps and their status. With the Theseus engine, use `modelMessages(turn, context)` once. The default `placement: "temporary"` adds the plan and confirmations after the rest of the request. With `"recorded"`, the definition precedes the first call and each confirmation follows its verified batch. The two placements use the same text. Neither inserts a checklist into the transcript, engine checkpoint or summary requests.
+
+If work remains, Theseus reports confirmed and open steps. To keep a partial answer in the host's own words, implement `checklist.claims(text)`. Return the IDs the answer claims to have completed, an empty array for a known answer with no completion claims or `undefined` for an answer you can't interpret. An unsupported claim falls back to the verified list.
+
+On restart, restore the whole assignment, including `checklist`, with the same engine, journal and verifier. The session queue saves it with the run automatically. Resume pending calls through the assignment dispatcher so a lost reply can reuse the service receipt. Existing assignments without a checklist still work. Keep a copy of the assignment and receipts together before rollback. Finish interrupted checklist work with the build that saved it.
+
 ### Check an answer before saving it
 
 Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default loop and `createEngine`. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
