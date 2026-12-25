@@ -76,6 +76,7 @@ type JournalGuard = (
 	offset: number,
 	record?: RecoveryRecord,
 	releasing?: Release,
+	reconciling?: boolean,
 ) => Release | undefined;
 
 const journalGuards = Symbol.for("@acuo/theseus/journal-guards/v1");
@@ -358,7 +359,13 @@ export function recoverySession(
 			const snapshot = copy(saved);
 			if (!snapshot || !compatible(snapshot, state, matches))
 				return "unexpected";
-			const pendingRelease = guard?.(journal, offset, snapshot);
+			const pendingRelease = guard?.(
+				journal,
+				offset,
+				snapshot,
+				undefined,
+				reconcile,
+			);
 			record = snapshot;
 			if (
 				pendingRelease &&

@@ -74,6 +74,15 @@ const unversioned = [
 	{ read: true },
 	{ pause: true, attach: true, paired: true },
 	{ read: true, paired: true },
+	{ attach: true, queue: true },
+	{ attach: true, queue: true, restart: true },
+	{ attach: true, correct: true },
+	{ attach: true, correct: true, restart: true },
+	{ attach: true, correct: true, added: true },
+	{ attach: true, correct: true, added: true, restart: true },
+	{ read: true, correct: true },
+	{ attach: true, correct: true, paired: true },
+	{ read: true, correct: true, paired: true },
 ];
 const bus = "Train canceled\r\nBus 08:45\r\n";
 const changedBus = bus.replace("08:45", "09:20");
@@ -154,6 +163,48 @@ const batches = [
 		attach: true,
 		reply: "I updated both checklist.txt and 時刻 checklist.txt.",
 	},
+	{ second: "second.txt", interactive: true, conflict: true },
+	{ second: "second.txt", interactive: true },
+	{ second: firstPath, interactive: true },
+	{ second: filename, correct: true, reply: both },
+	{
+		second: filename,
+		correct: true,
+		single: true,
+		reply: both,
+		unsupported: true,
+	},
+	{
+		second: firstPath,
+		correct: true,
+		reply: "I changed the time in the attached file from 08:45 to 10:00.",
+	},
+	{
+		second: firstPath,
+		correct: true,
+		reply: "I updated the attached file. It now reads 09:20.",
+		unsupported: true,
+	},
+	{ second: filename, correct: true, repeat: true, reply: both },
+	{
+		second: firstPath,
+		split: true,
+		reply: "I changed the time in the attached file from 08:45 to 10:00.",
+	},
+	{
+		second: firstPath,
+		split: true,
+		reply: "I updated the attached file. It now reads 09:20.",
+		unsupported: true,
+	},
+	{ second: filename, split: true, reply: both },
+	{
+		second: filename,
+		split: true,
+		extra: true,
+		reply: "I updated all attached files.",
+		unsupported: true,
+	},
 ];
 const finalTime = updated.replace("09:20", "10:00");
 const reportedEdits = [
@@ -177,6 +228,9 @@ const reportedEdits = [
 	],
 	["checklist.txt", "I updated the attached checklist.txt.", true, true],
 	["checklist.txt", "I updated the attached file.", true, true],
+	["checklist.txt", "I updated the attached checklist.txt.", true, true, true],
+	["checklist.txt", "I updated the attached file.", true, true, true],
+	["other.txt", "I updated the attached file.", false, true, true],
 	[
 		"checklist.txt",
 		"I changed the train time in the attached file from 08:45 to 09:20.",
@@ -794,20 +848,32 @@ async function testFiles() {
 		request("read_file", { path: "binary" });
 		answer("Unsupported.");
 		assert.match((await headless(["Read binary."], 1)).message, /text file/i);
-		for (const { pause, attach, read, paired } of unversioned) {
+		for (const {
+			pause,
+			attach,
+			read,
+			paired,
+			queue,
+			correct,
+			restart,
+			added,
+		} of unversioned) {
 			for (const conflict of [true, false]) {
 				writeFileSync(plan, original);
 				const compete = () => {
 					if (conflict) writeFileSync(plan, bus);
 				};
 				if (read) request("read_file", { path: filename });
+				if (queue || correct)
+					request("create_file", { path: "unused.txt", content: "draft" });
 				if (paired)
 					calls.push({
 						name: "read_file",
 						batch: pairedCalls,
 						beforeReply: compete,
 					});
-				else request("edit_file", proposal, pause ? undefined : compete);
+				else if (!queue)
+					request("edit_file", proposal, pause ? undefined : compete);
 				let chat;
 				if (pause) {
 					const args = attach ? ["--attach", filename, edit] : [edit];
@@ -821,9 +887,31 @@ async function testFiles() {
 				} else {
 					chat = launch();
 					await chat.see(idle);
-					if (attach)
-						await chat.see(`Attached ${filename}`, `/attach "${filename}"\r`);
-					await chat.see(`Edit "${filename}"?`, `${edit}\r`);
+					const select = () =>
+						chat.see(`Attached ${filename}`, `/attach "${filename}"\r`);
+					if (attach && !queue && !added) await select();
+					if (queue || correct) {
+						await chat.see('Create "unused.txt"?', "Draft a schedule.\r");
+						await chat.see("> Decline");
+						if (queue) {
+							await select();
+							await chat.see("> Decline", `${edit}\x11`);
+							compete();
+							if (!restart) answer("No draft.");
+							request("edit_file", proposal);
+						}
+						if (restart) {
+							const prompt = queue
+								? "Enter to start the next request."
+								: "Enter to continue.";
+							await chat.see(prompt, queue ? "\x03" : "\x1b");
+							await chat.leave();
+							chat = launch("resume", preview().summary.id);
+							await chat.see(prompt);
+						}
+						if (added) await select();
+					}
+					await chat.see(`Edit "${filename}"?`, queue ? "\r" : `${edit}\r`);
 				}
 				await chat.see("> Decline");
 				const messages = requests.at(-1).messages;
@@ -834,7 +922,9 @@ async function testFiles() {
 				if (read)
 					assert.deepEqual(
 						JSON.parse(
-							messages.find((message) => message.role === "tool").content,
+							requests
+								.at(correct ? -2 : -1)
+								.messages.find((message) => message.role === "tool").content,
 						),
 						{
 							content: original,
@@ -849,6 +939,7 @@ async function testFiles() {
 				);
 				await chat.see(idle);
 				const screen = await chat.leave();
+				assert.ok(!existsSync(join(project, "unused.txt")));
 				assert.equal(screen.includes(reply), !conflict);
 				assert.doesNotMatch(screen, /Bus 08:45|Train canceled|Platform three/);
 				const { turn } = preview();
@@ -966,11 +1057,20 @@ async function testFiles() {
 			}
 			assert.deepEqual(readFileSync(checklist), Buffer.from(original));
 		}
-		for (const [path, reply, supported, attach] of reportedEdits) {
+		for (const [path, reply, supported, attach, correct] of reportedEdits) {
 			writeFileSync(join(project, path), original);
+			if (correct)
+				request("create_file", { path: "unused.txt", content: "draft" });
 			request("edit_file", { ...attempt, path });
 			let chat;
-			if (attach) {
+			if (correct) {
+				writeFileSync(checklist, original);
+				chat = launch();
+				await chat.see(idle);
+				await chat.see("Attached checklist.txt", "/attach checklist.txt\r");
+				await chat.see('Create "unused.txt"?', "Draft a schedule.\r");
+				await chat.see(`Edit "${path}"?`, `${edit}\r`);
+			} else if (attach) {
 				writeFileSync(checklist, original);
 				assert.equal(
 					(await headless(["--attach", "checklist.txt", edit], 4)).outcome,
@@ -1041,6 +1141,11 @@ async function testFiles() {
 		for (const {
 			second,
 			conflict,
+			interactive,
+			correct,
+			repeat,
+			split,
+			extra,
 			resumeAgain,
 			single,
 			attach,
@@ -1059,22 +1164,67 @@ async function testFiles() {
 						: { ...proposal, path: second },
 				},
 			];
-			calls.push({
-				name: "edit_file",
-				batch: single ? batch.slice(0, 1) : batch,
-			});
-			const args = !attach
-				? [edit]
-				: same
-					? ["--attach", firstPath, edit]
-					: ["--attach", firstPath, "--attach", second, edit];
-			assert.equal((await headless(args, 4)).outcome, "needs_approval");
-			if (conflict) writeFileSync(join(project, second), bus);
-			let chat = launch("resume", preview().summary.id);
-			await chat.see("Enter to continue.");
-			await chat.see(`Edit "${firstPath}"?`, "\r");
+			if (split) {
+				request("edit_file", batch[0].args);
+				request("create_file", { path: "unused.txt", content: "draft" });
+				request("edit_file", batch[1].args);
+			} else {
+				if (correct)
+					request("create_file", { path: "unused.txt", content: "draft" });
+				calls.push({
+					name: "edit_file",
+					batch: single ? batch.slice(0, 1) : batch,
+				});
+			}
+			let chat;
+			if (interactive || correct || split) {
+				chat = launch();
+				await chat.see(idle);
+				if (correct || split)
+					await chat.see(`Attached ${firstPath}`, `/attach "${firstPath}"\r`);
+				if (correct) {
+					await chat.see('Create "unused.txt"?', "Draft a schedule.\r");
+					if (!same) {
+						await chat.see(`Attached ${second}`, `/attach "${second}"\r`);
+						if (repeat)
+							await chat.see(
+								`Attached ${second}, ${firstPath}`,
+								`/attach "${firstPath}"\r`,
+							);
+					}
+				}
+				await chat.see(`Edit "${firstPath}"?`, `${edit}\r`);
+				if (conflict) writeFileSync(join(project, second), bus);
+			} else {
+				const args = !attach
+					? [edit]
+					: same
+						? ["--attach", firstPath, edit]
+						: ["--attach", firstPath, "--attach", second, edit];
+				assert.equal((await headless(args, 4)).outcome, "needs_approval");
+				if (conflict) writeFileSync(join(project, second), bus);
+				chat = launch("resume", preview().summary.id);
+				await chat.see("Enter to continue.");
+				await chat.see(`Edit "${firstPath}"?`, "\r");
+			}
 			await chat.see("> Decline");
-			if (!single) {
+			if (split) {
+				await chat.see('Create "unused.txt"?', "\x1b[B\r");
+				if (!same)
+					await chat.see(`Attached ${second}`, `/attach "${second}"\r`);
+				if (extra)
+					await chat.see(
+						`Attached ${second}, other.txt`,
+						"/attach other.txt\r",
+					);
+				await chat.see(
+					`Edit "${second}"?`,
+					same
+						? "Change it again to 10:00.\r"
+						: "Update the second file too.\r",
+				);
+				await chat.see("> Decline");
+			} else if (!single) {
 				await chat.see(`Edit "${second}"?`, "\x1b[B\r");
 				await chat.see("> Decline");
 			}

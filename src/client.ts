@@ -15,19 +15,23 @@ import {
 	type Usage,
 } from "./provider.ts";
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
-import type { Attachment } from "./attachments.js";
+import { appendAttachments, type Attachment } from "./attachments.ts";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
 import { mcpReceipts, mcpTools, type McpPolicy } from "./mcp-tools.ts";
 import { McpError } from "./mcp-settings.ts";
 import { fileReview } from "./file-claims.ts";
 import { configuredSearch, standaloneWeb, webSettings } from "./web.ts";
-import { webEngine, withoutPageLinks } from "./web-sources.ts";
+import { webEngine, webModel, withoutPageLinks } from "./web-sources.ts";
 import {
 	localCommands,
 	serverKeys,
 	type CommandClient,
 } from "./command-client.ts";
-import { openSession, type SessionOptions } from "./sessions.ts";
+import {
+	openSession,
+	type SessionOptions,
+	type RequestSettings,
+} from "./sessions.ts";
 import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
 import {
 	createToolAccess,
@@ -36,11 +40,12 @@ import {
 	type ManagedTool,
 	type ToolChoice,
 } from "./permissions.ts";
-import type { ToolRequest } from "./tools.js";
+import type { Model, Tool } from "./index.js";
+import type { PendingEvent, ToolRequest } from "./tools.js";
 
 export class SetupError extends Error {}
 export { ConnectionError };
-type Decision = (
+export type Decision = (
 	request: ToolRequest,
 	signal: AbortSignal,
 	target?: string,
@@ -75,6 +80,19 @@ export function openConversation(
 	return openSession({ ...scope(options), ...session });
 }
 
+function projectFiles(project: string | undefined, session: Conversation) {
+	return {
+		project,
+		previousRuns(runId: string) {
+			const state = session.requests.current();
+			if (!state) return [];
+			const runs = [...state.previous, state.current].map((run) => run.runId);
+			const index = runs.indexOf(runId);
+			return index > 0 ? runs.slice(0, index).reverse() : [];
+		},
+	};
+}
+
 function standaloneTools(
 	options: ClientOptions,
 	session: Conversation,
@@ -96,7 +114,7 @@ function standaloneTools(
 		approve,
 	}) ?? [
 		...fileTools({
-			project: options.project,
+			...projectFiles(options.project, session),
 			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
 		}),
 		command(),
@@ -144,6 +162,7 @@ export async function clientHost(
 		selected: Selection,
 		inspect: (value: unknown) => void,
 		prepare: Preflight,
+		attach: (context: string) => void,
 	) => void,
 	commands?: CommandClient,
 ): Promise<Host> {
@@ -170,6 +189,7 @@ export async function clientHost(
 		const visible = () => new Set(handlers().map(({ tool }) => tool.name));
 		return {
 			store: host.store,
+			assignment: host.assignment?.bind(host),
 			journal: host.journal,
 			engine: host.engine,
 			dispatcher: host.dispatcher,
@@ -188,14 +208,26 @@ export async function clientHost(
 			};
 			if (selected.connection.keyEnv) active.add(selected.connection.keyEnv);
 			const guard = profiles.guard(selected.connection, serverKeys());
-			const driver = modelDriver(selected, {
-				history,
-				context,
-				onUsage,
-				guard,
+			const prepare = (context?: string) =>
+				modelDriver(selected, {
+					history,
+					context,
+					onUsage,
+					guard,
+				});
+			let driver = prepare(context);
+			bind?.(selected, guard.inspect, driver.preflight, (next) => {
+				driver = prepare(next);
 			});
-			bind?.(selected, guard.inspect, driver.preflight);
-			return { model: driver.model, engine: driver.engine, store, journal };
+			const model: Model = (turn, ...args) => {
+				if (!managed) return driver.model(turn, ...args);
+				const visible = new Set(
+					managed.handlers().map(({ tool }) => tool.name),
+				);
+				const tools = turn.tools.filter((tool) => visible.has(tool.name));
+				return driver.model({ ...turn, tools }, ...args);
+			};
+			return { model, engine: driver.engine, store, journal };
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
 			throw error;
@@ -208,7 +240,7 @@ export async function clientHost(
 		return withVisibility({
 			...createModelHost(
 				{ ...access, engine: options.tools ? engine : webEngine(engine) },
-				model,
+				options.tools ? model : webModel(model),
 			),
 			inventory: access.inventory,
 		});
@@ -366,11 +398,31 @@ export async function hostModels(
 	}
 }
 
+export function inspectInput(options: ClientOptions, input: string) {
+	if (!options.host || options.selection || options.model)
+		toolGuard(options).inspect(input);
+}
+
+export type AssignmentBinding = {
+	host: Host;
+	factory: NonNullable<Host["assignment"]>;
+	settings: RequestSettings;
+	evidence: Evidence;
+	files?: ReturnType<typeof fileReview>;
+	tools: Tool[];
+	checked(text: string, results: Evidence["results"], active: Evidence): string;
+	inspect(input: string): void;
+	attach(context: string, files: readonly Attachment[]): boolean;
+	remember(runId: string): void;
+	propose(event: PendingEvent): void;
+};
 export async function perform({
 	session,
 	options,
 	input,
 	replacePrompt,
+	queued,
+	runAssignment,
 	context,
 	attachments,
 	approve,
@@ -387,6 +439,8 @@ export async function perform({
 		onUsage?: (usage: Usage) => void;
 		input?: string;
 		replacePrompt?: boolean;
+		queued?: string;
+		runAssignment?(binding: AssignmentBinding): ReturnType<typeof runHost>;
 		context?: string;
 		attachments?: readonly Attachment[];
 		approve: Decision;
@@ -419,14 +473,16 @@ export async function perform({
 	let active: Selection | undefined;
 	let check: ((value: unknown) => void) | undefined;
 	let preflight: Preflight | undefined;
+	let attach: ((context: string) => void) | undefined;
 	const host = await clientHost(
 		selected,
 		session,
 		approve,
 		saved?.context ?? context,
 		onUsage,
-		(selection, inspect, prepare) => {
+		(selection, inspect, prepare, update) => {
 			inspect(input);
+			attach = update;
 			preflight = prepare;
 			check = inspect;
 			active = selection;
@@ -436,16 +492,39 @@ export async function perform({
 	const activity =
 		selected.host || selected.tools
 			? undefined
-			: fileActivity({ project: selected.project });
-	const files = activity && fileReview(selected.project, activity);
+			: fileActivity(projectFiles(selected.project, session));
+	const files =
+		activity &&
+		fileReview(selected.project, {
+			...activity,
+			attachmentCount(runId) {
+				const assignment = session.requests.current();
+				return activity.attachmentCount(
+					assignment?.previous.some((run) => run.runId === runId)
+						? assignment.current.runId
+						: runId,
+				);
+			},
+		});
+	function propose(event: PendingEvent) {
+		activity?.propose(
+			event.runId,
+			event.kind === "calls" ? event.calls : event.pending,
+		);
+		files?.reset();
+	}
 	evidence.web = !selected.host && !selected.tools;
-	function checked(text: string, results = evidence.results) {
+	function checked(
+		text: string,
+		results = evidence.results,
+		active = evidence,
+	) {
 		if (
 			files &&
 			!files.supported(withoutPageLinks(publicText(text), results), results)
 		)
-			evidence.unconfirmed = true;
-		const answer = resultFor({ ...evidence, results }, text);
+			active.unconfirmed = true;
+		const answer = resultFor({ ...active, results }, text);
 		return answer.outcome === "answered" ? answer.answer : answer.message;
 	}
 	let delegated = false;
@@ -463,21 +542,62 @@ export async function perform({
 			await preflight(input, tools, signal ?? new AbortController().signal);
 			signal?.throwIfAborted();
 		}
+		const settings = saved ?? {
+			expected: evidence.expected,
+			model: host.modelName ?? active?.connection.name,
+			connection: active?.connection,
+			deferred: active?.deferred,
+			context,
+		};
+		if (
+			runAssignment &&
+			host.assignment &&
+			(input !== undefined || session.requests.current())
+		) {
+			const prior =
+				input === undefined ? session.requests.current() : undefined;
+			const tools = prior?.current.tools ?? observed.dispatcher.discover();
+			const pending = [...(attachments ?? [])];
+			check?.([tools, evidence.expected]);
+			if (replacePrompt) await session.replaceInput(host);
+			return await runAssignment({
+				host,
+				factory: host.assignment,
+				tools,
+				checked,
+				files,
+				propose,
+				evidence,
+				settings,
+				inspect(input) {
+					check?.(input);
+				},
+				attach(context, additions) {
+					if (!attach) return false;
+					const next = appendAttachments(settings.context, context);
+					attach(next);
+					settings.context = next;
+					pending.push(...additions);
+					return true;
+				},
+				remember(runId) {
+					if (files) for (const file of pending) file.remember(runId);
+					pending.length = 0;
+				},
+			});
+		}
+		if (input === undefined && session.requests.current())
+			throw new SetupError("Restore the original host to continue.");
 		const request =
 			input === undefined
 				? await session.resume(host, checked)
 				: await session.start(
 						input,
 						host,
-						{
-							expected: evidence.expected,
-							model: host.modelName ?? active?.connection.name,
-							connection: active?.connection,
-							deferred: active?.deferred,
-							context,
-						},
+						settings,
 						checked,
 						replacePrompt,
+						queued,
 					);
 		if (files && input !== undefined)
 			for (const file of attachments ?? []) file.remember(request.runId);
@@ -494,13 +614,7 @@ export async function perform({
 			onDispatch,
 			async onEvent(event) {
 				if (event.kind === "candidate") event.text = checked(event.text);
-				if (event.kind === "calls" || event.kind === "resumed") {
-					activity?.propose(
-						event.runId,
-						event.kind === "calls" ? event.calls : event.pending,
-					);
-					files?.reset();
-				}
+				if (event.kind === "calls" || event.kind === "resumed") propose(event);
 				if (event.kind === "progress") {
 					if (resultFor(evidence, "").outcome !== "answered") return;
 					if (files) event.text = files.progress(publicText(event.text));

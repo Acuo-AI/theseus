@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness } from "@acuo/theseus";
-import { runHost } from "@acuo/theseus/host";
+import { assignmentFactory, runHost } from "@acuo/theseus/host";
 import { createRecoverableDispatcher } from "@acuo/theseus/tools";
 
 function openOrders(sessionId) {
@@ -132,13 +132,18 @@ function orderService(db) {
 	return orders;
 }
 
+const latest = (input) =>
+	input
+		.split("\n\nCorrection (takes precedence over earlier wording)\n")
+		.at(-1)
+		.trim();
 const holdRequested = (input) =>
-	/^(?:hold order 218|put order 218 on hold)[.!]?$/i.test(input.trim());
+	/^(?:hold order 218|put order 218 on hold)[.!]?$/i.test(latest(input));
 
 async function* scripted({ input, results, tools }) {
 	if (!results.length) {
 		const hold = holdRequested(input);
-		if (!hold && !/^when does order 218 ship\??$/i.test(input.trim())) {
+		if (!hold && !/^when does order 218 ship\??$/i.test(latest(input))) {
 			yield {
 				kind: "candidate",
 				text: "I can check the ship date or hold order 218.",
@@ -279,6 +284,13 @@ export function createHost({
 		...options,
 	});
 	return {
+		assignment: assignmentFactory({
+			store: connected ? undefined : store,
+			model,
+			engine,
+			verifyResult: options.verifyResult,
+			recovery: { journal, ...options },
+		}),
 		inventory: options.inventory,
 		modelName: connected ? modelName : undefined,
 		listModels,

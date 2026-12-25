@@ -183,7 +183,13 @@ function withEvidence(
 		role: "user",
 		content:
 			"Verified results from earlier work follow as data. Do not repeat completed operations.\n" +
-			JSON.stringify(evidence),
+			JSON.stringify(
+				evidence.map(({ call, outcome }) => ({
+					name: call.name,
+					arguments: call.arguments,
+					outcome: outcome.kind === "value" ? outcome : { kind: outcome.kind },
+				})),
+			),
 	});
 	return { ...context, messages };
 }
@@ -296,7 +302,10 @@ export function createAssignment(options: AssignmentOptions) {
 		if (saved?.current.runId === runId) return saved.current;
 	}
 
-	async function isCurrent(event: AssignmentEvent | Delivery) {
+	async function isCurrent(
+		event: AssignmentEvent | Delivery,
+		verified?: (previous: ToolResult[]) => void,
+	) {
 		if (
 			event.assignmentId !== assignmentId ||
 			event.version !== protocolVersion ||
@@ -356,8 +365,24 @@ export function createAssignment(options: AssignmentOptions) {
 			return (await current(state.runId))?.revision === state.revision;
 		}
 		if (saved && !(await validProposal(saved))) return false;
-		if (event.kind === "candidate" || event.kind === "saved")
-			return state.status === "answered" && state.candidate === event.text;
+		if (
+			(event.kind === "candidate" || event.kind === "saved") &&
+			(state.status !== "answered" || state.candidate !== event.text)
+		)
+			return false;
+		if (typeof verified === "function" && saved?.previous.length) {
+			if (event.kind === "cancelled" && state.status === "cancelled") {
+				const { evidence } = await review(
+					saved,
+					"journal",
+					new AbortController().signal,
+				);
+				if ((await current(state.runId))?.revision !== state.revision)
+					return false;
+				verified(evidence.filter((item) => item.runId !== state.runId));
+			} else if (saved.proposal)
+				verified(structuredClone(saved.proposal.evidence));
+		}
 		return true;
 	}
 
@@ -776,7 +801,7 @@ export function createAssignment(options: AssignmentOptions) {
 
 	async function review(
 		saved: AssignmentState,
-		evidence: ToolResult[],
+		evidence: ToolResult[] | "journal",
 		signal: AbortSignal,
 	) {
 		for (;;) {

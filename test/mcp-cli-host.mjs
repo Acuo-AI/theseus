@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { assignmentFactory } from "@acuo/theseus/host";
 import { createHarness } from "@acuo/theseus";
 import { createRecoverableDispatcher } from "@acuo/theseus/tools";
 import { createHost as storage } from "./orders.mjs";
@@ -74,13 +75,14 @@ export function createHost({ manageTools, mcpTools, sessionId }) {
 			};
 			return;
 		}
-		const label = turn.input.includes("slow") ? "slow" : "art";
+		const current = turn.input.split("\n").at(-1);
+		const label = current.includes("slow") ? "slow" : "art";
 		const name = `mcp/${label}/stamp`;
 		if (!turn.tools.some((tool) => tool.name === name)) {
 			yield { kind: "candidate", text: "The stamp is unavailable." };
 			return;
 		}
-		const args = turn.input.includes("gold") ? { color: "gold" } : teal;
+		const args = current.includes("gold") ? { color: "gold" } : teal;
 		yield { kind: "calls", calls: [{ id: "stamp", name, arguments: args }] };
 	};
 	return {
@@ -88,6 +90,12 @@ export function createHost({ manageTools, mcpTools, sessionId }) {
 		journal,
 		close,
 		inventory: policy.inventory,
+		assignment: assignmentFactory({
+			store,
+			model,
+			verifyResult: policy.verifyResult,
+			recovery: { journal, ...policy },
+		}),
 		harness: createHarness({ store, model, verifyResult: policy.verifyResult }),
 		dispatcher: createRecoverableDispatcher({ store, journal, ...policy }),
 	};

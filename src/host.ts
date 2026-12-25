@@ -1,3 +1,4 @@
+import type { AssignmentFactory } from "./assignment-host.js";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -58,6 +59,7 @@ export interface HostOptions {
 }
 
 export interface Host {
+	assignment?: AssignmentFactory;
 	inventory?(): ToolChoice[];
 	modelName?: string;
 	listModels?(): readonly string[];
@@ -267,3 +269,5 @@ export async function runHost(
 		await release(host);
 	}
 }
+
+export { assignmentFactory } from "./assignment-host.ts";

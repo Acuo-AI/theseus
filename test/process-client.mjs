@@ -368,6 +368,31 @@ async function conversation() {
 		if (mode === "stop" || mode === "decline" || mode === "revoke")
 			assert.equal(count(mode), 0);
 	}
+	const corrected = interactive(options);
+	await corrected.see(idle);
+	call("echo");
+	await corrected.see('Run "node" "task.cjs" "echo"', "Show the arguments.\r");
+	await corrected.see(
+		'Run "node" "task.cjs" "echo"',
+		"/queue What happened?\r",
+	);
+	call("fail");
+	await corrected.see(
+		'Run "node" "task.cjs" "fail"',
+		"Run the failing check instead.\r",
+	);
+	await corrected.see("> Decline");
+	answer("It passed.");
+	answer("The check failed.");
+	await corrected.see('Output "success', allow);
+	await corrected.see("The command exited with code 7.");
+	await corrected.see("The check failed.");
+	await corrected.see(idle);
+	const correctedScreen = await corrected.leave();
+	assert.doesNotMatch(correctedScreen, /It passed\./);
+	assert.equal(count("echo"), 3);
+	assert.equal(count("fail"), 3);
+	safe(correctedScreen);
 	const controls = interactive(options);
 	await controls.see(idle);
 	await controls.see("Shown  Run a local command", "/tools\r");

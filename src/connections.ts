@@ -10,6 +10,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { assignmentFactory } from "./assignment-host.ts";
 import { createDshEngine } from "./dsh.ts";
 import { createHarness, type Engine, type Model, type Store } from "./index.ts";
 import { createRecoverableDispatcher, type RecoveryOptions } from "./tools.ts";
@@ -319,7 +320,13 @@ export function createModelHost(
 		verifyResult: (result) => options.verifyResult(result),
 	});
 	const dispatcher = createRecoverableDispatcher(options);
-	return { store, journal, engine, harness, dispatcher };
+	const assignment = assignmentFactory({
+		model,
+		engine,
+		verifyResult: (result) => options.verifyResult(result),
+		recovery: options,
+	});
+	return { store, journal, engine, harness, dispatcher, assignment };
 }
 
 export function modelDriver(

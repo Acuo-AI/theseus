@@ -125,7 +125,11 @@ try {
 	await shell.see(idle);
 	assert.equal(calls().length, 1);
 	assert.equal(modelStarted(), false);
+	await shell.see('Run art / stamp with {"color":"gold"}?', "Stamp gold.\r");
+	await shell.see("> Allow once", down);
 	await shell.see('Run art / stamp with {"color":"teal"}?', "Stamp teal.\r");
+	await shell.see("> Decline");
+	assert.equal(calls().length, 1);
 	await shell.see("Stamped teal.", yes);
 	await shell.see("One change was confirmed.");
 	await shell.see(idle);

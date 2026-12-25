@@ -329,6 +329,22 @@ try {
 	assert.doesNotMatch(await decline.leave(), /Wrong gate/);
 	assert.deepEqual(requests, ["/moved", "/gate", "/gate", "/moved"]);
 
+	const revised = launch();
+	await revised.see(idle);
+	steps.push([read(gateUrl)], [read(`${site}/other`)]);
+	await revised.see(`Open "${gateUrl}"?`, "Check both gates.\r");
+	await revised.see(`Open "${site}/other"?`, yes);
+	steps.push((request) => {
+		assert.match(JSON.stringify(request.messages), /Gate B4/);
+		return "Use gate B4.";
+	});
+	await revised.see("Use gate B4.", "Just the first gate.\r");
+	await revised.see(gateUrl);
+	await revised.see(idle);
+	assert.doesNotMatch(await revised.leave(), hidden);
+	assert.equal(preview().last.answer, `Use gate B4.\n\n${gateUrl}`);
+	assert.deepEqual(requests.slice(4), ["/gate"]);
+
 	await permission(
 		"read_page",
 		"Read a web page",

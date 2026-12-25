@@ -41,7 +41,7 @@ export function observe(evidence: Evidence, format?: Format) {
 	let tools: Tool[] | undefined;
 	const labelFor = (call: ToolCall) =>
 		approvalLabel(
-			tools?.find((tool) => tool.name === call.name),
+			(tools ?? evidence.tools)?.find((tool) => tool.name === call.name),
 			call,
 			evidence.inspect,
 		);
@@ -114,7 +114,12 @@ export function observe(evidence: Evidence, format?: Format) {
 					break;
 			}
 		},
-		finish(result?: HostResult, aborted = false, session?: Conversation) {
+		finish(
+			result?: HostResult,
+			aborted = false,
+			session?: Conversation,
+			previous: Evidence["results"] = [],
+		) {
 			const report = result?.report ?? pending;
 			const approval =
 				!aborted &&
@@ -157,12 +162,19 @@ export function observe(evidence: Evidence, format?: Format) {
 				}
 			}
 			if (session && runId) {
-				const changes = evidence.results
-					.filter(
-						(item) => item.runId === runId && item.outcome.kind === "effect",
-					)
+				const changes = [
+					...previous.filter((item) => item.runId !== runId),
+					...evidence.results.filter((item) => item.runId === runId),
+				]
+					.filter((item) => item.outcome.kind === "effect")
 					.map(({ call }) => labelFor(call) ?? null);
-				if (approval || resumed || changes.length || unconfirmed.length)
+				if (
+					approval ||
+					resumed ||
+					changes.length ||
+					unconfirmed.length ||
+					result?.kind === "suspended"
+				)
 					session.recordActivity(runId, revision, {
 						approval: approval
 							? (labelFor(approval) ?? { description: "", details: [] })

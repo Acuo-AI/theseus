@@ -229,6 +229,10 @@ npm exec --offline -- theseus --host ./orders.mjs
 
 Enter sends your message. Ctrl+J adds a line. Use the arrow keys, Home, End, Backspace and Delete to edit. Pasting into a terminal with bracketed paste keeps line breaks and slash commands in your message. Review the text and press Enter to send it. Page Up and Page Down move through the transcript without changing your draft. In a short window the editor scrolls with the cursor to leave room for previous replies.
 
+Suppose you asked for a 200-word hiking guide for beginners. While it’s underway, type “Write it for experienced hikers instead” and press Enter. The revised guide keeps the topic and length. Only the revised answer joins the conversation. You can type a correction while an approval is open. A changed action needs a fresh decision.
+
+To keep both guides, type “Write a separate guide for experienced hikers” and press Ctrl+Q, or use `/queue Write a separate guide for experienced hikers`. The second request waits in this conversation for its turn.
+
 While a reply is in progress, Ctrl+C stops the request. If an earlier action succeeded, Theseus reports the confirmed change. Stopping doesn't undo it. If the host reports a write before Theseus can verify it, the conversation marks that action as unconfirmed. Check the original record before retrying. For an approval, use Page Up and Page Down to read the details. The arrows move the selection between Decline and Allow once. Enter confirms the highlighted choice. Esc leaves the decision open. The conversation shows what was confirmed and which action still needs approval, including after a restart.
 
 | Command | Key | Action |
@@ -239,10 +243,11 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 | `/tools` | | Show or hide tools for the next request. |
 | `/permissions` | | Check access, require approval or revoke permission. |
 | `/new` | Ctrl+N | Start another conversation and keep this one. |
+| `/queue MESSAGE` | Ctrl+Q | Keep the current request and run this one afterward. |
 | `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
 | `/help` | F1 | See the installed commands and controls. |
 
-Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
+Ctrl+C leaves queued work saved. Press Enter on an empty line to start the next request. Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
 
 Run `theseus resume` to choose a conversation or `theseus resume orders` to select one by name. The exact command `theseus resume notebook` opens the [notebook demo](#recover-an-interrupted-notebook-reply). To find a project conversation with that title, enter `/sessions notebook` in chat. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
 
@@ -470,6 +475,8 @@ Export `createHost({ approve })` and return `{ harness, dispatcher, close }`, di
 * Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Supply `onDispatch(report)` to inspect a copy of the dispatcher report before the next state change. The recovery dispatcher checks each saved reply before returning it, so you can retain the verified portion even if saving the next state or closing the host fails. Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
 * A `pending` result includes the original event and the dispatch report. Check `report.status` and retain the host's records. When the old worker has stopped, use `{ kind: "suspend", runId, revision }` and then `{ kind: "resume", runId, revision }` with the new revision and the same durable records. Follow [recovery](#recover-interrupted-work) for missing replies. A cancelled run stays cancelled.
 * If Stop and the answer arrive together, the first successful store commit decides the outcome. The driver waits for outstanding cancellation work before calling the optional `close()` on success, interruption or failure. Use it to disconnect handlers and release connections. Create a fresh host around the same storage for the next request. If the factory itself fails, it owns cleanup of anything it opened.
+
+To support corrections, return `assignment: assignmentFactory({ model, verifyResult, recovery, applies })` alongside the harness and dispatcher. Import `assignmentFactory` from `@acuo/theseus/host`. Use the same engine, result verifier, journal and handlers as the host. Supply `store` if the host keeps a separate copy of each run. The session owns the assignment and queue. `applies(request, input)` decides which earlier results still matter. An applicable, verified change keeps its original receipt even if the model requests the same operation again. The terminal can also queue requests for hosts that only expose a harness and dispatcher.
 
 ### Dispatch a tool
 

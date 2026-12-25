@@ -5,14 +5,15 @@ import {
 	toolInventory,
 	ConnectionError,
 	openConversation,
-	perform,
+	inspectInput,
 	scope,
 	SetupError,
 	type ClientOptions,
 	type Conversation,
 } from "./client.ts";
-import type { HostResult } from "./host.js";
 import { mcpAction } from "./mcp-actions.ts";
+import type { QueuedRequest } from "./queue.js";
+import { foreground, queueAction } from "./terminal-work.ts";
 import { modelAction } from "./connections.ts";
 import {
 	attachmentContext,
@@ -21,17 +22,15 @@ import {
 } from "./attachments.ts";
 import { FileError } from "./file-paths.ts";
 import { toolActions } from "./tool-actions.ts";
-import { observe } from "./run.ts";
 import { outputLine } from "./process-child.ts";
 import {
 	commandReports,
+	reviewTarget,
 	exitStatus,
 	messages,
 	publicText,
-	reviewTarget,
 	actionText,
 	unconfirmedText,
-	type Evidence,
 } from "./output.ts";
 import {
 	listSessions,
@@ -199,6 +198,9 @@ export class Terminal {
 	private readonly output: NodeJS.WriteStream;
 	session?: Conversation;
 	private menu?: Menu;
+	private paused?: Menu;
+	private operation?: ReturnType<typeof foreground>;
+	private waiting: QueuedRequest[] = [];
 	private transcript: string[] = [];
 	private readonly commandLog = new Map<number, string[]>();
 	private attachments: Attachment[] = [];
@@ -235,16 +237,22 @@ export class Terminal {
 			: running
 				? running.signal.aborted
 					? "Stopping."
-					: "Ctrl+C to stop."
+					: this.operation?.editable()
+						? "Enter to correct. Ctrl+Q to queue. Ctrl+C to stop."
+						: this.operation
+							? "Ctrl+Q to queue. Ctrl+C to stop."
+							: "Ctrl+C to stop."
 				: this.pending
 					? this.replaceable
 						? "Enter to continue. Type a new request to replace this one."
 						: "Enter to continue. Ctrl+D to leave it saved."
-					: "/help for keys. Ctrl+D to exit.";
+					: this.waiting.length
+						? "Enter to start the next request. Ctrl+D to leave it saved."
+						: "/help for keys. Ctrl+D to exit.";
 		const frame = this.screen.draw(
 			{
 				menu: this.menu,
-				editor: running ? undefined : this.editor,
+				editor: running && !this.operation ? undefined : this.editor,
 				transcript: [
 					...this.transcript,
 					...this.work,
@@ -253,6 +261,7 @@ export class Terminal {
 								`Attached ${this.attachments.map((file) => publicText(file.name)).join(", ")}`,
 							]
 						: []),
+					...this.waiting.map((item) => `Waiting  ${publicText(item.input)}`),
 					...(this.notice ? [this.notice] : []),
 				],
 				footer,
@@ -315,37 +324,45 @@ export class Terminal {
 	help() {
 		this.present(
 			[
-				...this.actions.map((action) =>
+				...[...this.actions, queueAction].map((action) =>
 					[action.name, action.key, action.help].filter(Boolean).join("  "),
 				),
-				"Enter  Send. Ctrl+J  Add a line.",
+				"Enter  Send or correct a request.",
+				"Enter on a blank line  Continue.",
+				"Ctrl+C  Stop work or clear your draft and attachments.",
+				"Ctrl+D  Exit and keep saved work.",
+				"Ctrl+J  Add a line.",
 				"Arrows, Home, End  Move within your message.",
 				"Page Up, Page Down  Read the transcript or approval details.",
 				"Tab  Preview a conversation before opening it.",
-				"Ctrl+C  Stop work or clear your message and attachments.",
-				"Ctrl+D  Exit with any suspended work saved.",
 			].join("\n"),
 			[],
 			() => {},
 		);
 	}
 
-	private restore(session: Conversation) {
+	private restore(session: Conversation, hideLast = false) {
 		const last = session.lastTurn();
-		this.transcript = session
-			.transcript()
-			.flatMap((turn, index) => [
-				`> ${publicText(turn.input)}`,
-				...(this.commandLog.get(index) ?? []),
-				outcomeText(turn),
-			]);
+		this.waiting = session.requests.waiting();
+		const turns = session.transcript();
+		if (hideLast) turns.pop();
+		this.transcript = turns.flatMap((turn, index) => [
+			`> ${publicText(turn.input)}`,
+			...(this.commandLog.get(index) ?? []),
+			outcomeText(turn),
+		]);
 		this.pending =
 			!!last && last.status !== "answered" && last.status !== "cancelled";
 		this.replaceable = this.pending && session.canReplacePrompt();
 	}
 
 	attach(path: string) {
-		if (this.pending && !this.replaceable)
+		if (
+			this.pending &&
+			!this.operation &&
+			!this.replaceable &&
+			!this.session?.requests.current()
+		)
 			return this.show("Continue the unfinished request or use /new first.");
 		if (!path) return this.show("Type /attach followed by a file path.");
 		if (
@@ -416,6 +433,7 @@ export class Terminal {
 		return new Promise<boolean | undefined>((resolve) => {
 			const dismiss = () => {
 				if (this.menu?.choose === choose) this.menu = undefined;
+				if (this.paused?.choose === choose) this.paused = undefined;
 				resolve(undefined);
 			};
 			const choose = (index?: number) => {
@@ -424,6 +442,17 @@ export class Terminal {
 			};
 			if (signal.aborted) return dismiss();
 			signal.addEventListener("abort", dismiss, { once: true });
+			if (this.editor.text || this.menu) {
+				this.paused = {
+					title: publicText(label.description || "Allow this action?"),
+					choices: ["Decline", "Allow once"],
+					index: 0,
+					choose,
+					details: label.details,
+				};
+				this.draw();
+				return;
+			}
 			this.present(
 				label.description || "Allow this action?",
 				["Decline", "Allow once"],
@@ -435,69 +464,103 @@ export class Terminal {
 		});
 	}
 
-	private async send(input?: string) {
+	private async send(input?: string, queued?: QueuedRequest, change?: string) {
 		const session = this.session;
 		if (!session) return;
 		const controller = new AbortController();
 		this.active = controller;
 		const { signal } = controller;
-		this.notice = "";
-		this.scroll = 0;
-		this.work = input ? [`> ${publicText(input)}`] : [];
-		this.work.push("In progress");
-		this.draw();
-		const evidence: Evidence = { results: [], expected: [] };
-		const view = observe(evidence);
-		let completed: HostResult | undefined;
-		const attachments = this.attachments;
-		this.attachments = [];
+		const attachments = queued ? [] : this.attachments;
+		if (!queued) this.attachments = [];
 		try {
-			const context = attachmentContext(attachments, undefined, signal);
-			completed = await perform({
-				evidence,
-				onDispatch: view.dispatch,
-				onOutput: ({ text }) => {
-					if (signal.aborted || controller !== this.active) return;
-					this.work.push(text);
+			do {
+				this.notice = "";
+				this.scroll = 0;
+				if (this.pending) this.restore(session, true);
+				const current = (prompt: string) => {
+					this.work = [`> ${publicText(prompt)}`, "In progress"];
+					this.waiting = session.requests
+						.waiting()
+						.filter((item) => item.id !== queued?.id);
 					this.draw();
-				},
-				options: this.options,
-				session,
-				input,
-				context,
-				attachments,
-				replacePrompt: this.replaceable && input !== undefined,
-				signal,
-				approve: (request, access, target) => {
-					if (signal.aborted || controller !== this.active) return;
-					const label = view.approval(request);
-					if (!label) return;
-					const active = AbortSignal.any([signal, access]);
-					if (target === undefined) return this.approval(label, active);
-					const tool = this.options.host
-						? evidence.tools?.find(({ name }) => name === request.call.name)
-						: undefined;
-					const review = reviewTarget(target, request.call, tool);
-					if (review) return this.approval(review, active);
-				},
-				onEvent: (event) => {
-					if (controller !== this.active) return;
-					view.event(event);
-					if (signal.aborted) return;
-					if (event.kind === "progress") this.work.push(publicText(event.text));
-					else if (event.kind === "candidate") {
+				};
+				const context = queued
+					? queued.context
+					: attachmentContext(attachments, undefined, signal);
+				const operation = foreground({
+					options: this.options,
+					context: change ? undefined : context,
+					attachments: change || queued ? undefined : attachments,
+					finished: (evidence) => {
+						const output = commandReports(evidence).flatMap(
+							({ stdout, stderr, exitCode }) => [
+								...(stdout ? [outputLine("stdout", stdout)] : []),
+								...(stderr ? [outputLine("stderr", stderr)] : []),
+								...(exitCode === 0 && !signal.aborted
+									? ["The command exited with code 0."]
+									: []),
+							],
+						);
+						if (output.length)
+							this.commandLog.set(session.transcript().length - 1, output);
+					},
+					restore: (input) => this.editor.insert(input, true),
+					session,
+					signal,
+					current,
+					answered: () => {
+						if (this.operation !== operation) return;
 						this.work = [];
 						this.restore(session);
-					}
-					this.draw();
-				},
-			});
+						this.draw();
+					},
+					progress: (text) => {
+						if (this.operation !== operation) return;
+						this.work.push(text);
+						this.draw();
+					},
+					replacePrompt: this.replaceable && input !== undefined,
+					approve: (label, access) =>
+						this.operation === operation && !access.aborted
+							? this.approval(label, access)
+							: Promise.resolve(undefined),
+				});
+				this.operation = operation;
+				current(input ?? session.lastTurn()?.input ?? "");
+				const result = operation.run(input, queued);
+				if (change) operation.correct(change, context, attachments);
+				const response = await result;
+				if (
+					response.outcome === "unresolved" &&
+					response.completed?.kind === "pending"
+				)
+					this.notice = messages.unresolved;
+				else if (
+					response.outcome === "failed" &&
+					response.completed?.kind === "pending"
+				)
+					this.notice = messages.failed;
+				this.work = [];
+				this.restore(session);
+				if (
+					signal.aborted ||
+					this.pending ||
+					session.lastTurn()?.status !== "answered" ||
+					!this.waiting.length
+				)
+					break;
+				queued = this.waiting[0];
+				input = queued.input;
+				change = undefined;
+			} while (!signal.aborted);
 		} catch (error) {
-			if (error instanceof FileError && input) this.editor.insert(input, true);
+			if (error instanceof FileError && input && !queued)
+				this.editor.insert(input, true);
 			if (
 				error instanceof ConnectionError &&
 				error.code === "context" &&
 				input &&
+				!queued &&
 				(!session.pendingSettings() || session.canReplacePrompt())
 			) {
 				this.editor.insert(input, true);
@@ -509,45 +572,88 @@ export class Terminal {
 				error instanceof FileError
 					? error.message
 					: signal.aborted
-						? "Check the saved request before trying again."
+						? error === signal.reason
+							? messages.cancelled
+							: "Check the saved request before trying again."
 						: messages.failed;
 		} finally {
 			this.active = undefined;
+			this.operation = undefined;
 			this.menu = undefined;
+			this.paused = undefined;
 			this.work = [];
-			const { outcome } = view.finish(completed, signal.aborted, session);
-			const output = commandReports(evidence).flatMap(
-				({ stdout, stderr, exitCode }) => [
-					...(stdout ? [outputLine("stdout", stdout)] : []),
-					...(stderr ? [outputLine("stderr", stderr)] : []),
-					...(exitCode === 0 && !signal.aborted
-						? ["The command exited with code 0."]
-						: []),
-				],
-			);
-			if (output.length)
-				this.commandLog.set(session.transcript().length - 1, output);
 			this.restore(session);
-			if (outcome === "unresolved" && completed?.kind === "pending")
-				this.notice = messages.unresolved;
-			else if (
-				outcome === "failed" &&
-				!this.notice &&
-				completed?.kind === "pending"
-			)
-				this.notice = messages.failed;
 			this.draw();
 		}
 	}
 
+	private enqueue(input: string) {
+		const session = this.session;
+		if (!session) return;
+		if (!input.trim())
+			return this.show("Type a separate request, then press Ctrl+Q.");
+		if (!this.operation && !this.pending && !this.waiting.length) {
+			this.editor.take();
+			return this.send(input);
+		}
+		try {
+			inspectInput(this.options, input);
+			const context = attachmentContext(this.attachments);
+			if (context) inspectInput(this.options, context);
+			const item = session.requests.add(input, context, (runId) => {
+				if (!this.options.host && !this.options.tools)
+					for (const file of this.attachments) file.remember(runId);
+			});
+			this.attachments = [];
+			this.pastedPath = undefined;
+			this.waiting.push(item);
+			this.editor.take();
+			this.menu = this.paused;
+			this.paused = undefined;
+			this.notice = "";
+			this.draw();
+		} catch (error) {
+			if (
+				error instanceof ConnectionError ||
+				error instanceof SetupError ||
+				error instanceof FileError
+			)
+				return this.show(error.message);
+			this.show("Couldn't save the request. Check storage and try again.");
+		}
+	}
+
+	private edit(key: string, text?: string) {
+		this.scroll = 0;
+		this.notice = "";
+		this.pastedPath =
+			key === "Paste" &&
+			!this.editor.pasted &&
+			/^\/attach\s+$/.test(this.editor.text) &&
+			this.editor.caret === this.editor.text.length
+				? this.editor.text + text
+				: undefined;
+		if (text) this.editor.insert(text, key === "Paste");
+		else this.editor.edit(key, Math.max(1, (this.output.columns || 80) - 2));
+	}
+
 	key(key: string, text?: string) {
+		if (
+			this.operation &&
+			this.menu?.choices.length &&
+			(text || key === queueAction.key || key === "F1")
+		) {
+			this.paused = this.menu;
+			this.menu = undefined;
+		}
 		if (key === "Ctrl+C" && this.active) {
 			this.active.abort();
 		} else if (this.menu) {
 			const menu = this.menu;
 			if (key === "Ctrl+D" && !this.active) return this.exit(0);
 			if (key === "Escape" || key === "Ctrl+C" || key === "Enter") {
-				this.menu = undefined;
+				this.menu = this.paused;
+				this.paused = undefined;
 				this.scroll = 0;
 				const selected =
 					key === "Enter" && menu.choices.length ? menu.index : undefined;
@@ -578,53 +684,81 @@ export class Terminal {
 				0,
 				this.scroll + (key === "Pageup" ? this.page : -this.page),
 			);
-		} else if (!this.active) {
-			if (key === "Ctrl+D") return this.exit(0);
-			const action = this.actions.find((action) => action.key === key);
-			if (action) return this.invoke((signal) => action.run(this, "", signal));
-			else if (key === "Ctrl+C") {
+		} else if (
+			!this.active ||
+			(this.operation && !this.active.signal.aborted)
+		) {
+			if (!this.active && key === "Ctrl+D") return this.exit(0);
+			if (key === "Escape" && this.paused) {
+				this.menu = this.paused;
+				this.paused = undefined;
 				this.editor.take();
-				this.attachments = [];
-				this.pastedPath = undefined;
-				this.notice = "";
-			} else if (key === "Enter") {
-				if (this.pending && !this.editor.text && !this.attachments.length)
-					return this.send();
+			} else if (key === "F1") this.help();
+			else if (key === queueAction.key) return this.enqueue(this.editor.text);
+			else if (key === "Enter") {
 				const { text } = this.editor;
 				const pasted = this.editor.pasted && this.pastedPath !== text;
 				this.pastedPath = undefined;
-				if (
-					this.pending &&
-					!this.replaceable &&
-					(pasted || !text.startsWith("/") || text.includes("\n"))
-				)
-					return this.show(
-						"Continue the unfinished request or use /new first.",
-					);
-				this.editor.take();
-				if (!text.trim()) return;
+				if (!text.trim()) {
+					if (this.active || this.attachments.length) return;
+					if (this.pending) return this.send();
+					const next = this.waiting[0];
+					if (next) return this.send(next.input, next);
+					return;
+				}
 				if (!pasted && text.startsWith("/") && !text.includes("\n")) {
 					const name = text.split(/\s/, 1)[0];
+					const argument = text.slice(name.length).trim();
+					if (name === queueAction.name) return this.enqueue(argument);
+					if (this.operation && name !== "/help" && name !== "/attach")
+						return this.show("Finish or stop this request first.");
+					this.editor.take();
 					const action = this.actions.find((item) => item.name === name);
 					if (action)
-						return this.invoke((signal) =>
-							action.run(this, text.slice(name.length).trim(), signal),
+						return this.invoke((signal) => action.run(this, argument, signal));
+					this.notice = "Unknown command. See /help.";
+				} else if (this.operation) {
+					try {
+						inspectInput(this.options, text);
+						const context = attachmentContext(this.attachments);
+						if (!this.operation.correct(text, context, this.attachments))
+							return this.show(
+								"Use Ctrl+Q to queue a separate request with this host.",
+							);
+						this.editor.take();
+						this.attachments = [];
+					} catch (error) {
+						this.show(
+							error instanceof ConnectionError ||
+								error instanceof SetupError ||
+								error instanceof FileError
+								? error.message
+								: messages.failed,
 						);
-					else this.notice = "Unknown command. See /help.";
-				} else return this.send(text);
+					}
+				} else if (this.pending && !this.replaceable) {
+					const status = this.session?.requests.current()?.current.status;
+					if (status !== "waiting" && status !== "suspended")
+						return this.show(
+							"Continue the unfinished request or use /new first.",
+						);
+					this.editor.take();
+					return this.send(undefined, undefined, text);
+				} else {
+					this.editor.take();
+					return this.send(text);
+				}
 			} else {
-				this.scroll = 0;
-				this.notice = "";
-				this.pastedPath =
-					key === "Paste" &&
-					!this.editor.pasted &&
-					/^\/attach\s+$/.test(this.editor.text) &&
-					this.editor.caret === this.editor.text.length
-						? this.editor.text + text
-						: undefined;
-				if (text) this.editor.insert(text, key === "Paste");
-				else
-					this.editor.edit(key, Math.max(1, (this.output.columns || 80) - 2));
+				const action =
+					!this.active && this.actions.find((item) => item.key === key);
+				if (action)
+					return this.invoke((signal) => action.run(this, "", signal));
+				if (key === "Ctrl+C") {
+					this.editor.take();
+					this.attachments = [];
+					this.pastedPath = undefined;
+					this.notice = "";
+				} else this.edit(key, text);
 			}
 		}
 		this.draw();

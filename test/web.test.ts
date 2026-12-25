@@ -23,7 +23,7 @@ import {
 	webTools,
 	type SearchConnection,
 } from "../src/web.ts";
-import { webDiagnostic, webModel } from "../src/web-sources.ts";
+import { webDiagnostic, webEngine, webModel } from "../src/web-sources.ts";
 
 function read(url: string, id = "read"): ToolCall {
 	return { id, name: "read_page", arguments: { url } };
@@ -655,10 +655,16 @@ test("an empty search stays empty when its tool reply leaves the active context"
 	const model = webModel(async function* () {
 		yield { kind: "progress", text: "Gate C1." };
 		yield { kind: "candidate", text: "Gate C1." };
-	}, state.results);
+	});
+	const compacted = webEngine((turn, ask, signal) =>
+		ask({ ...turn, results: [] }, signal),
+	);
 	const replies = [];
-	const active = { ...state, results: [] };
-	for await (const reply of model(active, new AbortController().signal))
+	for await (const reply of compacted(
+		state,
+		model,
+		new AbortController().signal,
+	))
 		replies.push(reply);
 	assert.deepEqual(replies, [
 		{ kind: "candidate", text: "I couldn't find a matching web page." },

@@ -1,4 +1,4 @@
-import type { Engine, Model, ModelContext, ToolResult } from "./index.js";
+import type { Engine, Model, ModelContext, ToolResult, Turn } from "./index.js";
 import { redirect } from "./web-records.ts";
 import {
 	webErrors,
@@ -149,18 +149,33 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 	return { visible, contextFor, cite, waitingForPage };
 }
 
+const accepted = Symbol();
+type WebTurn = Turn & { [accepted]?: ToolResult[] };
+
 export function webEngine(engine: Engine): Engine {
 	const run: Engine = (turn, model, signal, session) =>
-		engine(turn, webModel(model, turn.results), signal, session);
+		engine(
+			turn,
+			(active, ...args) => {
+				const request: WebTurn = { ...active, [accepted]: turn.results };
+				return model(request, ...args);
+			},
+			signal,
+			session,
+		);
 	run.validate = engine.validate;
 	return run;
 }
 
-export function webModel(model: Model, accepted?: ToolResult[]): Model {
-	return async function* (turn, signal, context) {
-		const results = accepted ?? turn.results;
+export function webModel(model: Model): Model {
+	return async function* (input, signal, context) {
+		const { [accepted]: current, ...turn } = input as WebTurn;
+		const prior: ToolResult[] =
+			"evidence" in turn && Array.isArray(turn.evidence) ? turn.evidence : [];
+		const results = current ?? turn.results;
+		const all = [...prior, ...results];
 		if (
-			!results.some(
+			!all.some(
 				({ call }) => call.name === "read_page" || call.name === "search_web",
 			)
 		) {
@@ -180,7 +195,7 @@ export function webModel(model: Model, accepted?: ToolResult[]): Model {
 			}
 		}
 		const { visible, contextFor, cite, waitingForPage } = evidence(
-			results,
+			all,
 			turn.results,
 		);
 		const request = {

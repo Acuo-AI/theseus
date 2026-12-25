@@ -48,3 +48,13 @@ export function attachmentContext(
 	signal?.throwIfAborted();
 	return JSON.stringify({ attachments, stdin });
 }
+
+export function appendAttachments(context: string | undefined, extra: string) {
+	if (!context) return extra;
+	const prior = JSON.parse(context);
+	const next = JSON.parse(extra);
+	return JSON.stringify({
+		...prior,
+		attachments: [...prior.attachments, ...next.attachments],
+	});
+}

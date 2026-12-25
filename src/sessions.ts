@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { projectRoot } from "./file-paths.ts";
+import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -45,7 +46,7 @@ type Activity = {
 	changes: (ApprovalLabel | null)[];
 	unconfirmed?: ApprovalLabel[];
 };
-type RequestSettings = {
+export type RequestSettings = {
 	model?: string;
 	connection?: Json;
 	deferred?: string;
@@ -164,6 +165,24 @@ export function listSessions(options: SessionScope = {}): SessionSummary[] {
 			ORDER BY bounds.end DESC
 		`)
 			.all();
+		if (
+			db
+				.prepare(
+					"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='waiting'",
+				)
+				.get()
+		) {
+			const saved = db
+				.prepare(`
+				SELECT w.session AS id,w.input AS title,w.input AS lastInput
+				FROM waiting AS w
+				WHERE w.position=(SELECT min(position) FROM waiting WHERE session=w.session)
+				AND NOT EXISTS (SELECT 1 FROM turns WHERE session=w.session)
+				ORDER BY w.position DESC
+			`)
+				.all();
+			rows.unshift(...saved);
+		}
 		return rows.map(({ id, title, lastInput, lastAnswer }) => ({
 			id: String(id),
 			title: String(title),
@@ -212,7 +231,7 @@ function transcript(db: DatabaseSync, id: string) {
 			json_extract(state, '$.status') AS status,
 			CASE WHEN json_extract(state, '$.status') = 'answered'
 				THEN json_extract(state, '$.candidate') END AS answer
-		FROM turns WHERE session=? ORDER BY position
+		FROM turns WHERE session=? AND json_extract(state,'$.superseded') IS NULL ORDER BY position
 	`)
 		.all(id)
 		.map(({ run, input, status, answer }) => {
@@ -305,8 +324,11 @@ export function openSession(options: SessionOptions = {}) {
 				.get(id),
 		);
 	let lock: DatabaseSync;
+	let queue: ReturnType<typeof createQueue>;
 	try {
-		if (options.id !== undefined) check(last(), unavailable);
+		queue = createQueue(db, id, save);
+		if (options.id !== undefined)
+			check(last() || queue.waiting().length, unavailable);
 		lock = acquire(path, id);
 	} catch (error) {
 		db.close();
@@ -378,6 +400,7 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	function add(state: Turn, external: boolean) {
+		queue.take(state.runId);
 		const prior = last();
 		check(
 			!prior || finished(prior.state),
@@ -529,7 +552,7 @@ export function openSession(options: SessionOptions = {}) {
 			owner?.store ?? store,
 			target,
 			runId,
-			(actual, offset, batch, releasing) => {
+			(actual, offset, batch, releasing, reconciling) => {
 				if (!actual && !owner?.journal && !pending) {
 					const prior = handoff(runId);
 					check(
@@ -548,7 +571,27 @@ export function openSession(options: SessionOptions = {}) {
 				}
 				check(target === actual, mismatch);
 				const prior = verify(runId, offset, batch);
-				check(prior.source === source && prior.offset <= offset, mismatch);
+				check(prior.source === source, mismatch);
+				if (prior.offset > offset) {
+					const saved = entry(runId);
+					check(
+						reconciling &&
+							batch &&
+							saved &&
+							!saved.external &&
+							offset + batch.entries.length <= prior.offset &&
+							batch.entries.every(
+								(item, i) =>
+									(item.kind === "stored" || item.kind === "confirmed") &&
+									isDeepStrictEqual(
+										item.call,
+										saved.state.results[offset + i]?.call,
+									),
+							),
+						mismatch,
+					);
+					return;
+				}
 				if (!batch) return;
 				if (releasing)
 					check(batch.entries[releasing.index]?.kind === "started", mismatch);
@@ -586,51 +629,49 @@ export function openSession(options: SessionOptions = {}) {
 		return state;
 	}
 
+	function write(next: RunState, previous: number) {
+		const prior = load(next.runId);
+		if (
+			(prior?.revision ?? 0) !== previous ||
+			next.revision !== previous + 1 ||
+			(prior && finished(prior))
+		)
+			return false;
+		const review = active.get(next.runId)?.review;
+		if (review && next.status === "answered" && next.candidate !== undefined)
+			next = {
+				...next,
+				candidate: review(next.candidate, structuredClone(next.results)),
+			};
+		if (prior) replace(next);
+		else add(next, false);
+		if (
+			next.pending.length &&
+			!prior?.pending.length &&
+			handoff(next.runId).source === "session"
+		) {
+			const batch: RecoveryRecord = {
+				version: next.version,
+				runId: next.runId,
+				offset: next.results.length,
+				revision: 1,
+				tools: next.tools,
+				entries: next.pending.map((call) => ({ kind: "ready", call })),
+				failures: [],
+				userRetries: 0,
+			};
+			db.prepare(
+				"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
+			).run(id, next.runId, batch.offset, JSON.stringify(batch));
+			remember(batch);
+		}
+		return true;
+	}
+
 	const store: Store = {
 		load,
 		commit(next, previous) {
-			const committed = save(() => {
-				const prior = load(next.runId);
-				if (
-					(prior?.revision ?? 0) !== previous ||
-					next.revision !== previous + 1 ||
-					(prior && finished(prior))
-				)
-					return false;
-				const review = active.get(next.runId)?.review;
-				if (
-					review &&
-					next.status === "answered" &&
-					next.candidate !== undefined
-				)
-					next = {
-						...next,
-						candidate: review(next.candidate, structuredClone(next.results)),
-					};
-				if (prior) replace(next);
-				else add(next, false);
-				if (
-					next.pending.length &&
-					!prior?.pending.length &&
-					handoff(next.runId).source === "session"
-				) {
-					const batch: RecoveryRecord = {
-						version: next.version,
-						runId: next.runId,
-						offset: next.results.length,
-						revision: 1,
-						tools: next.tools,
-						entries: next.pending.map((call) => ({ kind: "ready", call })),
-						failures: [],
-						userRetries: 0,
-					};
-					db.prepare(
-						"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
-					).run(id, next.runId, batch.offset, JSON.stringify(batch));
-					remember(batch);
-				}
-				return true;
-			});
+			const committed = save(() => write(next, previous));
 			if (committed && finished(next)) release(next.runId);
 			return committed;
 		},
@@ -680,12 +721,14 @@ export function openSession(options: SessionOptions = {}) {
 		save(() => {
 			const turn = last()?.state;
 			if (turn?.runId !== runId || turn.revision !== revision) return;
+			const revised =
+				turn.status !== "running" && !!queue.forRun(runId)?.previous.length;
 			db.prepare(`
 				INSERT INTO activity(session,run,approval,changes,unconfirmed) VALUES (?,?,?,?,?)
 				ON CONFLICT(session,run) DO UPDATE SET
 					approval=excluded.approval,
 					unconfirmed=excluded.unconfirmed,
-					changes=CASE WHEN json_array_length(excluded.changes) > json_array_length(activity.changes)
+					changes=CASE WHEN ? OR json_array_length(excluded.changes) > json_array_length(activity.changes)
 						OR (json_type(activity.changes,'$[0]')='text' AND json_array_length(excluded.changes)=json_array_length(activity.changes))
 						THEN excluded.changes ELSE activity.changes END
 			`).run(
@@ -696,6 +739,7 @@ export function openSession(options: SessionOptions = {}) {
 					: JSON.stringify({ label: approval }),
 				JSON.stringify(changes),
 				JSON.stringify(unconfirmed),
+				Number(revised),
 			);
 		});
 	}
@@ -876,6 +920,7 @@ export function openSession(options: SessionOptions = {}) {
 		const binding = handoff(runId);
 		return (
 			status === "running" &&
+			prior.state.candidate === undefined &&
 			!pending.length &&
 			!results.length &&
 			checkpoint === undefined &&
@@ -885,39 +930,52 @@ export function openSession(options: SessionOptions = {}) {
 		);
 	}
 
+	async function replaceInput(owner?: Owner) {
+		const previous = last();
+		const message = "Resume or cancel the unfinished request first.";
+		check(
+			previous &&
+				!previous.external &&
+				owner?.store === store &&
+				canReplacePrompt(),
+			message,
+		);
+		const { state } = previous;
+		check(
+			await store.commit(
+				{ ...state, status: "cancelled", revision: state.revision + 1 },
+				state.revision,
+			),
+			message,
+		);
+	}
+
 	async function start(
 		input: string,
 		owner?: Owner,
 		settings?: RequestSettings,
 		review?: Review,
 		replacePrompt = false,
+		queued?: string,
 	) {
 		const previous = last();
-		if (replacePrompt) {
-			const message = "Resume or cancel the unfinished request first.";
-			check(
-				previous &&
-					!previous.external &&
-					owner?.store === store &&
-					canReplacePrompt(),
-				message,
-			);
-			const { state } = previous;
-			check(
-				await store.commit(
-					{ ...state, status: "cancelled", revision: state.revision + 1 },
-					state.revision,
-				),
-				message,
-			);
-		} else if (previous && !finished(previous.state)) {
+		if (replacePrompt) await replaceInput(owner);
+		else if (previous && !finished(previous.state)) {
 			const state = await current(owner);
 			check(
 				state && finished(state),
 				"Resume or cancel the unfinished request first.",
 			);
 		}
-		const request = { kind: "start" as const, runId: randomUUID(), input };
+		if (queued) {
+			const first = queue.waiting()[0];
+			check(first?.id === queued && first.input === input, unavailable);
+		}
+		const request = {
+			kind: "start" as const,
+			runId: queued ?? randomUUID(),
+			input,
+		};
 		watch(
 			request.runId,
 			owner,
@@ -978,8 +1036,76 @@ export function openSession(options: SessionOptions = {}) {
 		return { kind: "resume" as const, runId, revision };
 	}
 
+	const requests: ConversationQueue = {
+		add: queue.add,
+		waiting: queue.waiting,
+		load: queue.load,
+		current() {
+			const state = last()?.state;
+			if (state) return queue.forRun(state.runId);
+		},
+		async bind(host, runId, prior, settings) {
+			const owner = { journal: host.journal, engine: host.engine };
+			if (prior) {
+				for (const attempt of [...prior.previous, prior.current]) {
+					if (attempt.pending.length || attempt.runId === runId)
+						await validate(attempt, owner);
+				}
+			}
+			watch(
+				runId,
+				owner,
+				!!prior?.current.pending.length && prior.current.runId === runId,
+				undefined,
+				undefined,
+				settings,
+			);
+		},
+		commit(state, previous, visible) {
+			const committed = queue.commit(state, previous, (prior) => {
+				if (prior && prior.current.runId !== visible.runId) {
+					const current = last()?.state;
+					check(current?.runId === prior.current.runId, mismatch);
+					const superseded = {
+						...current,
+						status: "cancelled" as const,
+						candidate: undefined,
+						superseded: true,
+					};
+					replace(superseded);
+				}
+				const turn: RunState =
+					visible.status === "answered"
+						? { ...visible, status: "running" }
+						: visible;
+				check(write(turn, turn.revision - 1), mismatch);
+			});
+			if (committed && visible.status === "cancelled") release(visible.runId);
+			return committed;
+		},
+		deliver({ runId, revision }) {
+			save(() => {
+				const turn = last()?.state;
+				const current = queue.forRun(runId)?.current;
+				check(
+					turn?.runId === runId &&
+						turn.revision === revision &&
+						turn.status === "running" &&
+						typeof turn.candidate === "string" &&
+						current?.status === "answered" &&
+						current.revision === revision,
+					mismatch,
+				);
+				replace({ ...turn, status: "answered" });
+			});
+			release(runId);
+		},
+	};
+
 	return {
 		id,
+		requests,
+		replaceInput,
 		store,
 		journal,
 		history,

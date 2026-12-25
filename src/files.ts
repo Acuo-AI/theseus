@@ -49,6 +49,7 @@ export function projectRead(name: string) {
 type Access = ReturnType<ManagedTool["access"]>;
 type Options = FileScope & {
 	access?(operation: FileOperation, target?: string): Access;
+	previousRuns?(runId: string): string[];
 };
 
 function definition(name: FileOperation): Tool {
@@ -144,9 +145,9 @@ function locate(
 	}
 }
 
-export function fileActivity(scope: FileScope) {
+export function fileActivity(scope: Options) {
 	const space = fileSpace(scope);
-	const records = fileRecords(space.root, space.directory);
+	const records = fileRecords(space.root, space.directory, scope.previousRuns);
 	return {
 		propose(runId: string, calls: readonly ToolCall[]) {
 			for (const call of calls) {
@@ -169,10 +170,11 @@ export function fileActivity(scope: FileScope) {
 
 export function fileTools({
 	access = () => "ask",
+	previousRuns,
 	...scope
 }: Options = {}): ManagedTool[] {
 	const space = fileSpace(scope);
-	const records = fileRecords(space.root, space.directory);
+	const records = fileRecords(space.root, space.directory, previousRuns);
 
 	function list(target: FileTarget) {
 		if (target.type !== "directory") throw new FileError(errors.folder);

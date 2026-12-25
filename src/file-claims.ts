@@ -354,7 +354,7 @@ function finalWrites(root: string, results: ToolResult[], files?: Activity) {
 		for (const previous of writes) {
 			if (
 				previous.path !== path ||
-				previous.result.runId !== result.runId ||
+				(previous.result.runId !== result.runId && !passage && !creating) ||
 				!previous.version
 			)
 				continue;

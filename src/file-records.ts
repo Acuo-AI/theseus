@@ -18,7 +18,11 @@ type FileResult = {
 	passage?: { offset: number; source: string };
 };
 
-export function fileRecords(root: string, directory: string) {
+export function fileRecords(
+	root: string,
+	directory: string,
+	previousRuns?: (runId: string) => string[],
+) {
 	const file = join(directory, "files.sqlite");
 
 	function use<T>(action: (db: DatabaseSync) => T) {
@@ -118,25 +122,30 @@ export function fileRecords(root: string, directory: string) {
 		file: FileTarget | FileError,
 	) {
 		if (call.name !== "edit_file" || file instanceof FileError) return;
-		const path = resource(runId, resolve(root, String(call.arguments.path)));
-		const target = resource(runId, file.target);
-		const last = db
-			.prepare(`
+		const path = resolve(root, String(call.arguments.path));
+		const latest = db.prepare(`
 			SELECT snapshot FROM operations
 			WHERE (path=? OR target=?) AND snapshot IS NOT NULL
 			ORDER BY rowid DESC LIMIT 1
-		`)
-			.get(path, target);
-		if (last)
-			return last.snapshot === snapshot(runId, file)
-				? undefined
-				: String(last.snapshot);
-		const attachment = db
-			.prepare(
-				"SELECT version FROM selections WHERE (id=? OR target=?) AND version<>? LIMIT 1",
-			)
-			.get(path, target, selectionVersion(file));
-		return attachment ? String(attachment.version) : undefined;
+		`);
+		const selected = db.prepare(
+			"SELECT version FROM selections WHERE id=? OR target=?",
+		);
+		const version = selectionVersion(file);
+		for (const id of runs(runId)) {
+			const pathId = resource(id, path);
+			const target = resource(id, file.target);
+			const last = latest.get(pathId, target);
+			if (last)
+				return last.snapshot === snapshot(id, file)
+					? undefined
+					: String(last.snapshot);
+			const attachments = selected.all(pathId, target);
+			if (attachments.length) {
+				const conflict = attachments.find((row) => row.version !== version);
+				return conflict ? String(conflict.version) : undefined;
+			}
+		}
 	}
 
 	function remember(
@@ -155,7 +164,7 @@ export function fileRecords(root: string, directory: string) {
 		use((db) => {
 			db.prepare(
 				"INSERT OR IGNORE INTO attachments(scope,target) VALUES(?,?)",
-			).run(resource(runId, ""), target);
+			).run(resource(runId, ""), resource("", file.target));
 			if (!inside(root, file.target)) return;
 			remember(
 				db,
@@ -167,32 +176,44 @@ export function fileRecords(root: string, directory: string) {
 	}
 
 	function attachmentCount(runId: string) {
-		return use((db) =>
-			Number(
-				db
-					.prepare("SELECT COUNT(*) AS total FROM attachments WHERE scope=?")
-					.get(resource(runId, ""))?.total,
-			),
-		);
+		return use((db) => {
+			const selected = db.prepare(
+				"SELECT target FROM attachments WHERE scope=?",
+			);
+			const targets = new Set<string>();
+			for (const id of runs(runId))
+				for (const row of selected.all(resource(id, "")))
+					targets.add(String(row.target));
+			return targets.size;
+		});
+	}
+
+	function runs(runId: string) {
+		return [runId, ...(previousRuns?.(runId) ?? [])];
 	}
 
 	function attached({ runId, outcome }: ToolResult, name: string) {
 		if (outcome.kind !== "effect" || typeof outcome.receipt.path !== "string")
 			return false;
-		const target = resource(runId, resolve(root, outcome.receipt.path));
-		const named = name && resource(runId, resolve(root, name));
+		const path = resolve(root, outcome.receipt.path);
+		const history = runs(runId);
 		const short = name === basename(outcome.receipt.path);
 		return use((db) => {
-			if (named) {
-				const exact = db
-					.prepare("SELECT target FROM selections WHERE id=? OR target=?")
-					.get(named, named);
-				if (exact) return exact.target === target;
+			if (name) {
+				const named = db.prepare(
+					"SELECT target FROM selections WHERE id=? OR target=?",
+				);
+				for (const id of history) {
+					const key = resource(id, resolve(root, name));
+					const exact = named.get(key, key);
+					if (exact) return exact.target === resource(id, path);
+				}
 				if (!short) return false;
 			}
-			return !!db
-				.prepare("SELECT 1 FROM selections WHERE target=? LIMIT 1")
-				.get(target);
+			const selected = db.prepare(
+				"SELECT 1 FROM selections WHERE target=? LIMIT 1",
+			);
+			return history.some((id) => selected.get(resource(id, path)));
 		});
 	}
 

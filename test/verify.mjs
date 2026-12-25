@@ -220,8 +220,13 @@ function install(record, step) {
 				JSON.stringify({ private: true }),
 			);
 			cpSync(installed, join(project, installed), { recursive: true });
-			for (const file of ["session-host.mjs", "recovery-host.mjs"])
+			for (const file of [
+				"session-host.mjs",
+				"steering-host.mjs",
+				"recovery-host.mjs",
+			])
 				copyFileSync(file, join(project, file));
+			run("steering.mjs", join(project, "steering-host.mjs"));
 			run(
 				"session-handoffs.mjs",
 				"installed",
