@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -17,6 +18,63 @@ type ProcessTree = Map<
 	number,
 	{ parent: number; group: number; started: string }
 >;
+
+function linuxOutputs(pid: number) {
+	const sockets: string[] = [];
+	for (const fd of [1, 2]) {
+		try {
+			const file = statSync(`/proc/${pid}/fd/${fd}`, { bigint: true });
+			if (file.isSocket()) sockets.push(`${file.dev}:${file.ino}`);
+		} catch {}
+	}
+	return sockets;
+}
+
+async function macWriters(root: number) {
+	const sockets = (...fields: string[]) =>
+		promisify(execFile)("/usr/sbin/lsof", ["-nP", "-a", "-U", ...fields], {
+			encoding: "utf8",
+			env: { LC_ALL: "C" },
+		});
+	const [controller, command, descriptors] = await Promise.all([
+		sockets("-p", String(process.pid), "-Fpd"),
+		sockets("-p", String(root), "-d", "1,2", "-Fpdn"),
+		sockets("-d", "1,2", "-Fpd"),
+	]);
+	const local = new Set(controller.stdout.split("\n"));
+	const owned = new Set<string>();
+	for (const [, device, peer] of command.stdout.matchAll(
+		/^(d0x[\da-f]+)\nn->(0x[\da-f]+)$/gim,
+	)) {
+		if (local.has(`d${peer}`) && !/^d0x0+$/i.test(device)) owned.add(device);
+	}
+	const writers = new Set<number>();
+	let pid = 0;
+	for (const line of descriptors.stdout.split("\n")) {
+		if (line.startsWith("p")) pid = Number(line.slice(1));
+		else if (owned.has(line)) writers.add(pid);
+	}
+	return writers;
+}
+
+type OutputWriters = (rows: ProcessTree) => Set<number> | Promise<Set<number>>;
+
+function outputWriters(root?: number): OutputWriters | undefined {
+	if (!root) return;
+	if (process.platform === "darwin") return () => macWriters(root);
+	if (process.platform === "linux") {
+		const owned = linuxOutputs(root);
+		if (owned.length)
+			return (rows: ProcessTree) => {
+				const writers = new Set<number>();
+				for (const pid of rows.keys()) {
+					if (linuxOutputs(pid).some((socket) => owned.includes(socket)))
+						writers.add(pid);
+				}
+				return writers;
+			};
+	}
+}
 
 async function processes() {
 	for (const path of ["/bin/ps", "/usr/bin/ps"]) {
@@ -45,9 +103,15 @@ async function signalTree(
 	child: ChildProcess,
 	root: number,
 	signal: NodeJS.Signals,
-	previous?: ProcessTree,
+	{ previous, outputs }: { previous?: ProcessTree; outputs?: OutputWriters },
 ) {
 	const rows = await processes();
+	let writers: Set<number> | undefined;
+	if (rows && outputs) {
+		try {
+			writers = await outputs(rows);
+		} catch {}
+	}
 	const running = child.exitCode === null && child.signalCode === null;
 	const tree: ProcessTree = new Map();
 	const targets = new Set<number>();
@@ -56,7 +120,11 @@ async function signalTree(
 		const pending: number[] = [];
 		for (const [pid, row] of rows) {
 			const ownedGroup = row.group === root && (running || !rows.has(root));
-			if (ownedGroup || previous?.get(pid)?.started === row.started)
+			if (
+				ownedGroup ||
+				previous?.get(pid)?.started === row.started ||
+				(running && writers?.has(pid))
+			)
 				pending.push(pid);
 			const siblings = children.get(row.parent) ?? [];
 			siblings.push(pid);
@@ -82,7 +150,7 @@ async function signalTree(
 	return rows ? tree : undefined;
 }
 
-async function stopTree(child: ChildProcess) {
+async function stopTree(child: ChildProcess, outputs?: OutputWriters) {
 	const pid = child.pid;
 	if (!pid || pid <= 1) return;
 	if (process.platform === "win32") {
@@ -103,9 +171,9 @@ async function stopTree(child: ChildProcess) {
 		}
 		return;
 	}
-	const tree = await signalTree(child, pid, "SIGTERM");
+	const tree = await signalTree(child, pid, "SIGTERM", { outputs });
 	await delay(250);
-	await signalTree(child, pid, "SIGKILL", tree);
+	await signalTree(child, pid, "SIGKILL", { previous: tree });
 }
 
 export function emptyObservation(): Observation {
@@ -145,11 +213,12 @@ export async function runChild(
 	} catch {
 		return observation;
 	}
+	const outputs = outputWriters(child.pid);
 	let stopping: Promise<void> | undefined;
 	let stopError: unknown;
 	function stop() {
 		observation.stopped = true;
-		stopping ??= stopTree(child).catch((error) => {
+		stopping ??= stopTree(child, outputs).catch((error) => {
 			stopError = error;
 		});
 	}

@@ -89,22 +89,45 @@ function fixture(t: TestContext) {
 		} else if (task === "write") {
 			fs.appendFileSync("change", "one\n");
 		} else if (task === "tree") {
-			const child = spawn(process.execPath, [__filename, "leaf"], {
+			const handoff = args[0] === "handoff";
+			const child = spawn(process.execPath, [__filename, handoff ? "launcher" : "leaf"], {
 				detached: args[0] === "detached",
 				windowsHide: true,
 				stdio: ["ignore", "inherit", "inherit"]
 			});
 			fs.writeFileSync("root", String(process.pid));
-			process.on("SIGTERM", () => {});
-			child.once("close", () => process.exit(0));
+			if (handoff) {
+				child.once("exit", () => fs.writeFileSync("released", ""));
+				setInterval(() => {
+					if (fs.existsSync("finished")) process.exit(0);
+				}, 10);
+				setTimeout(() => process.exit(8), 5000).unref();
+			} else {
+				process.on("SIGTERM", () => {});
+				child.once("close", () => process.exit(0));
+			}
+		} else if (task === "launcher") {
+			fs.writeFileSync("launcher", String(process.pid));
+			spawn(process.execPath, [__filename, "leaf", "handoff"], {
+				detached: true,
+				windowsHide: true,
+				stdio: ["ignore", "inherit", "inherit"]
+			}).unref();
 		} else if (task === "leaf") {
 			fs.writeFileSync("leaf", String(process.pid));
 			fs.appendFileSync("change", "one\n");
 			setTimeout(() => {
+				fs.writeFileSync("finished", "done");
 				fs.appendFileSync("change", "two\n");
 				process.exit(7);
-			}, 5000);
-			console.log("written");
+			}, 2000);
+			if (args[0] === "handoff") {
+				const gate = setInterval(() => {
+					if (!fs.existsSync("released")) return;
+					clearInterval(gate);
+					console.log("written");
+				}, 10);
+			} else console.log("written");
 		} else if (task === "wait") {
 			process.on("SIGTERM", () => {});
 			setTimeout(() => process.exit(7), 20000);
@@ -596,7 +619,10 @@ test("a competing worker cannot repeat a running command even if the child ignor
 	assert.equal(f.open().tool.record(request)?.stopped, true);
 });
 
-async function stopTree(t: TestContext, group: "shared" | "detached") {
+async function stopTree(
+	t: TestContext,
+	group: "shared" | "detached" | "handoff",
+) {
 	const f = fixture(t);
 	const sibling = spawn(
 		process.execPath,
@@ -607,7 +633,7 @@ async function stopTree(t: TestContext, group: "shared" | "detached") {
 		{
 			cwd: f.cwd,
 			env: f.scope.env,
-			stdio: ["pipe", "ignore", "ignore"],
+			stdio: ["pipe", "pipe", "pipe"],
 		},
 	);
 	const close = once(sibling, "close");
@@ -626,8 +652,12 @@ async function stopTree(t: TestContext, group: "shared" | "detached") {
 	assert.equal(verdict.status, "cancelled");
 	assert.equal(verdict.results[0].outcome.kind, "effect");
 	assert.equal(f.open().tool.record(request)?.stopped, true);
+	assert.equal(existsSync(join(f.cwd, "finished")), false);
 	assert.equal(readFileSync(f.changed, "utf8"), "one\n");
-	for (const name of ["root", "leaf"]) {
+	const handoff = group === "handoff";
+	for (const name of handoff
+		? ["root", "launcher", "leaf"]
+		: ["root", "leaf"]) {
 		const pid = Number(readFileSync(join(f.cwd, name), "utf8"));
 		assert.ok(Number.isSafeInteger(pid) && pid > 0);
 		for (let i = 0; i < 100; i++) {
@@ -643,7 +673,10 @@ async function stopTree(t: TestContext, group: "shared" | "detached") {
 	assert.equal(sibling.exitCode, null);
 	sibling.stdin.end();
 	assert.deepEqual(await close, [0, null]);
-	assert.equal(readFileSync(f.starts, "utf8"), "tree\nleaf\n");
+	assert.equal(
+		readFileSync(f.starts, "utf8"),
+		handoff ? "tree\nlauncher\nleaf\n" : "tree\nleaf\n",
+	);
 }
 
 test("Stop reaches a waiting descendant and preserves its change while a sibling survives", (t) =>
@@ -651,3 +684,7 @@ test("Stop reaches a waiting descendant and preserves its change while a sibling
 
 test("Stop reaches a helper in its own process group and leaves its sibling alone", (t) =>
 	stopTree(t, "detached"));
+
+if (process.platform !== "win32")
+	test("Stop reaches a separate POSIX process group after its launcher exits", (t) =>
+		stopTree(t, "handoff"));

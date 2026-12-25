@@ -51,21 +51,44 @@ if (mode === "echo") {
 	console.log("success");
 	console.error("failed check");
 	process.exitCode = 7;
-} else if (mode === "tree") {
-	const child = spawn(process.execPath, [__filename, "leaf"], {
+} else if (mode === "tree" || mode === "handoff") {
+	const handoff = mode === "handoff";
+	const child = spawn(
+		process.execPath,
+		[__filename, handoff ? "launcher" : "leaf", mode],
+		{
+			detached: !handoff,
+			windowsHide: true,
+			stdio: ["ignore", "inherit", "inherit"],
+		},
+	);
+	writeFileSync("root", String(process.pid));
+	if (handoff) {
+		child.once("exit", () => writeFileSync("launcher exited", ""));
+		setInterval(() => {
+			if (existsSync("done")) process.exit(0);
+		}, 10);
+		setTimeout(() => process.exit(8), 5000).unref();
+	} else child.once("close", () => process.exit(0));
+} else if (mode === "launcher") {
+	writeFileSync("launcher", String(process.pid));
+	spawn(process.execPath, [__filename, "leaf", "handoff"], {
 		detached: true,
 		windowsHide: true,
 		stdio: ["ignore", "inherit", "inherit"],
-	});
-	writeFileSync("root", String(process.pid));
-	child.once("close", () => process.exit(0));
+	}).unref();
 } else if (mode === "leaf") {
 	writeFileSync("leaf", String(process.pid));
-	appendFileSync("tree.change", "one\n");
+	appendFileSync(`${args[0]}.change`, "one\n");
 	process.on("SIGTERM", () => {});
-	console.log("child ready");
+	const ready = setInterval(() => {
+		if (args[0] === "handoff" && !existsSync("launcher exited")) return;
+		clearInterval(ready);
+		console.log("child ready");
+	}, 10);
 	setTimeout(() => {
-		appendFileSync("tree.change", "two\n");
+		appendFileSync(`${args[0]}.change`, "two\n");
+		writeFileSync("done", "done");
 		process.exit(7);
 	}, 5000);
 } else {
