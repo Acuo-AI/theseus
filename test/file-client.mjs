@@ -44,6 +44,11 @@ const claim = "Done. I created update.txt.";
 const unsupported = [
 	["Create update.txt with the word ready.", claim],
 	["Create README.", "I created `README`."],
+	["Update plan.txt.", "All set, I updated plan.txt."],
+	[
+		"Change the time in plan.txt.",
+		"The time in plan.txt has been changed from 08:45 to 09:20.",
+	],
 	[
 		"Change 08:45 to 09:20 in checklist.txt.",
 		"I replaced 08:45 with 09:20 in checklist.txt.",
@@ -77,17 +82,19 @@ function verifyFiles() {
 			)
 			.all()
 			.map((row) => JSON.parse(row.outcome).receipt);
+		const saved = {
+			path: filename,
+			bytes: Buffer.byteLength(updated),
+			sha256: digest(updated),
+		};
 		assert.deepEqual(receipts, [
 			{
 				path: "new note.txt",
 				bytes: Buffer.byteLength(draftBody),
 				sha256: digest(draftBody),
 			},
-			{
-				path: filename,
-				bytes: Buffer.byteLength(updated),
-				sha256: digest(updated),
-			},
+			saved,
+			saved,
 		]);
 	} finally {
 		db.close();
@@ -95,8 +102,10 @@ function verifyFiles() {
 	const confirmed = listSessions(scope)
 		.flatMap(({ id }) => previewSession(scope, id))
 		.filter((turn) => turn.changes.length > 0);
-	assert.equal(confirmed.length, 2);
+	assert.equal(confirmed.length, 3);
 	assert.deepEqual(confirmed[0].changes, [effect]);
+	assert.deepEqual(confirmed[1].changes, [effect]);
+	assert.equal(confirmed[1].answer, unconfirmed);
 }
 
 async function headless(args, code = 0, input = "") {
@@ -351,7 +360,14 @@ async function testFiles() {
 		assert.doesNotMatch(JSON.stringify(preview().turn), /Bearer|hidden-value/);
 		assert.ok(!existsSync(join(project, "protected.txt")));
 
-		for (const decision of ["decline", "stop", "changed", "revoke", "accept"]) {
+		for (const decision of [
+			"decline",
+			"stop",
+			"changed",
+			"revoke",
+			"misreported",
+			"accept",
+		]) {
 			const chat = launch();
 			await chat.see(idle);
 			request("edit_file", attempt);
@@ -368,16 +384,20 @@ async function testFiles() {
 				await revoker.see(idle);
 				await revoker.leave();
 			}
-			const reply = `I updated "${filename}".`;
+			const saved = decision === "accept" || decision === "misreported";
+			const time = decision === "misreported" ? "10:00" : "09:20";
+			const reply = `I replaced 08:45 with ${time} in "${filename}".`;
 			if (decision !== "stop") answer(reply);
 			const expected =
 				decision === "stop"
 					? "Stopped."
 					: decision === "changed"
 						? "file or its path changed"
-						: decision === "accept"
-							? reply
-							: "Permission was denied.";
+						: decision === "misreported"
+							? "The result is unconfirmed."
+							: decision === "accept"
+								? reply
+								: "Permission was denied.";
 			await chat.see(
 				expected,
 				decision === "stop"
@@ -392,18 +412,21 @@ async function testFiles() {
 			assert.match(screen, /With "09:20"/);
 			assert.equal(
 				readFileSync(plan, "utf8"),
-				decision === "accept"
+				saved
 					? updated
 					: decision === "changed"
 						? original.replace("three", "four")
 						: original,
 			);
-			assert.deepEqual(
-				preview().turn.changes,
-				decision === "accept" ? [effect] : [],
-			);
+			assert.deepEqual(preview().turn.changes, saved ? [effect] : []);
 			if (decision !== "accept") assert.ok(!screen.includes(reply));
-			if (decision === "changed") writeFileSync(plan, original);
+			if (saved)
+				assert.equal(
+					preview().turn.answer,
+					decision === "accept" ? reply : unconfirmed,
+				);
+			if (decision === "changed" || decision === "misreported")
+				writeFileSync(plan, original);
 			if (decision === "revoke") {
 				const restore = launch();
 				await restore.see(idle);
@@ -477,6 +500,35 @@ async function testFiles() {
 			{ content: updated, version: digest(updated) },
 		]);
 		assert.equal(preview().turn.changes.length, 0);
+		if (process.platform !== "win32") {
+			const tickets = join(project, "tickets");
+			const alias = join(base, "current tickets");
+			mkdirSync(tickets);
+			symlinkSync(tickets, alias, "dir");
+			const selected = `${alias}/..`;
+			const gate = "The schedule was updated to K4.";
+			writeFileSync(join(tickets, "boarding.txt"), gate);
+			request("read_file", { path: "tickets/boarding.txt" });
+			answer(gate);
+			assert.deepEqual(
+				await headless(["--project", selected, "Where is boarding?"]),
+				{
+					type: "result",
+					outcome: "answered",
+					effects: 0,
+					answer: gate,
+				},
+			);
+			const read = requests
+				.at(-1)
+				.messages.find((message) => message.role === "tool");
+			assert.equal(JSON.parse(read.content).content, gate);
+			assert.equal(preview().turn.answer, gate);
+			assert.deepEqual(
+				listSessions({ ...scope, project: selected }),
+				listSessions(scope),
+			);
+		}
 		const elsewhere = join(base, "elsewhere");
 		mkdirSync(elsewhere);
 		request("list_directory", { path: "." });
@@ -522,12 +574,15 @@ async function testFiles() {
 			answer(reply);
 			await clean.see("The result is unconfirmed.", `${prompt}\r`);
 			await clean.see(idle);
-			assert.doesNotMatch(await clean.leave(), /Done\.|I created|I replaced/);
+			assert.doesNotMatch(
+				await clean.leave(),
+				/Done\.|I created|I replaced|I updated|has been changed/,
+			);
 			assert.equal(preview().turn.answer, unconfirmed);
 			assert.deepEqual(preview().turn.changes, []);
 		}
 		assert.equal(requests.length, total + 2 * unsupported.length);
-		for (const path of ["update.txt", "README", "checklist.txt"])
+		for (const path of ["update.txt", "README", "checklist.txt", "plan.txt"])
 			assert.ok(!existsSync(join(project, path)));
 		assert.equal(calls.length, 0);
 	} finally {

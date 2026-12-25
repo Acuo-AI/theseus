@@ -51,7 +51,9 @@ Run `mise run test` for the installed checks, the real terminal on Linux and mac
 
 Run `mise run test` with the [file tests](test/files.test.ts) and [installed checks](test/file-client.mjs). Use temporary folders and the scripted connection. Compare what the model receives with the selected files, then check the saved conversation and actual bytes. Exercise out-of-project links and a competing save after each read, create and edit. Keep the old passage in the competing version. Fill an empty file, then try the same replacement in a nonempty file. Stop, revoke permission or change the saved request while the write is staged. Verify the original bytes and check for leftover temporary files. Check the receipts after a lost reply, an upgrade and a rollback.
 
-Compare a read-only answer about when a file was created with a claim that the model just created an extensionless file or replaced a passage. Only a verified write to the right path supports a claim of a new change.
+Open a project by its real path and through a directory link. Confirm that the files, permissions and conversations agree. On POSIX include a link followed by `..` in the project path.
+
+Compare a read-only answer about when a file was created with a claim that the model just created an extensionless file or replaced a passage. Test a reply that names the correct file and gives the wrong replacement. Verify the actual edit remains in the file and the saved conversation flags the discrepancy.
 
 When changing the approval prompt, verify the exact path, old text and replacement in the decision. Keep the text out of session previews. Test a reply claiming a change with no calls and with an approved write to a different file. Check streamed output and saved answers as well as the final result.
 

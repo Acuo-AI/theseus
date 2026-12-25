@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
-import type { ToolResult } from "./index.js";
+import { projectRoot } from "./file-paths.ts";
+import type { ToolCall, ToolResult } from "./index.js";
 
 const operations = {
 	create_file: ["created", "generated"],
@@ -18,7 +19,7 @@ const markers = [...verbs, "done"];
 const completion = new RegExp(`\\b(?:${markers.join("|")})\\b`, "i");
 const action = `(${verbs.join("|")})`;
 const separator = new RegExp(
-	`\\n|(?<=[.!?])\\s+|\\s+and\\s+(?=(?:I|we|${verbs.join("|")})\\s)`,
+	`\\n|(?<=[.!?])\\s+|(?:[,;:]\\s+|\\s+and\\s+)(?=(?:(?:I|we)(?:['’]ve| have)?|${verbs.join("|")})\\s)`,
 	"i",
 );
 const active = new RegExp(
@@ -30,7 +31,7 @@ const active = new RegExp(
 const passive = new RegExp(
 	"^(.+?)\\s+(?:has been|was|is|have been|were)\\s+(?:(?:just|now|successfully)\\s+)*" +
 		action +
-		"(?=[.!]|$|\\s+(?:successfully|as requested|with|to|for)\\b)(.*)$",
+		"(?=[.!]|$|\\s+(?:successfully|as requested|with|from|to|for)\\b)(.*)$",
 	"i",
 );
 const history =
@@ -38,10 +39,18 @@ const history =
 const file =
 	/^(?:(?:a|an|the|your|new|requested|existing|updated)\s+)*(?:file|document)\b(?:\s+(?:called|named))?[\s:]*/i;
 
-function targetOf(object: string, verb: string) {
-	const clean = object.replace(/[.!]+$/u, "").trim();
-	const labels = clean.split(/\s+(?:to|in|inside|within|into|at|as)\s+/i);
-	const location = /\s+(?:in|inside|within)\s+(.+)/i.exec(clean)?.[1];
+const locationPhrase =
+	/\s+(?:in|inside|within)\s+(.+?)(?=\s+(?:from|to|with)\s+|$)/i;
+const changesText = /^(?:changed|replaced|edited|updated|modified)$/;
+
+type Replacement = { before?: string; after: string };
+
+function targetOf(clean: string, verb: string) {
+	const location = locationPhrase.exec(clean)?.[1];
+	const subject = changesText.test(verb)
+		? clean.split(/\s+(?:from|to|with)\s+/i, 1)[0]
+		: clean;
+	const labels = subject.split(/\s+(?:to|in|inside|within|into|at|as)\s+/i);
 	if (location && operations.edit_file.includes(verb)) labels.unshift(location);
 	const direct = /^(?:created|generated|edited|saved|updated|modified)$/.test(
 		verb,
@@ -73,13 +82,16 @@ function targetOf(object: string, verb: string) {
 		const path = quoted ?? plain ?? bare ?? label.split(/\s+/, 1)[0];
 		if (
 			!path ||
+			/https?:\/\//i.test(path) ||
 			/^(?:if|when|whether|once|before|after|until|how)\s|\s(?:about|of|using|for|like|from)\s/i.test(
 				path,
 			)
 		)
 			continue;
 		const code =
-			quoted && title.startsWith("\x60") && !/\s+with\s+/i.test(label);
+			quoted &&
+			title.startsWith("\x60") &&
+			!/^\S+\s+(?:with|to)\s+/i.test(clean);
 		const named = (quoted || bare) && (direct || phrase === location || code);
 		if (
 			named ||
@@ -89,6 +101,40 @@ function targetOf(object: string, verb: string) {
 			return path.replaceAll("\0", " ");
 	}
 	return implicit;
+}
+
+function literal(value: string) {
+	return value.replace(/^["'“‘\x60]|["'”’\x60]$/gu, "").replaceAll("\0", " ");
+}
+
+function replacement(object: string, verb: string): Replacement | undefined {
+	if (!changesText.test(verb)) return;
+	const text = object
+		.replace(locationPhrase, "")
+		.replace(/\s+(?:as requested|for you|successfully)$/i, "");
+	const pair =
+		/\bfrom\s+(.+?)\s+to\s+(.+)$/i.exec(text) ??
+		(/^(?:changed|replaced)$/.test(verb) && locationPhrase.test(object)
+			? /^(\S+)\s+(?:with|to)\s+(.+)$/i.exec(text)
+			: null);
+	if (pair) return { before: literal(pair[1]), after: literal(pair[2]) };
+	const value = /\s+(?:to|with)\s+(?:read\s+|say\s+)?(\S+)$/i.exec(text)?.[1];
+	if (value && !/^[a-z]+$/.test(value)) return { after: literal(value) };
+}
+
+function matchesReplacement(call: ToolCall, change?: Replacement) {
+	if (!change) return true;
+	const { oldText, newText } = call.arguments;
+	if (typeof oldText !== "string" || typeof newText !== "string") return false;
+	const { before, after } = change;
+	if (before === undefined)
+		return (
+			newText === after || (newText.includes(after) && !oldText.includes(after))
+		);
+	if (oldText === before) return newText === after;
+	return (
+		oldText.includes(before) && oldText.replace(before, () => after) === newText
+	);
 }
 
 function claims(text: string) {
@@ -115,18 +161,21 @@ function claims(text: string) {
 		const object = first?.[2] ?? (second && second[1] + second[3]);
 		if (!verb || !object) continue;
 		for (const part of object.split(/,\s+|\s+and\s+/i)) {
-			const target = targetOf(part, verb);
-			if (target !== undefined) claimed.push({ target, verb });
+			const clean = part.replace(/[.!]+$/u, "").trim();
+			const target = targetOf(clean, verb);
+			if (target !== undefined)
+				claimed.push({ target, verb, change: replacement(clean, verb) });
 		}
 	}
 	return claimed;
 }
 
 export function fileReview(project = process.cwd()) {
+	const root = projectRoot(project);
 	let pending = "";
 	let held = false;
 	function supported(answer: string, results: ToolResult[]) {
-		return claims(answer).every(({ target, verb }) =>
+		return claims(answer).every(({ target, verb, change }) =>
 			results.some(({ call, outcome }) => {
 				if (
 					outcome.kind !== "effect" ||
@@ -138,12 +187,13 @@ export function fileReview(project = process.cwd()) {
 					!operations[call.name].includes(verb)
 				)
 					return false;
+				if (!matchesReplacement(call, change)) return false;
 				return (
 					!target ||
 					[outcome.receipt.path, call.arguments.path].some(
 						(path) =>
 							typeof path === "string" &&
-							resolve(project, path) === resolve(project, target),
+							resolve(root, path) === resolve(root, target),
 					)
 				);
 			}),

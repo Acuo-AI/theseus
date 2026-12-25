@@ -53,6 +53,10 @@ export function failure(error: unknown) {
 
 export type FileScope = { project?: string; directory?: string };
 
+export function projectRoot(project = process.cwd()) {
+	return realpathSync.native(project);
+}
+
 export function inside(folder: string, path: string) {
 	const local = relative(folder, path);
 	return local !== ".." && !local.startsWith(`..${sep}`) && !isAbsolute(local);
@@ -97,7 +101,7 @@ export function fileSpace({
 	project = process.cwd(),
 	directory = join(homedir(), ".theseus"),
 }: FileScope) {
-	const root = realpathSync.native(project);
+	const root = projectRoot(project);
 	const original = identity(statSync(root, { bigint: true }));
 	const privatePath = resolve(directory);
 	function allowed(path: string, explicit: boolean) {
@@ -113,7 +117,7 @@ export function fileSpace({
 	) {
 		const explicit = mode === "select";
 		if (
-			realpathSync.native(project) !== root ||
+			projectRoot(project) !== root ||
 			identity(statSync(root, { bigint: true })) !== original
 		)
 			throw new FileError(errors.changed);

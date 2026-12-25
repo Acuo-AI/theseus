@@ -149,6 +149,13 @@ test("a file change claim needs an effect on the right path from the right opera
 		"I successfully edited ./行程 list.txt.",
 		"Changed 08:45 to 09:00 in 行程 list.txt.",
 		"I replaced 08:45 with 09:00 in 行程 list.txt.",
+		"All set, I updated 行程 list.txt.",
+		"Per your request, I’ve edited `行程 list.txt`.",
+		"The time in 行程 list.txt has been changed from 08:45 to 09:00.",
+		"I updated 行程 list.txt from 08:45 to 09:00.",
+		"I changed the departure in 行程 list.txt to 09:00.",
+		"I updated 行程 list.txt to match.",
+		"I replaced the time in 行程 list.txt with 09:00.",
 		"08:45 was replaced with 09:00 in 行程 list.txt.",
 		"I’ve replaced `08:45` with `09:00` in `行程 list.txt`.",
 		"I changed `08:45` to `09:00` in the file.",
@@ -167,6 +174,13 @@ test("a file change claim needs an effect on the right path from the right opera
 		"I created subfolder/update.txt.",
 		"I created another.txt to reference update.txt.",
 		"I created 行程 list.txt.",
+		"I replaced 08:45 with 10:00 in 行程 list.txt.",
+		"08:45 was replaced with 10:00 in 行程 list.txt.",
+		"I changed `08:45` to `10:00` in the file.",
+		"I updated 行程 list.txt from 07:45 to 09:00.",
+		"The time in 行程 list.txt has been changed from 08:45 to 10:00.",
+		"I changed the departure in 行程 list.txt to 10:00.",
+		"I replaced the time in 行程 list.txt with 10:00.",
 	])
 		assert.equal(review.supported(sentence, [create, edit]), false, sentence);
 	const answer = 'I created update.txt and edited "行程 list.txt".';
@@ -215,6 +229,10 @@ test("a claim about an extensionless file needs a matching receipt", async (t) =
 	const replacement = "I replaced `Ready` with `Go` in `README`.";
 	assert.equal(review.supported(replacement, [create]), false);
 	assert.ok(review.supported(replacement, [edit]));
+	assert.equal(
+		review.supported("I replaced `Ready` with `Wait` in `README`.", [edit]),
+		false,
+	);
 	assert.equal(review.supported("I created `LICENSE`.", [create]), false);
 	assert.equal(review.supported("I created `notes`.", []), false);
 	assert.equal(
@@ -243,6 +261,11 @@ test("instructions, questions, quotations, read-only observations and ordinary r
 		"The file was created with a 08:45 departure.",
 		"checklist.txt was created with an 08:45 departure.",
 		"The file was originally created with an 08:45 departure.",
+		"The schedule was updated to K4.",
+		"The schedule was updated to `B17`.",
+		"The schedule was updated from K4 to K5.",
+		"The schedule at https://example.org/timetable.txt was updated to K4.",
+		"The timetable was updated to K4. See https://example.org/timetable.txt.",
 		"I wrote a summary of update.txt.",
 		"The guide says, “Done. I created update.txt.”",
 		'"I created update.txt."',
@@ -270,6 +293,43 @@ test("instructions, questions, quotations, read-only observations and ordinary r
 		review.progress("Reading the checklist."),
 		"Reading the checklist.",
 	);
+});
+
+test("a project alias shares settings, attachments and receipts with its resolved folder", async (t) => {
+	const f = fixture(t);
+	const alias = join(f.base, "selected trip");
+	const subfolder = join(f.project, "tickets");
+	mkdirSync(subfolder);
+	const windows = process.platform === "win32";
+	symlinkSync(
+		windows ? f.project : subfolder,
+		alias,
+		windows ? "junction" : "dir",
+	);
+	const project = windows ? alias : `${alias}/..`;
+	const scope = { ...f.scope, project };
+	f.settings.change("read_file", f.settings.read("read_file"), { mode: "ask" });
+	assert.deepEqual(
+		createToolSettings(scope).read("read_file"),
+		f.settings.read("read_file"),
+	);
+	const selected = selectAttachment(scope, name);
+	assert.equal(selected.read(), checklist);
+	const edit = await f.open().call(f.request("edit_file", change));
+	assert.ok(edit && edit.outcome.kind === "effect");
+	assert.ok(fileReview(project).supported(`I updated "${f.file}".`, [edit]));
+	const current = selectAttachment(scope, name);
+	const next = join(f.base, "next trip");
+	const nextTickets = join(next, "tickets");
+	mkdirSync(nextTickets, { recursive: true });
+	writeFileSync(join(next, name), checklist);
+	unlinkSync(alias);
+	symlinkSync(
+		windows ? next : nextTickets,
+		alias,
+		windows ? "junction" : "dir",
+	);
+	assert.throws(() => current.read(), /changed/i);
 });
 
 test("one selected attachment keeps instructions and piped data separate and grants no neighboring access", async (t) => {

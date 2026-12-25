@@ -1,15 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	mkdirSync,
-	openSync,
-	realpathSync,
-} from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { projectRoot } from "./file-paths.ts";
 import type { Json } from "./index.js";
 import type { ToolRequest } from "./tools.js";
 
@@ -42,7 +36,7 @@ export function createToolSettings({
 	askInitially,
 }: Scope = {}) {
 	const file = join(directory, "permissions.sqlite");
-	const owner = [realpathSync(project), host ?? null];
+	const owner = [projectRoot(project), host ?? null];
 	const key = (...values: unknown[]) =>
 		createHash("sha256")
 			.update(JSON.stringify([owner, ...values]))

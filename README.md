@@ -91,7 +91,7 @@ Review each proposed line before approving it. The model might skip a line, chan
 
 In chat, type `/attach train checklist.txt` and press Enter. Then ask “When does the train leave?” You can paste the path after typing `/attach `. Repeat the command to add another file. Ctrl+C clears the draft and its attachments. Each attachment gives the selected model or host the file's name and text for this request. Only attach files you're willing to share with that connection. An attachment grants no further access to the file or its folder.
 
-For a script, use `--attach` once per file. Paths are relative to the project folder, which defaults to the current directory. You can also select a file by absolute path. With a prompt, piped text and attachments go in context separately from your question. Hosts receive JSON with an `attachments` array of `name` and `content` pairs and an optional `stdin` string.
+For a script, use `--attach` once per file. Paths are relative to the project folder, which defaults to the current directory. If you select a project through a symbolic link, its files, permissions and conversations all use the folder the link points to. You can also select a file by absolute path. With a prompt, piped text and attachments go in context separately from your question. Hosts receive JSON with an `attachments` array of `name` and `content` pairs and an optional `stdin` string.
 
 ```sh
 npm exec --offline -- theseus run --project ./trip --attach "train checklist.txt" "When does the train leave?"
@@ -103,6 +103,8 @@ The second command lets a saved model request project files. By default each req
 Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
 
 If someone saves the file after Theseus reads, creates or edits it during the same request, ask Theseus to read it again. Check the new text before approving another edit, even if the passage you want to replace still matches.
+
+If you approved 09:20 and the reply says the time changed from 08:45 to 10:00, Theseus keeps the confirmed edit and flags the reply as unconfirmed. Check the file before trying again.
 
 The standalone command checks explicit English claims like “I created update.txt” against verified changes for that request. An unsupported claim returns `unresolved`. Check the saved changes or the script's `effects` count for confirmation. Short replies like “Done” don't identify a file. Keep `~/.theseus` private. Saved requests can include attached text, and `files.sqlite` keeps read results and receipts for recovery.
 
