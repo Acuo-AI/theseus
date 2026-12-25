@@ -174,7 +174,7 @@ const answer = {
 	],
 };
 
-for (const route of ["local", "hosted"] as const) {
+for (const route of ["local", "hosted", "anthropic", "openrouter"] as const) {
 	test(
 		route +
 			" streams split calls and UTF-8, reports usage and replays the verified result in order",
@@ -192,7 +192,11 @@ for (const route of ["local", "hosted"] as const) {
 				res.end();
 			});
 			const usage: Usage[] = [];
-			const model = createProvider(fixture[route], {
+			const profile =
+				route === "local" || route === "hosted"
+					? fixture[route]
+					: { ...fixture.hosted, provider: route };
+			const model = createProvider(profile, {
 				env,
 				history: [
 					{ role: "user", content: "Order 218" },
@@ -237,7 +241,7 @@ for (const route of ["local", "hosted"] as const) {
 				route === "local" ? undefined : `Bearer ${secret}`,
 			);
 			assert.equal(first.path, "/v1/chat/completions");
-			assert.equal(first.body.model, fixture[route].model);
+			assert.equal(first.body.model, profile.model);
 			assert.deepEqual(first.body.tools, [
 				{
 					type: "function",
@@ -251,7 +255,7 @@ for (const route of ["local", "hosted"] as const) {
 			assert.equal(first.body.tool_choice, "auto");
 			assert.equal(first.body.stream, true);
 			assert.equal(
-				first.body[route === "local" ? "max_tokens" : "max_completion_tokens"],
+				first.body[route === "hosted" ? "max_completion_tokens" : "max_tokens"],
 				1024,
 			);
 			assert.deepEqual(first.body.stream_options, { include_usage: true });

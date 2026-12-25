@@ -43,6 +43,7 @@ export interface View {
 	transcript: string[];
 	footer: string;
 	menu?: {
+		brand?: boolean;
 		title: string;
 		choices: string[];
 		index: number;
@@ -78,7 +79,7 @@ export function frame(
 		return lines.slice(scroll, scroll + capacity);
 	}
 	if (menu) {
-		const title = split(menu.title).map(accent);
+		const title = menu.title ? split(menu.title).map(accent) : [];
 		const choices = menu.choices.map((value, i) =>
 			split(value, width).map((line, j) =>
 				i === menu.index ? accent((j === 0 ? "> " : "  ") + line) : `  ${line}`,
@@ -107,6 +108,13 @@ export function frame(
 			];
 		} else if (choices.length) {
 			const space = Math.max(1, height - footer.length);
+			if (menu.brand) {
+				const full = logo(columns, color);
+				const room = space - title.length - choices.flat().length;
+				if (room >= full.length) title.unshift(...full);
+				else if (room >= 1) title.unshift("Theseus");
+				if (room > full.length) title.push("");
+			}
 			const before = title.concat(choices.slice(0, menu.index).flat());
 			const selected = choices[menu.index];
 			const content = before.concat(choices.slice(menu.index).flat());

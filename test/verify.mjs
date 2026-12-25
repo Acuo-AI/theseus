@@ -275,7 +275,9 @@ run("process-client.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
 run("terminal.mjs");
+run("first-launch.mjs");
 run("model-client.mjs");
+run("model-setup.mjs");
 run("compaction.mjs");
 run("web-client.mjs");
 run("reads.mjs");

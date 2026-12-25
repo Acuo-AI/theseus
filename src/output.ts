@@ -1,3 +1,4 @@
+import { exitStatus } from "./commands.ts";
 import {
 	isDeepStrictEqual,
 	parseArgs,
@@ -37,16 +38,7 @@ export type Evidence = {
 export function commandReports({ command, results }: Evidence) {
 	return results.flatMap((result) => command?.(result) ?? []);
 }
-export const exitStatus = {
-	answered: 0,
-	failed: 1,
-	invalid: 2,
-	configuration: 3,
-	needs_approval: 4,
-	denied: 5,
-	unresolved: 6,
-	cancelled: 130,
-};
+export { exitStatus };
 export type Outcome = keyof typeof exitStatus;
 export const messages: Record<Exclude<Outcome, "answered">, string> = {
 	failed: "The request failed. Check the host before trying again.",

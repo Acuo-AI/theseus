@@ -652,6 +652,7 @@ export async function perform({
 			);
 			signal?.throwIfAborted();
 		}
+		if (active) delete active.discard;
 		const settings = saved ?? {
 			expected: evidence.expected,
 			model: host.modelName ?? active?.connection.name,

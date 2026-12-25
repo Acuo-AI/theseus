@@ -134,6 +134,13 @@ export function readKeys(
 		else keyboard.write(text);
 	}
 	function press(value: string | undefined, key: Key) {
+		const sequence = key.sequence ?? "";
+		if (
+			paste === undefined &&
+			sequence.startsWith("\x1b\x1b") &&
+			sequence.length > 2
+		)
+			handle("Escape");
 		if (key.name === "paste-start" && paste === undefined) paste = "";
 		else if (key.name === "paste-end" && paste !== undefined) {
 			insert(paste);
@@ -145,7 +152,17 @@ export function readKeys(
 			key.sequence === "\x1b[13;2u"
 		)
 			handle("Newline");
-		else if (key.name === "return") handle("Enter");
+		else if (
+			key.meta &&
+			sequence.startsWith("\x1b") &&
+			/^[^\p{Cc}]$/u.test(sequence.slice(1))
+		) {
+			handle("Escape");
+			handle("Type", sequence.slice(1));
+		} else if (sequence === "\x1b\x03" || sequence === "\x1b\x04") {
+			handle("Escape");
+			handle(sequence.endsWith("\x03") ? "Ctrl+C" : "Ctrl+D");
+		} else if (key.name === "return") handle("Enter");
 		else if (key.ctrl && key.name) handle(`Ctrl+${key.name.toUpperCase()}`);
 		else if (value && !/\p{Cc}/u.test(value)) handle("Type", value);
 		else if (key.name) handle(key.name[0].toUpperCase() + key.name.slice(1));

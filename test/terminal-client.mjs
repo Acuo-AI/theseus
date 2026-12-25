@@ -5,18 +5,22 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 const emulate = [
+	"const request=globalThis.fetch",
+	"globalThis.fetch=(url,init)=>{const u=new URL(url); if(['127.0.0.1','[::1]'].includes(u.hostname) && ['1234','8000','8080','11434'].includes(u.port) && u.pathname==='/v1/models')return Promise.resolve(Response.json({data:[]})); return request(url,init)}",
 	"process.stdin.isTTY=true",
 	"process.stdout.isTTY=true",
 	"process.stdout.rows=24",
-	"process.stdout.columns=80",
+	"process.stdout.columns=Number(process.env.TEST_TERMINAL_COLUMNS || 80)",
 	"process.stdin.setRawMode=raw=>process.stdin.isRaw=raw",
+	"const write=process.stdout.write.bind(process.stdout)",
+	"process.stdout.write=(data,...rest)=>{if(String(data).includes('\x1b[1;1H') && !process.stdin.isRaw)throw new Error('First screen appeared before keyboard input was ready.');return write(data,...rest)}",
 ].join(";");
 export function interactive(options, ...args) {
 	const worker = spawn(
 		process.execPath,
 		[
 			"--import",
-			`data:text/javascript,${encodeURIComponent(emulate)}`,
+			`data:text/javascript,${encodeURIComponent(emulate + ";" + (options.fixture ?? ""))}`,
 			resolve("node_modules/@acuo/theseus/.build/cli.js"),
 			...args,
 		],
@@ -62,5 +66,10 @@ export function interactive(options, ...args) {
 		assert.equal(errors.length > 0, status !== 0, errors);
 		return screen;
 	}
-	return { see, leave, send, done };
+	async function finish(status) {
+		const [code] = await done;
+		assert.equal(code, status, errors);
+		return screen;
+	}
+	return { see, leave, send, done, finish };
 }

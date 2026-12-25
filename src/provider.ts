@@ -1,3 +1,4 @@
+import { knownKeys, readKey } from "./model-credentials.ts";
 import { z } from "zod";
 import { fitHistory, size, structure, tokens } from "./budget.ts";
 import { publicText } from "./output.ts";
@@ -12,9 +13,10 @@ import type {
 } from "./index.js";
 
 const errors = {
+	vault:
+		"Unlock your credential store or choose an environment variable in /model.",
 	setup: "Check the model name, API base URL and token budgets in /model.",
-	credentials:
-		"Check the model's API key environment variable and account access.",
+	credentials: "Check the API key and account access in /model.",
 	model: "The model wasn't found. Check the model ID and endpoint in /model.",
 	tools:
 		"The model couldn't use the available tools. Check its tool support or choose another model.",
@@ -41,8 +43,7 @@ const errors = {
 	storage:
 		"Couldn't use the saved connections. Check the model settings file and its permissions.",
 	missing: "Select a saved model or add a connection with /model.",
-	usage:
-		"Use /model NAME or /model add NAME local|openai MODEL [--url URL] [--key-env VARIABLE] [--context N] [--output N].",
+	usage: "Open /model to choose a model or add a connection.",
 };
 
 export class ConnectionError extends Error {
@@ -55,12 +56,34 @@ export class ConnectionError extends Error {
 
 export const openAIUrl = "https://api.openai.com/v1";
 
+export const providers = {
+	openai: { name: "OpenAI", url: openAIUrl, keyEnv: "OPENAI_API_KEY" },
+	anthropic: {
+		name: "Anthropic",
+		url: "https://api.anthropic.com/v1",
+		keyEnv: "ANTHROPIC_API_KEY",
+	},
+	openrouter: {
+		name: "OpenRouter",
+		url: "https://openrouter.ai/api/v1",
+		keyEnv: "OPENROUTER_API_KEY",
+	},
+} as const;
+export type Provider = keyof typeof providers;
+
+export function preset(name: string) {
+	return Object.hasOwn(providers, name)
+		? providers[name as Provider]
+		: undefined;
+}
+
 const word = z.string().regex(/^[^\s\p{Cc}]+$/u);
 const profile = z.strictObject({
 	name: word,
 	model: word,
-	provider: z.enum(["local", "openai"]),
+	provider: z.enum(["local", "openai", "anthropic", "openrouter"]),
 	url: word,
+	keyId: z.uuid().optional(),
 	keyEnv: z
 		.string()
 		.regex(/^[A-Za-z_][A-Za-z_0-9]*$/)
@@ -78,13 +101,14 @@ export function connection(value: unknown): Connection {
 		throw new ConnectionError("setup");
 	const url = new URL(config.url);
 	if (
+		(config.keyId && config.keyEnv) ||
 		!["https:", "http:"].includes(url.protocol) ||
 		url.username ||
 		url.password ||
 		url.search ||
 		url.hash ||
-		(config.provider === "openai" &&
-			(!config.keyEnv ||
+		(config.provider !== "local" &&
+			((!config.keyEnv && !config.keyId) ||
 				(url.protocol !== "https:" &&
 					!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname))))
 	)
@@ -94,6 +118,15 @@ export function connection(value: unknown): Connection {
 }
 
 function credential(config: Connection, env: NodeJS.ProcessEnv) {
+	if (config.keyId) {
+		try {
+			const saved = readKey({ ...config, keyId: config.keyId });
+			if (!/^[\x21-\x7e]+$/.test(saved)) throw new Error();
+			return saved;
+		} catch {
+			throw new ConnectionError("vault");
+		}
+	}
 	if (!config.keyEnv) return;
 	const key = env[config.keyEnv];
 	if (
@@ -110,7 +143,7 @@ export function protect(
 	env = process.env,
 	extraNames: Iterable<string> = [],
 ) {
-	const keys = new Set<string>();
+	const keys = new Set<string>(knownKeys());
 	const names = new Set(["THESEUS_SEARCH_KEY", ...extraNames]);
 	for (const { keyEnv } of profiles) if (keyEnv) names.add(keyEnv);
 	for (const keyEnv of names) {
@@ -124,6 +157,7 @@ export function protect(
 		value: unknown,
 		code: "private" | "sensitive" = "sensitive",
 	) {
+		for (const value of knownKeys()) keys.add(value);
 		if (!keys.size) return;
 		if (typeof value === "string") {
 			const plain = publicText(value);
@@ -143,6 +177,7 @@ export function protect(
 	}
 	function visible(value: string) {
 		if (value.includes("\x1b") || value.includes("\x9b")) return 0;
+		for (const value of knownKeys()) keys.add(value);
 		if (!keys.size) return value.length;
 		inspect(value, "private");
 		const text = normalized(publicText(value));
@@ -216,8 +251,13 @@ async function request(
 	signal: AbortSignal,
 	body?: object,
 	onFailureUsage?: (value: unknown) => void,
+	after?: string,
 ) {
-	const endpoint = body ? "chat/completions" : "models";
+	const endpoint = body
+		? "chat/completions"
+		: after
+			? "models?after_id=" + encodeURIComponent(after)
+			: "models";
 	signal.throwIfAborted();
 	let res: Response;
 	try {
@@ -226,6 +266,9 @@ async function request(
 			redirect: "error",
 			signal,
 			headers: {
+				...(config.provider === "anthropic" && !body
+					? { "anthropic-version": "2023-06-01" }
+					: {}),
 				...(key ? { authorization: `Bearer ${key}` } : {}),
 				...(body ? { "content-type": "application/json" } : {}),
 			},
@@ -252,21 +295,58 @@ async function request(
 	return res;
 }
 
-export async function checkConnection(
+export async function availableModels(
 	config: Connection,
 	signal: AbortSignal,
 	env = process.env,
 ) {
 	const current = connection(config);
-	protect([current], env);
-	const response = await request(current, credential(current, env), signal);
-	if (!response) return false;
-	const value = await readPayload(response).catch(() => undefined);
-	signal.throwIfAborted();
-	const list = z.array(z.object({ id: z.string() })).safeParse(value?.data);
-	if (!list.success) throw new ConnectionError("invalid");
-	if (!list.data.some(({ id }) => id === current.model))
-		throw new ConnectionError("model");
+	const key = credential(current, env);
+	const guard = protect(
+		[current],
+		env,
+		Object.values(providers).map((p) => p.keyEnv),
+	);
+	const models = new Set<string>();
+	const pages = new Set<string>();
+	let after: string | undefined;
+	do {
+		const response = await request(
+			current,
+			key,
+			signal,
+			undefined,
+			undefined,
+			after,
+		);
+		if (!response) return;
+		const value = await readPayload(response).catch(() => undefined);
+		signal.throwIfAborted();
+		const list = z.array(z.object({ id: z.string() })).safeParse(value?.data);
+		if (!list.success) throw new ConnectionError("invalid");
+		for (const { id } of list.data) {
+			if (!word.safeParse(id).success || /[\p{Cf}]/u.test(id)) continue;
+			guard.inspect(id, "private");
+			models.add(id);
+		}
+		if (current.provider !== "anthropic" || !value?.has_more) break;
+		const cursor = value.last_id;
+		if (typeof cursor !== "string" || !cursor || pages.has(cursor))
+			throw new ConnectionError("invalid");
+		pages.add(cursor);
+		after = cursor;
+	} while (after);
+	return [...models];
+}
+
+export async function checkConnection(
+	config: Connection,
+	signal: AbortSignal,
+	env = process.env,
+) {
+	const models = await availableModels(config, signal, env);
+	if (!models || (!models.length && config.provider === "local")) return false;
+	if (!models.includes(config.model)) throw new ConnectionError("model");
 	return true;
 }
 

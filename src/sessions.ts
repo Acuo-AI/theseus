@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
-import { homedir } from "node:os";
+import { sessionFolder as folder } from "./session-path.ts";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { projectRoot } from "./file-paths.ts";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { compatible, watchJournal } from "./recovery.ts";
@@ -67,14 +66,6 @@ class SessionError extends Error {}
 
 function check(value: unknown, message: string): asserts value {
 	if (!value) throw new SessionError(message);
-}
-
-function folder({ directory, project, host }: SessionScope) {
-	const home = directory ?? join(homedir(), ".theseus", "sessions");
-	const key = createHash("sha256")
-		.update(JSON.stringify([projectRoot(project), host ?? null]))
-		.digest("hex");
-	return join(home, key);
 }
 
 function database(path: string) {

@@ -1,3 +1,4 @@
+import { saveKey } from "./model-credentials.ts";
 import { randomUUID } from "node:crypto";
 import {
 	existsSync,
@@ -10,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { z } from "zod";
 import { assignmentFactory } from "./assignment-host.ts";
 import { createDshEngine } from "./dsh.ts";
 import { createHarness, type Engine, type Model, type Store } from "./index.ts";
@@ -21,7 +23,8 @@ import {
 	ConnectionError,
 	checkConnection,
 	connection,
-	openAIUrl,
+	preset,
+	availableModels,
 	protect,
 } from "./provider.ts";
 
@@ -29,6 +32,7 @@ export type Selection = {
 	connection: Connection;
 	deferred?: string;
 	confirm?: () => void;
+	discard?: () => void;
 };
 export type ModelOptions = {
 	host?: string;
@@ -36,6 +40,7 @@ export type ModelOptions = {
 	selection?: Selection;
 };
 type ModelShell = {
+	openModels?(profiles: ReturnType<typeof connections>): void;
 	options: ModelOptions;
 	show(message: string): void;
 	present(
@@ -45,7 +50,7 @@ type ModelShell = {
 	): void | Promise<void>;
 };
 
-function parse(argument: string) {
+function parse(argument: string, profiles: readonly Connection[] = []) {
 	const [action, name, provider, model, ...args] = argument.trim().split(/\s+/);
 	if (action !== "add" || !name || !model) throw new ConnectionError("usage");
 	const flags: Record<string, string> = {};
@@ -72,49 +77,115 @@ function parse(argument: string) {
 	} catch {
 		throw new ConnectionError("usage");
 	}
-	const url = flags.url ?? (provider === "openai" ? openAIUrl : undefined);
-	const keyEnv =
-		flags["key-env"] ??
-		(provider === "openai" && url?.replace(/\/+$/, "") === openAIUrl
-			? "OPENAI_API_KEY"
-			: undefined);
+	const known = preset(provider);
+	const url = flags.url ?? known?.url;
+	const previous = flags["key-env"]
+		? undefined
+		: profiles.find(
+				(c) =>
+					c.name === name &&
+					c.provider === provider &&
+					c.url === url?.replace(/\/+$/, ""),
+			);
+	const keyId = previous?.keyId;
+	const keyEnv = keyId
+		? undefined
+		: (flags["key-env"] ??
+			previous?.keyEnv ??
+			(known && url?.replace(/\/+$/, "") === known.url
+				? known.keyEnv
+				: undefined));
 	return connection({
 		name,
 		provider,
 		model,
 		url,
 		...(keyEnv ? { keyEnv } : {}),
-		contextTokens: Number(flags.context ?? 8192),
-		outputTokens: Number(flags.output ?? 1024),
+		...(keyId ? { keyId } : {}),
+		contextTokens: Number(flags.context ?? previous?.contextTokens ?? 8192),
+		outputTokens: Number(flags.output ?? previous?.outputTokens ?? 1024),
 	});
 }
+
+function compatible(profile: Connection) {
+	return (
+		!profile.keyId &&
+		(profile.provider === "local" || profile.provider === "openai")
+	);
+}
+
+const version = z.string().regex(/^(?:[a-f0-9-]{36})?$/);
+const settings = z.object({
+	selected: z.string(),
+	profiles: z
+		.array(z.unknown().transform(connection))
+		.refine(
+			(items) => new Set(items.map((item) => item.name)).size === items.length,
+		),
+	revision: version.nullish().transform((value) => value ?? ""),
+});
+const additions = settings.extend({
+	basedOn: version,
+	order: z.array(z.string()),
+});
 
 export function connections({
 	directory = join(homedir(), ".theseus"),
 	env = process.env,
 } = {}) {
 	const file = join(directory, "models.json");
-	function read(): {
-		selected?: string;
-		profiles: Connection[];
-		revision: string;
-	} {
-		if (!existsSync(file)) return { profiles: [], revision: "" };
+	const extension = join(directory, "models-v2.json");
+	function read() {
 		try {
-			const value = JSON.parse(readFileSync(file, "utf8"));
-			const profiles: Connection[] = value.profiles.map(connection);
-			const names = new Set(profiles.map((c) => c.name));
-			if (names.size !== profiles.length || !names.has(value.selected))
+			const base = existsSync(file)
+				? settings.parse(JSON.parse(readFileSync(file, "utf8")))
+				: { profiles: [] as Connection[], revision: "", selected: undefined };
+			const records = new Map(base.profiles.map((c) => [c.name, c]));
+			if (base.selected !== undefined && !records.has(base.selected))
 				throw new Error();
-			protect(profiles, env);
-			const revision = value.revision ?? "";
+			if (!existsSync(extension)) {
+				protect(base.profiles, env);
+				return { ...base, base };
+			}
+			const extra = additions.parse(
+				JSON.parse(readFileSync(extension, "utf8")),
+			);
+			const current = extra.basedOn === base.revision;
+			const { selected, revision } = current ? extra : base;
+			const ordered = new Set(extra.order);
 			if (
-				typeof revision !== "string" ||
-				(revision && !/^[a-f0-9-]{36}$/.test(revision))
+				ordered.size !== extra.order.length ||
+				!ordered.has(extra.selected) ||
+				extra.profiles.some((c) => compatible(c) || !ordered.has(c.name))
 			)
 				throw new Error();
-			return { profiles, selected: value.selected, revision };
+			for (const c of extra.profiles) {
+				if (current || !records.has(c.name)) records.set(c.name, c);
+			}
+			for (const name of records.keys()) ordered.add(name);
+			const profiles = Array.from(ordered).flatMap(
+				(name) => records.get(name) ?? [],
+			);
+			if (!selected || !records.has(selected)) throw new Error();
+			protect(profiles, env);
+			return { profiles, selected, revision, base };
 		} catch {
+			throw new ConnectionError("storage");
+		}
+	}
+
+	function write(path: string, data: object) {
+		const staging = join(directory, randomUUID());
+		try {
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			writeFileSync(staging, `${JSON.stringify(data)}\n`, {
+				flag: "wx",
+				mode: 0o600,
+				flush: true,
+			});
+			renameSync(staging, path);
+		} catch {
+			if (existsSync(staging)) unlinkSync(staging);
 			throw new ConnectionError("storage");
 		}
 	}
@@ -122,27 +193,45 @@ export function connections({
 	function save(value: Connection, deferred?: string, preserve = false) {
 		const config = connection(value);
 		const state = read();
-		const { profiles } = state;
+		const { base, profiles } = state;
 		const newer = deferred !== undefined && state.revision !== deferred;
 		const index = profiles.findIndex((c) => c.name === config.name);
 		if (newer && index >= 0) return;
 		const passive = preserve || newer;
 		const selected = passive && state.selected ? state.selected : config.name;
 		const revision = passive ? state.revision : randomUUID();
-		profiles[index < 0 ? profiles.length : index] = config;
-		const staging = join(directory, randomUUID());
-		try {
-			mkdirSync(directory, { recursive: true, mode: 0o700 });
-			writeFileSync(
-				staging,
-				`${JSON.stringify({ selected, profiles, revision })}\n`,
-				{ flag: "wx", mode: 0o600, flush: true },
-			);
-			renameSync(staging, file);
-		} catch {
-			if (existsSync(staging)) unlinkSync(staging);
-			throw new ConnectionError("storage");
+		function saveExtra(selected: string, revision: string) {
+			write(extension, {
+				selected,
+				revision,
+				basedOn: base.revision,
+				order: profiles.map((c) => c.name),
+				profiles: profiles.filter((c) => !compatible(c)),
+			});
 		}
+		if (state.selected && !base.profiles.every(compatible)) {
+			saveExtra(state.selected, state.revision);
+			const previous = base.profiles.filter(compatible);
+			if (previous.length && !compatible(config)) {
+				write(file, {
+					selected:
+						previous.find((c) => c.name === base.selected)?.name ??
+						previous[0].name,
+					profiles: previous,
+					revision: base.revision,
+				});
+			}
+		}
+		profiles[index < 0 ? profiles.length : index] = config;
+		if (!compatible(config)) return saveExtra(selected, revision);
+		const previous = profiles.filter(compatible);
+		write(file, {
+			selected: previous.some((c) => c.name === selected)
+				? selected
+				: (previous.find((c) => c.name === base.selected)?.name ?? config.name),
+			profiles: previous,
+			revision: passive ? base.revision : revision,
+		});
 	}
 
 	function resolve(name?: string) {
@@ -172,7 +261,8 @@ export function connections({
 			other.model === original.model &&
 			other.provider === original.provider &&
 			other.url === original.url &&
-			other.keyEnv === original.keyEnv;
+			other.keyEnv === original.keyEnv &&
+			other.keyId === original.keyId;
 		const choice = options.selection;
 		if (choice?.confirm && matches(choice.connection)) return choice;
 		const { profiles, revision } = read();
@@ -188,14 +278,17 @@ export function connections({
 	}
 
 	async function select(
-		argument: string,
+		argument: string | Connection,
 		signal: AbortSignal,
 	): Promise<Selection> {
 		signal.throwIfAborted();
-		const config = /^add\s/.test(argument)
-			? parse(argument)
-			: resolve(argument);
 		const previous = read();
+		const config =
+			typeof argument !== "string"
+				? connection(argument)
+				: /^add\s/.test(argument)
+					? parse(argument, previous.profiles)
+					: resolve(argument);
 		protect([...previous.profiles, config], env);
 		const checked = await checkConnection(config, signal, env);
 		signal.throwIfAborted();
@@ -204,12 +297,66 @@ export function connections({
 		return { connection: config };
 	}
 
+	async function connect(
+		config: Connection,
+		signal: AbortSignal,
+		secret?: string,
+	) {
+		if (!secret) return select(config, signal);
+		signal.throwIfAborted();
+		const keyId = randomUUID();
+		const secured = connection({ ...config, keyId, keyEnv: undefined });
+		const ref = { ...secured, keyId };
+		let rollback: () => void;
+		try {
+			rollback = saveKey(ref, secret);
+		} catch {
+			throw new ConnectionError("vault");
+		}
+		try {
+			const choice = await select(secured, signal);
+			if (choice.confirm) {
+				const confirm = choice.confirm;
+				choice.discard = () => {
+					delete choice.discard;
+					try {
+						rollback();
+					} catch {
+						throw new ConnectionError("vault");
+					}
+				};
+				choice.confirm = () => {
+					confirm();
+					delete choice.discard;
+				};
+			}
+			return choice;
+		} catch (error) {
+			try {
+				rollback();
+			} catch {
+				throw new ConnectionError("vault");
+			}
+			throw error;
+		}
+	}
+
 	function guard(active: Connection, extraNames?: Iterable<string>) {
 		return protect([...read().profiles, active], env, extraNames);
 	}
 	return {
 		parse,
 		list: () => read().profiles,
+		connect,
+		models: (config: Connection, signal: AbortSignal, secret?: string) =>
+			secret
+				? availableModels(
+						{ ...config, keyEnv: "THESEUS_SETUP_KEY", keyId: undefined },
+						signal,
+						{ THESEUS_SETUP_KEY: secret },
+					)
+				: availableModels(config, signal, env),
+		hasKey: (name: string) => Object.hasOwn(env, name) && !!env[name]?.trim(),
 		resolve,
 		select,
 		guard,
@@ -249,6 +396,7 @@ export function modelAction(
 					} else {
 						const selected = await profiles.select(name, cancel);
 						cancel.throwIfAborted();
+						options.selection?.discard?.();
 						options.selection = selected;
 						options.model = selected.connection.name;
 					}
@@ -268,6 +416,8 @@ export function modelAction(
 			}
 			try {
 				if (argument.trim()) return await choose(argument.trim(), signal);
+				if (!options.host && shell.openModels)
+					return shell.openModels(profiles);
 				const local = options.host ? [] : profiles.list();
 				const models = options.host
 					? await hostModels?.(shell, signal)

@@ -4,6 +4,12 @@ import type { CliCommand } from "./commands.ts";
 
 const commands: CliCommand[] = [
 	{
+		name: "doctor",
+		usage: "doctor [--host file] [--model name] [--project folder]",
+		summary: "Check the installation, storage and connections.",
+		run: async (args) => (await import("./doctor.ts")).doctor(args),
+	},
+	{
 		name: "",
 		usage: "[--host file] [--model name] [--project folder]",
 		summary: "Start a conversation.",
@@ -48,8 +54,11 @@ try {
 	);
 	process.exitCode = await route(process.argv.slice(2), commands, version);
 } catch {
+	const diagnostic = process.argv[2] === "doctor";
 	console.error(
-		"Theseus couldn't start. Check the local installation and try again.",
+		diagnostic
+			? "The Theseus package is missing or incomplete. Restore the pinned preview with npm ci --ignore-scripts."
+			: "Theseus couldn't start. Check the local installation and try again.",
 	);
-	process.exitCode = 1;
+	process.exitCode = diagnostic ? 3 : 1;
 }

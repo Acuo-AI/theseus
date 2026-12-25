@@ -55,6 +55,32 @@ test("bracketed paste stays text across chunks and never issues a command", () =
 	]);
 });
 
+test("leaving a menu preserves the next command even within one input event", () => {
+	const stream = new PassThrough();
+	const keys: string[] = [];
+	const stop = readKeys(stream, (key, text) => keys.push(text ?? key));
+	stream.write("\x1b/inspect\r");
+	stream.write("\x1b");
+	stream.write("/permissions\r");
+	stream.write("\x1b\x1b[B");
+	stream.write("\x1b\r");
+	stream.write("\x1b\x04");
+	stop();
+	assert.deepEqual(keys, [
+		"Escape",
+		..."/inspect",
+		"Enter",
+		"Escape",
+		..."/permissions",
+		"Enter",
+		"Escape",
+		"Down",
+		"Newline",
+		"Escape",
+		"Ctrl+D",
+	]);
+});
+
 test("only a known dark truecolor terminal gets the color mark", () => {
 	const dark = {
 		COLORTERM: "truecolor",

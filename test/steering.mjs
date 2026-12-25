@@ -323,7 +323,8 @@ try {
 		timeout: 18000,
 	});
 	const url = "http://127.0.0.1:" + server.address().port + "/v1";
-	await connection.see(idle);
+	await connection.see("Try Theseus without a model");
+	await connection.see("OpenRouter", "\x1b[B\r");
 	await connection.see(
 		"The next request will use guide.",
 		"/model add guide local trail --url " +

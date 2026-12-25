@@ -235,9 +235,10 @@ function latest(useHost = false) {
 }
 
 try {
-	const terminal = launch();
+	const terminal = launch("--project", ".");
 	await terminal.see(idle);
-	await terminal.see("Use /model NAME", "/model\r");
+	await terminal.see("OpenRouter", "/model\r");
+	terminal.send("\x1b");
 	await terminal.see(idle);
 	await terminal.see("The next request will use local.", add("local"));
 	await terminal.see(idle);

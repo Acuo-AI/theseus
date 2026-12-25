@@ -17,6 +17,10 @@ With the dependencies installed, run `mise exec -- npm exec -- lefthook install`
 
 Before a commit, Lefthook checks formatting and lint. To apply formatting, run `mise exec -- npm run fmt -- --write`. Before a push, Lefthook runs `mise run check`.
 
+## Model setup
+
+Run `mise run test` and check the installed picker in [model setup](test/model-setup.mjs). The fixture replaces the credential store and catalog requests with disposable local equivalents. Check cancellation, hidden paste, a locked store and a restart. The [discovery checks](test/model-discovery.test.ts) supply known devices and service announcements. Keep setup independent of paid providers and the developer's network.
+
 ## Command changes
 
 Keep `bin.theseus` in the package manifest and lockfile in sync. The [archive builder](scripts/pack.ts) copies only the listed runtime files, stages the executable with execute permissions and includes the command mapping in the packed manifest. List every compiled module the command imports. Register commands in [the executable](src/cli.ts) with their usage and summary. Load terminal code inside the handler so help and ordinary library imports stay independent of terminal setup. Validate options before opening a session or calling a model.
@@ -34,6 +38,23 @@ Run `mise run test`. The [timing tests](test/inspection.test.ts) vary each wait 
 Run `mise run test`. The [notebook tests](test/notebook.test.ts) reopen the service and the journal independently. The [installed exercise](test/notebook.mjs) uses the runtime-only install and a fresh home for each case. Compare line contents, attempts, receipts and lookups after each interruption. Check that a saved confirmation stays separate from a service receipt after the model connection drops. The loopback servers for both routes should see ordered tool outcomes without any receipt details or notebook history.
 
 Try the [walkthrough](README.md#recover-an-interrupted-notebook-reply) in the installed preview. Use Ctrl+C at the first approval, then in a fresh demo at the second. Expect zero lines, then just Iris. Reopen a completed exercise and check that the counts stay put. With a host selected, verify that a conversation named `notebook` still opens with `theseus resume notebook --host ./orders.mjs`.
+
+### First launch and diagnostics
+
+Run `mise run check` for the [startup and diagnostic tests](test/first-launch.test.ts) and the [installed walkthrough](test/first-launch.mjs). In a clean account, run `npm exec --offline -- theseus` from the installed preview and try each [first launch choice](README.md#open-theseus). Move the chosen host and reopen the client. It should offer to choose the host again. Check that Esc cancels a choice, a saved connection skips setup, and an unusable optional connection still lets you enter the notebook.
+
+Compare the [52-column capture](docs/first-launch.svg) with the first screen on a dark truecolor terminal. Use black `#090909`, white `#FFFFFF` and signal yellow `#FFDB22`. The ship's prompt stays in the mark when the input cursor moves. On a light terminal and with `NO_COLOR=1`, check the same five rows in plain text. In a 37-column window the initial screen reads as follows.
+
+```text
+Theseus
+
+> Try Theseus without a model
+  Connect a model
+  Open an existing project
+Up/down. Enter opens. Esc exits.
+```
+
+Run `theseus doctor` with an empty profile, a missing credential, an unreachable server and a session folder you can't write. Use copies of the install and profile for failure cases. Check the server logs for model and tool lists. No completion or tool call should appear. Compare the original settings and grants with the files after each check.
 
 ### Interactive changes
 

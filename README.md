@@ -41,6 +41,41 @@ The local command uses the same package as `import "@acuo/theseus"`. To run it d
 
 Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
 
+## Open Theseus
+
+```sh
+npm exec --offline -- theseus
+```
+
+![First launch with Try Theseus without a model selected](docs/first-launch.svg)
+
+Use the arrows to choose and Enter to open. Esc goes back or exits the menu.
+
+* **Try Theseus without a model** opens the [notebook](#recover-an-interrupted-notebook-reply). You can run `theseus demo` any time, even with a broken connection.
+* **Connect a model** looks for local servers as soon as the picker opens. Choose a network to find nearby models, select OpenAI, Anthropic or OpenRouter, or enter a [custom endpoint](docs/models.md). Use `/model` to switch later.
+* **Open an existing project** asks for a host file. Opening it runs the project's code. Choose a file you trust. In the installed preview, enter `./orders.mjs` and ask “When does order 218 ship?” The host answers May 12. Try `/tools` and `/permissions` to check what it can do.
+
+When you open a project from the menu, Theseus remembers your choice for the folder you launched from. The host's folder becomes the project. Start from the same place to return, or use `theseus resume` to open a saved conversation. Use `--host`, `--model` or `--project` to override the startup choice. For a script, pass the host or use a saved model.
+
+### Check setup
+
+```sh
+npm exec --offline -- theseus doctor
+```
+
+This checks the installation, session storage and selected connections. It can request a model list or start a configured tool server to list its tools. It sends no prompt and runs no tool. If you specify a host, use its `/model` menu to check host-managed choices. Use `--model NAME`, `--host FILE` or `--project FOLDER` to check a particular setup.
+
+| What you see | Next step |
+| --- | --- |
+| No model selected | Use `theseus demo` offline or connect a model. |
+| The shell can't find `theseus` | In the folder where you installed the package, try `npm exec --offline -- theseus --help`. A working local install can be outside your shell's search path. |
+| The local command is missing, npm reports `ENOTCACHED` or Node can't read the package | Check that the pinned archive and lockfile are in the project. Run `npm ci --ignore-scripts` there, then retry `npm exec --offline -- theseus doctor`. |
+| The package doesn't match its pinned version | Restore the matching archive and lockfile together and run `npm ci --ignore-scripts`. |
+| Project moved | Open Theseus from the original folder and choose the host at its new path. |
+| Session storage unavailable | Check that your account can read and write `~/.theseus/sessions`. Keep existing files when restoring access. |
+| Model unavailable | Check the server, API base URL and model ID in `/model`. Unlock your credential store or check the environment variable in the shell that starts Theseus. |
+| Tool server unavailable or changed | Review the server in `/mcp` and check which tools are selected in `/tools`. |
+
 ## Recover an interrupted notebook reply
 
 Start with the [installed command](#install-the-local-command). The default exercise uses a script and an empty notebook. It works offline, even if you've already selected a model.
@@ -227,7 +262,7 @@ A host that accepts change requests should return `expectedEffects(input)` with 
 
 ## Chat in the terminal
 
-Run `npm exec --offline -- theseus` and enter `/model` to set up or select a [model connection](docs/models.md). You can also select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
+On [first launch](#open-theseus), choose **Connect a model**. In a conversation, enter `/model` to set up or select a [model connection](docs/models.md). You can also select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
 
 ```sh
 npm exec --offline -- theseus --host ./orders.mjs
@@ -243,7 +278,7 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 
 | Command | Key | Action |
 | --- | --- | --- |
-| `/model` | | Choose a connection or enter `/model add` with the [connection settings](docs/models.md). |
+| `/model` | | Find a local model or [connect a provider](docs/models.md). |
 | `/attach path` | | Attach a text file to the next request. |
 | `/mcp` | | [Connect a server, inspect tools or test an operation](#connect-and-test-an-mcp-server). |
 | `/tools` | | Show or hide tools for the next request. |
@@ -296,7 +331,11 @@ In a private test application, keep the verified archive alongside the applicati
 
 For diagnostics, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
 
-To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`. To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
+To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`.
+
+Keep both [model settings files](docs/models.md#switch-between-versions) in `~/.theseus`. The previous CLI uses your last compatible selection. Check it with `/model` before sending a message. Connections that need the newer CLI are available again when you upgrade.
+
+To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
 
 ## Drive a run
 

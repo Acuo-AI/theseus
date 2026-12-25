@@ -166,7 +166,7 @@ function outcomes() {
 }
 
 try {
-	const setup = launch();
+	const setup = launch("--project", ".");
 	await setup.see(idle);
 	await setup.see("/compact  Summarize", "/help\r");
 	await setup.see(idle, "\x1b");

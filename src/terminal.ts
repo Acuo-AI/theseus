@@ -1,4 +1,5 @@
 import { inspectionActions } from "./inspection-command.ts";
+import { checkHost } from "./project-check.ts";
 import { parseArgs } from "node:util";
 import {
 	hostModels,
@@ -17,7 +18,9 @@ import { mcpAction } from "./mcp-actions.ts";
 import type { QueuedRequest } from "./queue.js";
 import { foreground, queueAction } from "./terminal-work.ts";
 import { compactAction } from "./compaction.ts";
-import { modelAction } from "./connections.ts";
+import { choices, projects, startup, moved } from "./first-launch.ts";
+import { openModels, type ModelForm } from "./model-picker.ts";
+import { connections, modelAction } from "./connections.ts";
 import {
 	attachmentContext,
 	selectAttachment,
@@ -210,6 +213,7 @@ export class Terminal {
 	private compactAfter = false;
 	private summarizing = false;
 	private submitted?: string;
+	private leavingApproval = false;
 	private waiting: QueuedRequest[] = [];
 	private transcript: string[] = [];
 	private readonly commandLog = new Map<number, string[]>();
@@ -220,6 +224,14 @@ export class Terminal {
 	private pending = false;
 	private replaceable = false;
 	private active?: AbortController;
+	demo = false;
+	private setup?: "project" | "model";
+	private form?: ModelForm & { editor: Editor };
+	private stopDiscovery?: () => void;
+	private filter?: (key: string, text?: string) => boolean;
+	private closed = false;
+	private pickingModel = false;
+	private replaceProject = false;
 	private scroll = 0;
 	private page = 1;
 
@@ -234,33 +246,274 @@ export class Terminal {
 		this.screen = display(output, branding(process.env));
 	}
 
+	start(resume: boolean, query?: string) {
+		const setup = startup(
+			this.options,
+			resume,
+			() => connections().list().length > 0,
+		);
+		if (resume) {
+			if (setup?.problem) throw new SetupError(setup.problem);
+			return this.choose(query);
+		}
+		if (setup) {
+			this.replaceProject = setup.problem === moved;
+			this.welcome(setup.problem);
+		} else this.open();
+	}
+
+	private welcome(problem = "") {
+		this.endPicker();
+		this.pickingModel = false;
+		this.setup = undefined;
+		this.editor.take();
+		this.session?.close();
+		this.session = undefined;
+		this.notice = "";
+		this.scroll = 0;
+		this.menu = {
+			brand: true,
+			title: problem,
+			choices,
+			index: 0,
+			choose: (index) => {
+				if (index === undefined) return this.exit(0);
+				if (index === 0) {
+					this.demo = true;
+					return this.exit(0);
+				}
+				if (index === 1) {
+					try {
+						this.open();
+					} catch {
+						this.welcome(
+							"I can't open a conversation. Check storage with theseus doctor.",
+						);
+						return;
+					}
+					this.setup = "model";
+					this.openModels(connections());
+				} else {
+					this.setup = "project";
+					this.notice =
+						"Enter the path to a trusted host file. Opening it runs the project's code.";
+				}
+			},
+		};
+	}
+
+	private endPicker() {
+		this.stopDiscovery?.();
+		this.stopDiscovery = undefined;
+		this.filter = undefined;
+		this.form?.editor.take();
+		this.form = undefined;
+	}
+
+	openModels(profiles: ReturnType<typeof connections>) {
+		try {
+			profiles.list();
+		} catch {
+			const text =
+				"Check the model settings and permissions in ~/.theseus. Run theseus doctor for details.";
+			if (this.setup === "model") this.welcome(text);
+			else this.show(text);
+			return;
+		}
+		this.pickingModel = true;
+		this.endPicker();
+		this.notice = "";
+		openModels(
+			{
+				watch: (stop) => {
+					if (this.closed) stop();
+					else this.stopDiscovery = stop;
+				},
+				progress: (text) => this.show(text),
+				ask: (form) => {
+					this.endPicker();
+					this.notice = "";
+					this.form = { ...form, editor: new Editor() };
+					this.draw();
+				},
+				menu: (title, items, pick, search) => {
+					if (this.closed) return () => {};
+					this.endPicker();
+					this.notice = "";
+					let indices = items.map((_, i) => i);
+					this.present(title, items, (index, signal) => {
+						this.endPicker();
+						return pick(
+							index === undefined ? undefined : indices[index],
+							signal,
+						);
+					});
+					const menu = this.menu;
+					if (search && menu) {
+						const filter = new Editor();
+						this.filter = (key, text) => {
+							if (key === "Backspace")
+								filter.edit(key, Math.max(1, this.output.columns));
+							else if (text)
+								filter.insert(publicText(text).replace(/\s+/g, " "));
+							else return false;
+							const term = filter.text.trim().toLowerCase();
+							indices = items.flatMap((item, i) =>
+								item.toLowerCase().includes(term) ? [i] : [],
+							);
+							menu.title = term
+								? "Filter  " +
+									publicText(filter.text) +
+									(indices.length ? "" : "   No matches")
+								: title;
+							menu.choices = indices.map((i) => publicText(items[i]));
+							menu.index = 0;
+							this.scroll = 0;
+							this.draw();
+							return true;
+						};
+					}
+					return (updated) => {
+						if (this.closed || !menu || this.menu !== menu) return;
+						menu.choices = updated.map(publicText);
+						indices = updated.map((_, i) => i);
+						this.draw();
+					};
+				},
+				done: (selection) => {
+					this.pickingModel = false;
+					this.endPicker();
+					if (!selection) {
+						if (this.setup === "model") this.welcome();
+						else this.show("");
+						return;
+					}
+					this.options.selection?.discard?.();
+					this.options.selection = selection;
+					this.options.model = selection.connection.name;
+					this.modelReady(
+						selection.confirm
+							? "The server doesn't list models. I'll save this connection after a successful reply."
+							: "The next request will use " + selection.connection.name + ".",
+					);
+				},
+			},
+			profiles,
+		);
+	}
+
+	private modelReady(message: string) {
+		const selected = this.options.selection;
+		if (!selected) return this.show(message);
+		this.setup = undefined;
+		if (this.replaceProject) {
+			const { useModel } = projects();
+			const confirm = selected.confirm;
+			if (confirm)
+				selected.confirm = () => {
+					confirm();
+					useModel();
+				};
+			else {
+				try {
+					useModel();
+				} catch {
+					return this.show(
+						"The model is ready. I couldn't change the saved project. Check access to ~/.theseus/projects.",
+					);
+				}
+			}
+		}
+		this.show(message);
+	}
+
+	private async submitSetup(text: string, signal: AbortSignal) {
+		if (this.setup === "model") {
+			await modelAction().run(
+				{
+					options: this.options,
+					present: this.present.bind(this),
+					openModels: this.openModels.bind(this),
+					show: (message) => this.modelReady(message),
+				},
+				text.replace(/^\/model(?:\s+|$)/, ""),
+				signal,
+			);
+			return;
+		}
+		this.notice = "";
+		try {
+			const saved = projects();
+			const project = saved.select(text);
+			await checkHost(project, signal);
+			const session = openConversation(project);
+			try {
+				signal.throwIfAborted();
+				saved.save(project.host);
+			} catch (error) {
+				session.close();
+				throw error;
+			}
+			Object.assign(this.options, project);
+			this.session = session;
+			this.setup = undefined;
+			this.notice = "";
+		} catch {
+			this.notice = signal.aborted
+				? "Stopped. Choose a host file or press Esc."
+				: "I couldn't open that project. Check the host file, its createHost export and your storage.";
+		}
+	}
+
 	draw(resize = false) {
 		const running = this.active;
-		const footer = this.menu
-			? this.menu.choices.length
-				? this.menu.details
-					? "PgUp/PgDn read. Enter selects.\nEsc leaves open. Ctrl+C stops."
-					: this.menu.preview
-						? `Tab to preview. ${navigation}`
-						: navigation
-				: "Up/down to scroll. Esc to go back."
-			: running
-				? running.signal.aborted
-					? "Stopping."
-					: this.summarizing
-						? "Enter to send instead. Ctrl+C to stop."
-						: this.operation?.editable()
-							? "Enter to correct. Ctrl+Q to queue. Ctrl+C to stop."
-							: this.operation
-								? "Ctrl+Q to queue. Ctrl+C to stop."
-								: "Ctrl+C to stop."
-				: this.pending
-					? this.replaceable
-						? "Enter to continue. Type a new request to replace this one."
-						: "Enter to continue. Ctrl+D to leave it saved."
-					: this.waiting.length
-						? "Enter to start the next request. Ctrl+D to leave it saved."
-						: "/help for keys. Ctrl+D to exit.";
+		if (this.form) {
+			let editor = this.form.editor;
+			if (this.form.hidden) {
+				const masked = new Editor();
+				if (editor.text) masked.insert("********");
+				editor = masked;
+			}
+			this.screen.draw(
+				{
+					editor,
+					transcript: [this.form.title],
+					footer: "Enter to continue. Esc to go back.",
+					scroll: 0,
+				},
+				resize,
+			);
+			return;
+		}
+		const footer = this.menu?.brand
+			? "Up/down. Enter opens. Esc exits."
+			: this.menu
+				? this.menu.choices.length
+					? this.menu.details
+						? "PgUp/PgDn read. Enter selects.\nEsc leaves open. Ctrl+C stops."
+						: this.menu.preview
+							? `Tab to preview. ${navigation}`
+							: navigation
+					: "Up/down to scroll. Esc to go back."
+				: running
+					? running.signal.aborted
+						? "Stopping."
+						: this.summarizing
+							? "Enter to send instead. Ctrl+C to stop."
+							: this.operation?.editable()
+								? "Enter to correct. Ctrl+Q to queue. Ctrl+C to stop."
+								: this.operation
+									? "Ctrl+Q to queue. Ctrl+C to stop."
+									: "Ctrl+C to stop."
+					: this.setup
+						? "Enter to continue. Esc to go back."
+						: this.pending
+							? this.replaceable
+								? "Enter to continue. Type a new request to replace this one."
+								: "Enter to continue. Ctrl+D to leave it saved."
+							: this.waiting.length
+								? "Enter to start the next request. Ctrl+D to leave it saved."
+								: "/help for keys. Ctrl+D to exit.";
 		const frame = this.screen.draw(
 			{
 				menu: this.menu,
@@ -619,6 +872,7 @@ export class Terminal {
 		} finally {
 			this.active = undefined;
 			this.operation = undefined;
+			this.leavingApproval = false;
 			this.compactAfter = false;
 			this.menu = undefined;
 			this.paused = undefined;
@@ -680,6 +934,44 @@ export class Terminal {
 	}
 
 	key(key: string, text?: string) {
+		if (this.form) {
+			const { editor, submit } = this.form;
+			if (key === "Ctrl+D") {
+				this.endPicker();
+				return this.exit(0);
+			}
+			if (key === "Escape" || key === "Ctrl+C" || key === "Enter") {
+				const value = editor.take();
+				this.form = undefined;
+				return this.invoke((s) =>
+					submit(key === "Enter" ? value.text : undefined, s),
+				);
+			}
+			if (text) editor.insert(text, key === "Paste");
+			else editor.edit(key, Math.max(1, (this.output.columns || 80) - 2));
+			this.draw();
+			return;
+		}
+		if (this.menu && this.setup === "model" && text === "/" && !this.filter) {
+			this.endPicker();
+			this.pickingModel = false;
+			this.menu = undefined;
+			this.editor.insert(text);
+			this.draw();
+			return;
+		}
+		if (this.leavingApproval) {
+			this.submitted = undefined;
+			if (
+				key === "Ctrl+D" ||
+				(key === "Enter" &&
+					!this.editor.pasted &&
+					this.editor.text.startsWith("/"))
+			) {
+				this.submitted = key;
+				return;
+			}
+		}
 		if (
 			this.operation &&
 			this.menu?.choices.length &&
@@ -688,13 +980,21 @@ export class Terminal {
 			this.paused = this.menu;
 			this.menu = undefined;
 		}
-		if (key === "Ctrl+C" && this.active) {
+		if (
+			(key === "Ctrl+C" ||
+				(key === "Escape" && (this.setup || this.pickingModel))) &&
+			this.active
+		) {
 			this.submitted = undefined;
 			this.active.abort();
 		} else if (this.menu) {
 			const menu = this.menu;
+			if (this.filter?.(key, text)) return;
+			if (this.filter && key === "Enter" && !menu.choices.length) return;
 			if (key === "Ctrl+D" && !this.active) return this.exit(0);
 			if (key === "Escape" || key === "Ctrl+C" || key === "Enter") {
+				if (key === "Escape" && menu.details && this.operation)
+					this.leavingApproval = true;
 				this.menu = this.paused;
 				this.paused = undefined;
 				this.scroll = 0;
@@ -738,6 +1038,22 @@ export class Terminal {
 			(this.operation && !this.active.signal.aborted)
 		) {
 			if (!this.active && key === "Ctrl+D") return this.exit(0);
+			if (this.setup) {
+				if (key === "Escape" || key === "Ctrl+C") {
+					this.welcome();
+					this.draw();
+					return;
+				}
+				if (key === "Enter") {
+					const { text } = this.editor.take();
+					if (text.trim())
+						return this.invoke((signal) => this.submitSetup(text, signal));
+				} else if (text) this.editor.insert(text, key === "Paste");
+				else
+					this.editor.edit(key, Math.max(1, (this.output.columns || 80) - 2));
+				this.draw();
+				return;
+			}
 			if (key === "Escape" && this.paused) {
 				this.menu = this.paused;
 				this.paused = undefined;
@@ -825,9 +1141,12 @@ export class Terminal {
 	}
 
 	close() {
+		this.closed = true;
+		this.endPicker();
 		this.active?.abort();
 		this.screen.close();
 		this.session?.close();
+		this.options.selection?.discard?.();
 	}
 }
 
@@ -894,8 +1213,6 @@ export async function terminal(args: string[], resume: boolean) {
 	const resize = () => shell.draw(true);
 	let release: (() => void) | undefined;
 	try {
-		if (resume) shell.choose(parsed.query);
-		else shell.open();
 		stdin.setRawMode(true);
 		release = readKeys(stdin, key);
 		stdin.on("end", exit);
@@ -905,9 +1222,11 @@ export async function terminal(args: string[], resume: boolean) {
 		process.on("SIGINT", interrupt);
 		process.on("SIGTERM", exit);
 		process.on("SIGHUP", exit);
+		shell.start(resume, parsed.query);
 		shell.draw();
 		stdin.resume();
-		return await finished.promise;
+		const code = await finished.promise;
+		if (!shell.demo || code) return code;
 	} catch (error) {
 		diagnostic = error instanceof SetupError ? error.message : unavailable;
 		return exitStatus.configuration;
@@ -927,4 +1246,5 @@ export async function terminal(args: string[], resume: boolean) {
 		shell.close();
 		if (diagnostic) console.error(diagnostic);
 	}
+	return (await import("./notebook-command.ts")).notebook([]);
 }
