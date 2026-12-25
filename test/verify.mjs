@@ -15,7 +15,12 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { checkHistory, rollback, typecheck } from "./preview-history.mjs";
+import {
+	checkHistory,
+	replay,
+	rollback,
+	typecheck,
+} from "./preview-history.mjs";
 
 const npm = process.env.npm_execpath;
 assert.ok(npm, "Run npm run verify with both expected SHA-512 values");
@@ -73,6 +78,8 @@ function checkPin(record) {
 	assert.deepEqual(lock.packages[""].dependencies, manifest.dependencies);
 	assert.deepEqual(manifest.devDependencies, devDependencies);
 	assert.deepEqual(lock.packages[""].devDependencies, devDependencies);
+	for (const path of Object.keys(lock.packages))
+		assert.doesNotMatch(path, /node_modules\/@deepseek-ai\//);
 	const entry = lock.packages[installed];
 	assert.equal(entry.resolved, pin);
 	assert.equal(entry.version, record.version);
@@ -201,6 +208,7 @@ function install(record, step) {
 		...(step === "original" ? [] : ["--offline"]),
 	);
 	checkPin(record);
+	assert.ok(!existsSync("node_modules/@deepseek-ai"));
 	const manifest = read(join(installed, "package.json"));
 	assert.equal(manifest.name, name);
 	assert.equal(manifest.version, record.version);
@@ -318,7 +326,9 @@ try {
 	rmSync(files, { recursive: true, force: true });
 }
 
-const history = previous ? rollback(previous, original, second) : null;
+const native = replay(process.cwd(), "native");
+checks.add("engine-parity.mjs");
+const history = previous ? rollback(previous, original, second, native) : null;
 if (!history)
 	console.log(
 		"Pass the saved first preview folder after the two digests to check rollback.",

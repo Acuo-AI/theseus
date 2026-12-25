@@ -208,11 +208,21 @@ Selection chooses a read. A missing fact can require another lookup. Summary req
 
 ## Engine changes
 
-Run `mise exec -- node examples/engine.mjs` after building. The [engine tests](test/engine.test.ts) check requests, tool order, interruption, error paths and summary behavior against scripted conversations from the [original runtime](THIRD-PARTY-NOTICES.md). The [installed comparison](test/engine-comparison.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
+Run `mise exec -- node examples/engine.mjs` after building. The [engine tests](test/engine.test.ts) check scripted requests, tool order, interruption, errors and summaries. The [installed comparison](test/engine-comparison.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
 
-Compare the messages and tool outcomes that cross the host boundary. The adapter uses JSON objects for arguments and stores a full session checkpoint with the run. The original sidecar uses argument strings and can transmit event deltas. Its frames and saved files belong to the host. Keep the engine dependencies pinned together and check their notices when updating them.
+The CLI and model host use `createEngine` through [connections](src/connections.ts). Use `@acuo/theseus/engine` and `EngineOptions` in consumers. Keep the earlier entry point as a re-export through preview 3. The [installed TypeScript consumer](test/consumer.mts) checks both imports.
 
-The CLI and model host use `createEngine` through [connections](src/connections.ts). Use `@acuo/theseus/engine` and `EngineOptions` in consumers. Keep the earlier entry point as a re-export through preview 3. The [installed TypeScript consumer](test/consumer.mts) checks both imports. Validate both checkpoint formats against the same call log and independent receipts. Only a new handoff should write a new checkpoint.
+| Responsibility | Implementation and checks |
+| --- | --- |
+| Model requests and streaming | [The engine](src/engine.ts) passes the caller’s budgets, instructions and ordered tool schemas. Check progress before calls, private reasoning on later requests and cancellation with a reply in flight. |
+| History and recovery | [History](src/engine-history.ts) reads version 1 logs from both entry points. Match each assistant call, argument object and result to the host record. Reopen a compacted conversation with a pending batch. A new handoff keeps the session identity. Earlier plugin lifecycle events remain readable. New entries keep the message, call and result data needed for replay. |
+| Token accounting | [Budget helpers](src/budget.ts) estimate one token per four UTF-16 code units rounded up, plus four per block and four per role. Price system text with role framing and tools as one JSON block. Count tool names and serialized arguments separately. [Conversation compaction](src/compaction.ts) uses the same threshold. |
+| Automatic summaries | Set aside a quarter of the current input window, up to 65,536 tokens. Subtract that amount and the previous request’s output budget from the context window. Start at the lower of that threshold and 80% of the window. Retain at least 16% of the message budget, rounding down and keeping call batches together. Check the second pass if the first summary leaves the request over the threshold. Reject summaries that don’t save space. |
+| Decisions and evidence | The harness, assignment and dispatcher still own corrections, permissions, verification and effects. Check denial, late delivery, Stop and recovery against the service ledger. An unsupported draft must yield to the host’s verified evidence. |
+
+With the original archives in place, the [installed engine replay](test/engine-parity.mjs) compares preview 2 with preview 3 and a preview 3 worker resuming a copy of preview 2’s compacted checkpoint. It checks the serialized model requests, streamed events, ordered calls, results, delegated answer, decisions and ledger. It tests both sides of the compaction threshold when instructions, tool visibility or the output budget change. The model-facing summary instruction uses a comma after “empty section” where the original used a dash. The replay verifies the original prompt digest and normalizes just that punctuation. The [notice](THIRD-PARTY-NOTICES.md) retains its attribution.
+
+The [history verifier](test/preview-history.mjs) also runs the answers, assignments, orders, reads, interruption, selection, notebook and compaction scenarios in the isolated second preview. Only the engine import changes in those fixture copies. Compare scripted answers and recovery separately from elapsed fixture time. No provider cache or live model is involved. Keep any authorized live comparison separate and record the model and provider settings alongside its results.
 
 ## Prepare an independent release
 

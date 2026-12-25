@@ -92,7 +92,7 @@ jobs:
         with:
           node-version: 24.20.0
           package-manager-cache: false
-      - name: Verify the pinned archives outside the checkout
+      - name: Compare the installed engines and verify rollback offline
         working-directory: ${{ runner.temp }}/standalone
         shell: bash
         env:
