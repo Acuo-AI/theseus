@@ -315,9 +315,9 @@ export function createAssignment(options: AssignmentOptions) {
 			results,
 			revision,
 		} = saved.current;
-		if (!deliveries) return true;
 		const policy = adapters.answers;
-		if (!policy || !deliveries.length) return false;
+		if (!policy) return !deliveries;
+		if (deliveries && !deliveries.length) return false;
 		const turn = {
 			version,
 			runId,
@@ -329,6 +329,8 @@ export function createAssignment(options: AssignmentOptions) {
 		const signal = active.controller.signal;
 		try {
 			const subjects = structuredClone(policy.subjects(structuredClone(turn)));
+			if (!deliveries)
+				return !subjects.some((item) => item.kind === "deliverable");
 			const checked = await checkDeliveries(policy, subjects, turn, signal);
 			return (
 				isDeepStrictEqual(deliveries, checked) &&

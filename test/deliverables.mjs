@@ -267,6 +267,37 @@ async function interrupted(after) {
 	assert.deepEqual(requests, ["request submission", "answer after submission"]);
 }
 for (const after of [false, true]) await interrupted(after);
+async function upgrade() {
+	const store = memory();
+	let calls = 0;
+	const options = {
+		assignmentId: "legacy",
+		store,
+		verifyResult: () => true,
+		applies: () => false,
+		async *model() {
+			calls++;
+			yield { kind: "candidate", text: finished };
+		},
+	};
+	const earlier = await last(createAssignment(options).run(start));
+	assert.equal(earlier.text, finished);
+	assert.equal(store.load().current.deliveries, undefined);
+	const current = createAssignment({
+		...options,
+		answers: {
+			subjects: () => [departure, table],
+			claims: (text) => claims(text),
+			inspectDelivery: () => proof(table, { version: "1" }),
+		},
+	});
+	assert.equal(await current.isCurrent(earlier), false);
+	assert.equal(await current.retryDelivery(earlier.runId), undefined);
+	const reviewed = await last(current.run(at(earlier, "resume")));
+	assert.equal(reviewed.text, unknown);
+	assert.equal(calls, 1);
+}
+await upgrade();
 async function correction() {
 	const store = memory();
 	const waiting = Promise.withResolvers();
@@ -351,16 +382,59 @@ async function csvFlow(scenario) {
 		};
 	}
 	const store = memory();
+	const tool = {
+		name: "correctTotal",
+		description: "Correct the export from the original invoices",
+		schema: { type: "object" },
+	};
+	const writes = [];
+	const handler = {
+		tool,
+		authorize: (_, signal) => (scenario === "repair file" ? signal : false),
+		execute(request) {
+			assert.equal(writes.length, 0);
+			publish(45);
+			const result = {
+				...request,
+				outcome: {
+					kind: "effect",
+					receipt: {
+						version: receipt.version,
+						destination: receipt.destination,
+					},
+				},
+			};
+			writes.push(result);
+			return result;
+		},
+	};
 	const options = {
 		assignmentId: "submit",
 		store,
-		verifyResult: () => true,
+		recovery: {
+			journal: memory(),
+			handlers: () => [handler],
+			read: () => writes[0],
+		},
+		verifyResult(value) {
+			assert.deepEqual(value, writes[0]);
+			return true;
+		},
 		applies: () => false,
-		async *model() {
+		async *model(turn) {
+			if (scenario === "repair file" && !turn.results.length) {
+				assert.match(turn.input, /85 instead of 95/);
+				actions.push("request correction of the wrong invoice total");
+				yield {
+					kind: "calls",
+					calls: [{ id: "repair", name: tool.name, arguments: {} }],
+				};
+				return;
+			}
 			actions.push("prepare final answer");
 			yield {
 				kind: "candidate",
-				text: scenario === "repair" ? "Saved the draft." : answer,
+				text: scenario === "repair wording" ? "Saved the draft." : answer,
 			};
 		},
 		answers: {
@@ -395,8 +469,29 @@ async function csvFlow(scenario) {
 		},
 	};
 	try {
-		publish(scenario === "rescue" ? 35 : 45);
-		const initial = await last(createAssignment(options).run(start));
+		const repair = scenario === "repair file";
+		publish(scenario === "rescue" || repair ? 35 : 45);
+		const worker = createAssignment(options);
+		let initial = await last(
+			worker.run({
+				...start,
+				tools: repair ? [tool] : [],
+				input: repair
+					? "The invoice export shows 85 instead of 95. Correct it and verify the submission."
+					: "Verify the submitted invoices and their attachment.",
+			}),
+		);
+		if (repair) {
+			assert.equal(initial.kind, "calls");
+			assert.equal(options.answers.inspectDelivery(table).contents.total, 85);
+			const report = await worker.dispatcher.dispatch(initial);
+			assert.equal(report.status, "complete");
+			assert.equal(options.answers.inspectDelivery(table).contents.total, 95);
+			initial = await last(
+				worker.run({ ...at(initial, "results"), results: report.results }),
+			);
+		}
+		assert.equal(writes.length, repair ? 1 : 0);
 		if (scenario === "rescue") {
 			assert.equal(
 				initial.text,
@@ -416,7 +511,11 @@ async function csvFlow(scenario) {
 		const extra = actions.slice(sufficient.operationCount);
 		assert.deepEqual(
 			extra,
-			scenario === "repair" ? ["revise claim from host checks"] : [],
+			scenario === "repair wording"
+				? ["revise claim from host checks"]
+				: repair
+					? ["prepare final answer"]
+					: [],
 		);
 		return {
 			scenario,
@@ -429,5 +528,10 @@ async function csvFlow(scenario) {
 		rmdirSync(root);
 	}
 }
-for (const scenario of ["first pass", "repair", "rescue"])
+for (const scenario of [
+	"first pass",
+	"repair file",
+	"repair wording",
+	"rescue",
+])
 	console.log(await csvFlow(scenario));
