@@ -177,6 +177,86 @@ for (const fit of ["exact", "summary only", "too long"]) {
 	});
 }
 
+for (const keepOpening of [false, true]) {
+	test(`recent replies take priority when the opening request ${keepOpening ? "fits exactly" : "exceeds the budget by one token"}`, async (t) => {
+		const { session, answer, reopen } = fixture(t);
+		const opening = `${assignment}${" Earlier shipping instructions.".repeat(12)}`;
+		await answer(opening, "Earlier shipping records. ".repeat(50));
+		await answer(correction, details);
+		await answer("Which month?", "June.");
+		await answer("Which courier?", "Heron.");
+		const original = session.history();
+		const recent = original.slice(2);
+		const context = {
+			role: "assistant",
+			content: background + summary,
+		} as const;
+		const limit =
+			size([original[0], context, ...recent]) - (keepOpening ? 0 : 1);
+		const expected = [
+			...(keepOpening ? [original[0]] : []),
+			context,
+			...recent,
+		];
+		assert.equal(
+			await compactConversation(session, summarizer, signal, limit),
+			"compacted",
+		);
+		const restored = reopen();
+		assert.deepEqual(restored.history(), original);
+		assert.deepEqual(restored.modelHistory(), expected);
+		assert.deepEqual(
+			await fitHistory(original, limit, summarizer, signal),
+			expected,
+		);
+	});
+}
+
+test("a recent correction survives when its full reply is too long to keep", async (t) => {
+	const { session, answer } = fixture(t);
+	await answer(assignment, "Earlier shipping records. ".repeat(50));
+	await answer(correction, details.repeat(50));
+	await answer("Which month?", "June.");
+	const original = session.history();
+	const expected = [
+		original[2],
+		{ role: "assistant", content: background + summary } as const,
+		...original.slice(-2),
+	];
+	const limit = size(expected);
+	assert.equal(
+		await compactConversation(session, summarizer, signal, limit),
+		"compacted",
+	);
+	assert.deepEqual(session.modelHistory(), expected);
+	assert.deepEqual(
+		await fitHistory(original, limit, summarizer, signal),
+		expected,
+	);
+});
+
+test("an oversized intervening reply does not displace the corrected source facts", async (t) => {
+	const { session, answer } = fixture(t);
+	await answer(assignment, "Earlier shipping records. ".repeat(50));
+	await answer(correction, details);
+	await answer("List the packing notes.", "Long packing notes. ".repeat(50));
+	await answer("Which month?", "June.");
+	const original = session.history();
+	const limit =
+		tokens(background + summary) +
+		size(original.slice(2, 5)) +
+		size(original.slice(-2));
+	assert.equal(
+		await compactConversation(session, summarizer, signal, limit),
+		"compacted",
+	);
+	const kept = session.modelHistory();
+	assert.deepEqual(kept.slice(0, 3), original.slice(2, 5));
+	assert.deepEqual(kept.slice(-2), original.slice(-2));
+	assert.equal(size(kept), limit);
+	assert.deepEqual(await fitHistory(original, limit, summarizer, signal), kept);
+});
+
 test("short conversations and fresh sessions need no automatic summary", async (t) => {
 	const { session, answer } = fixture(t);
 	let attempts = 0;

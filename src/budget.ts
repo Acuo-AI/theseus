@@ -76,14 +76,25 @@ export async function summarize(
 	return summary;
 }
 
+function isReply(message?: ModelMessage) {
+	return (
+		message?.role === "assistant" &&
+		!message.calls?.length &&
+		!message.content.startsWith(background)
+	);
+}
+
 export function planHistory(
 	messages: ModelMessage[],
 	limit: number,
 	source: SummarySource,
 ) {
 	const latest = messages.slice(-2);
-	const room = messages.length > 2 ? limit - size(latest) : 0;
-	const reserved = room >= tokens(background) + source.outputTokens;
+	const reserved =
+		messages.length > 2 &&
+		latest[0].role === "user" &&
+		isReply(latest[1]) &&
+		size(latest) + tokens(background) + source.outputTokens <= limit;
 	const last = messages.findLast((message) => message.role === "user");
 	const protectedSize = reserved
 		? size(latest)
@@ -94,13 +105,29 @@ export function planHistory(
 		const earlier = reserved ? messages.slice(0, -2) : messages;
 		const summary = await summarize(earlier, source, signal, current);
 		if (!summary) return;
-		const retain = reserved || tokens(summary.content) <= room;
-		const kept = retain ? [summary, ...latest] : [summary];
-		if (size(kept) > limit) return;
-		const requests = (retain ? messages.slice(0, -2) : messages).filter(
-			(message) => message.role === "user",
-		);
-		return { kept, requests, retain };
+		let remaining = limit - tokens(summary.content);
+		if (remaining < 0 || (reserved && size(latest) > remaining)) return;
+		const kept: ModelMessage[] = [];
+		let summaryIncluded = false;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const request = messages[i];
+			if (request.role !== "user") continue;
+			const cost = tokens(request.content);
+			if (cost > remaining) break;
+			remaining -= cost;
+			const reply = messages[i + 1];
+			const replyCost = isReply(reply) ? tokens(reply.content) : Infinity;
+			if (replyCost <= remaining) {
+				kept.push(reply);
+				remaining -= replyCost;
+			} else if (!summaryIncluded) {
+				kept.push(summary);
+				summaryIncluded = true;
+			}
+			kept.push(request);
+		}
+		if (!summaryIncluded) kept.push(summary);
+		return kept.reverse();
 	}
 	return { protectedSize, compact };
 }
@@ -112,16 +139,5 @@ export async function fitHistory(
 	signal: AbortSignal,
 ) {
 	if (!messages.length || limit <= tokens(background)) return;
-	const result = await planHistory(messages, limit, source).compact(signal);
-	if (!result) return;
-	const { kept, requests } = result;
-	let room = limit - size(kept);
-	for (let i = requests.length - 1; i >= 0; i--) {
-		const item = requests[i];
-		const cost = tokens(item.content);
-		if (cost > room) break;
-		room -= cost;
-		kept.unshift(item);
-	}
-	return kept;
+	return planHistory(messages, limit, source).compact(signal);
 }

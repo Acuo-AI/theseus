@@ -888,7 +888,7 @@ test("tool arguments and IDs cannot reconstruct credentials after display normal
 		);
 });
 
-test("a short summary leaves room for the latest exchange without reducing the output budget", async (t) => {
+test("a short summary leaves room for recent exchanges without reducing the output budget", async (t) => {
 	const fixture = await endpoint(t, (res) => {
 		sse(res, chunk({ content: "Earlier orders." }, "stop"), stats, "[DONE]");
 		res.end();
@@ -899,6 +899,8 @@ test("a short summary leaves room for the latest exchange without reducing the o
 		{ role: "assistant", content: "Earlier order records. ".repeat(80) },
 		{ role: "user", content: "Use Moss instead. Read only." },
 		{ role: "assistant", content: "Moss ships June 18." },
+		{ role: "user", content: "Which month?" },
+		{ role: "assistant", content: "June." },
 	];
 	const model = createProvider(config, { history });
 	await collect(model({ ...turn, tools: [], instructions: "" }, signal));
@@ -914,7 +916,7 @@ test("a short summary leaves room for the latest exchange without reducing the o
 	}
 	const last = fixture.requests.at(-1)?.body
 		.messages as ModelContext["messages"];
-	assert.deepEqual(last.slice(-3, -1), history.slice(-2));
+	assert.deepEqual(last.slice(-5, -1), history.slice(-4));
 });
 
 for (const route of ["local", "hosted"] as const) {

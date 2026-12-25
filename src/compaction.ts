@@ -30,7 +30,7 @@ export async function compactConversation(
 ) {
 	try {
 		signal.throwIfAborted();
-		const { messages, current, commit } = session.stageContext();
+		const { messages, current, commit, summarized } = session.stageContext();
 		if (!messages.length) return "empty";
 		const { contextTokens, outputTokens } = source;
 		const available = contextTokens - outputTokens;
@@ -47,36 +47,21 @@ export async function compactConversation(
 		const before = size(messages);
 		if (
 			limit <= tokens(background) ||
-			(upcoming !== undefined && before < target)
+			(upcoming !== undefined &&
+				(before < target || (summarized && before <= limit)))
 		)
 			return "unchanged";
-		const { protectedSize, compact } = planHistory(messages, limit, source);
+		const { protectedSize, compact } = planHistory(
+			messages,
+			Math.min(limit, before - 1),
+			source,
+		);
 		if (before <= limit && before <= protectedSize + tokens(background))
 			return "unchanged";
-		const result = await compact(signal, current);
+		const kept = await compact(signal, current);
 		signal.throwIfAborted();
 		if (!current()) return "stale";
-		if (!result) return "failed";
-		const { kept, requests, retain } = result;
-		const latestRequest = retain ? undefined : requests.pop();
-		if (latestRequest) {
-			if (size(kept) + tokens(latestRequest.content) <= limit)
-				kept.unshift(latestRequest);
-			else requests.length = 0;
-		}
-		const opening = requests[0];
-		const first =
-			opening && size(kept) + tokens(opening.content) <= limit
-				? opening
-				: undefined;
-		let room = target - size(kept) - (first ? tokens(first.content) : 0);
-		for (let i = requests.length - 1; i > 0; i--) {
-			room -= tokens(requests[i].content);
-			if (room < 0) break;
-			kept.unshift(requests[i]);
-		}
-		if (first) kept.unshift(first);
-		if (size(kept) >= before || size(kept) > limit) return "failed";
+		if (!kept) return "failed";
 		return commit(kept) ? "compacted" : "stale";
 	} catch {
 		return signal.aborted ? "cancelled" : "failed";

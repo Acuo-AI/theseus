@@ -849,7 +849,12 @@ export function openSession(options: SessionOptions = {}) {
 			});
 		}
 		const tail = answered(prior?.position ?? 0);
-		return { messages: [...(prior?.messages ?? []), ...tail], current, commit };
+		return {
+			messages: [...(prior?.messages ?? []), ...tail],
+			summarized: prior !== undefined && !tail.length,
+			current,
+			commit,
+		};
 	}
 
 	function reflect(

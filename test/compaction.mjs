@@ -20,12 +20,15 @@ const launch = (...args) => interactive(options, ...args);
 const idle = "Ctrl+D to exit.";
 const success = "Earlier messages summarized.";
 const opening = "Check Iris in the June shipment.";
-const correction = "Use Moss instead. Read only.";
-const detail = "Moss ships June 18.";
-const follow = "Which order and date?";
-const answer = "Moss, June 18. No changes.";
+const manifest = `${opening} ${"Earlier order numbers. ".repeat(20)}No changes.`;
+const correction = "Use Moss instead of Iris, read-only. Never email.";
+const detail = "Moss ships on June 18 with Scot.";
+const month = "Which month?";
+const follow = "Which order? What constraints apply?";
+const answer = "Moss, June 18. Read only. Never email.";
 const long = `${"Earlier shipping details. ".repeat(90)}End of notes.`;
 const summary = "private summary of the June shipment";
+const brief = "The June shipment is with Scot. Use the corrected order.";
 const read = "When does order 218 ship?";
 const hold = "Hold order 218.";
 const requests = [];
@@ -76,7 +79,7 @@ const server = createServer(async (req, res) => {
 		if (mode === "tool") return call("hold");
 		if (mode === "truncated")
 			return reply({ content: "private draft" }, "length");
-		return reply({ content: summary });
+		return reply({ content: mode === "brief" ? brief : summary });
 	}
 	const tool = body.messages.findLast((item) => item.role === "tool");
 	if (tool) {
@@ -90,15 +93,19 @@ const server = createServer(async (req, res) => {
 	}
 	if (prompt === read) return call("shippingDate");
 	if (prompt === hold) return call("hold");
-	if (prompt === opening) return reply({ content: long });
+	if (prompt === opening || prompt === manifest)
+		return reply({ content: long });
 	if (prompt === correction) return reply({ content: detail });
+	if (prompt === month) return reply({ content: "June." });
 	if (prompt === follow) {
 		const context = body.messages.map((item) => item.content);
 		const preserved =
-			context.includes(opening) &&
+			context.includes(mode === "brief" ? month : opening) &&
 			context.includes(correction) &&
 			context.includes(detail) &&
-			context.some((value) => value.includes(summary)) &&
+			context.some((value) =>
+				value.includes(mode === "brief" ? brief : summary),
+			) &&
 			!context.includes(long);
 		return reply({ content: preserved ? answer : "Missing shipping details." });
 	}
@@ -118,6 +125,12 @@ function add(name, window, output) {
 		"--output",
 		output,
 	].join(" ")}\r`;
+}
+function inputSize({ messages }) {
+	return messages.reduce(
+		(sum, item) => sum + 8 + Math.ceil(item.content.length / 4),
+		0,
+	);
 }
 function saved(orders = false) {
 	const scope = {
@@ -162,18 +175,31 @@ try {
 	await setup.see("The next request will use wide.", add("wide", 8192, 768));
 	await setup.see(idle);
 	await setup.leave();
-	for (const [name, output, automatic] of [
+	for (const [name, output, automatic, intervening] of [
 		["wide", 768, false],
 		["small", 96, true],
 		["manual", 256, false],
 		["automatic", 256, true],
+		["recent", 256, false, true],
+		["recent-auto", 256, true, true],
 	]) {
+		mode = intervening ? "brief" : "ready";
+		const firstPrompt = intervening ? manifest : opening;
+		const recent = [
+			correction,
+			detail,
+			...(intervening ? [month, "June."] : []),
+		];
 		const shell = launch("--model", "wide");
 		await shell.see(idle);
-		await shell.see("End of notes.", `${opening}\r`);
+		await shell.see("End of notes.", `\x1b[200~${firstPrompt}\x1b[201~\r`);
 		await shell.see(idle);
 		await shell.see(detail, `${correction}\r`);
 		await shell.see(idle);
+		if (intervening) {
+			await shell.see("June.", `${month}\r`);
+			await shell.see(idle);
+		}
 		const count = summaries.length;
 		const window = name === "wide" ? 8192 : 512;
 		if (name !== "wide") {
@@ -190,6 +216,13 @@ try {
 		if (automatic) {
 			await shell.see(success, `${follow}\r`);
 			await shell.see(answer);
+			assert.deepEqual(
+				requests
+					.at(-1)
+					.messages.slice(-recent.length - 1)
+					.map((item) => item.content),
+				[...recent, follow],
+			);
 		} else {
 			await shell.see(success, "/compact\r");
 		}
@@ -198,34 +231,54 @@ try {
 		assert.ok(summaries.length > count);
 		const calls = summaries.slice(count);
 		if (automatic) calls.push(requests.at(-1));
-		for (const { messages, max_tokens } of calls) {
-			const size = messages.reduce(
-				(sum, item) => sum + 8 + Math.ceil(item.content.length / 4),
-				0,
-			);
-			assert.equal(max_tokens, output);
-			assert.ok(size + output <= window);
+		for (const call of calls) {
+			assert.equal(call.max_tokens, output);
+			assert.ok(inputSize(call) + output <= window);
 		}
+		if (intervening && automatic) assert.equal(inputSize(requests.at(-1)), 244);
 		const first = saved();
 		assert.deepEqual(first.history, [
-			opening,
+			firstPrompt,
 			long,
-			correction,
-			detail,
+			...recent,
 			...(automatic ? [follow, answer] : []),
 		]);
-		assert.ok(first.model.some((content) => content.includes(summary)));
-		assert.ok(first.model.includes(detail));
+		assert.ok(
+			first.model.some((content) =>
+				content.includes(intervening ? brief : summary),
+			),
+		);
+		assert.deepEqual(first.model.slice(-recent.length - (automatic ? 2 : 0)), [
+			...recent,
+			...(automatic ? [follow, answer] : []),
+		]);
 		assert.ok(!first.model.includes(long));
-		const resumed = launch("resume", first.id, "--model", "wide");
+		const resumed = launch(
+			"resume",
+			first.id,
+			"--model",
+			intervening ? name : "wide",
+		);
 		await resumed.see("End of notes.");
 		await resumed.see(idle);
+		const beforeResume = summaries.length;
 		await resumed.see(answer, `${follow}\r`);
 		await resumed.see(idle);
 		await resumed.leave();
+		const received = requests.at(-1).messages.map((item) => item.content);
+		const start = received.indexOf(correction);
+		assert.deepEqual(received.slice(start, start + recent.length), recent);
+		assert.equal(received.at(-1), follow);
+		if (intervening && !automatic) {
+			assert.equal(summaries.length, beforeResume);
+			assert.equal(inputSize(requests.at(-1)), 244);
+			assert.equal(requests.at(-1).max_tokens, output);
+			assert.deepEqual(received, [...first.model, follow]);
+		}
 		assert.deepEqual(saved().history, [...first.history, follow, answer]);
 	}
 
+	mode = "ready";
 	const interrupted = launch("--model", "wide");
 	await interrupted.see(idle);
 	await interrupted.see("End of notes.", `${opening}\r`);
