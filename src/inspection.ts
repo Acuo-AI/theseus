@@ -11,6 +11,7 @@ import type { DispatchReport, RecoveryReport, ToolRequest } from "./tools.js";
 type Context = {
 	run: Inspection;
 	request?: Request;
+	correction?: Request;
 	pause?: () => (() => void) | undefined;
 };
 const key = Symbol.for("@acuo/theseus/inspection/v1");
@@ -52,6 +53,13 @@ export function measuredModel(model: Model): Model {
 	return (...args) => {
 		const run = activeInspection();
 		return run ? run.model(model, ...args) : model(...args);
+	};
+}
+
+export function measuredConnection(model: Model): Model {
+	return (...args) => {
+		const scope = shared[key]?.getStore();
+		return scope?.correction ? scope.run.model(model, ...args) : model(...args);
 	};
 }
 
@@ -122,9 +130,16 @@ export class Inspection {
 		this.checkpoint();
 	}
 
-	private request(purpose: Request["purpose"]) {
-		const current: Request = { purpose, result: "interrupted", wait: 0 };
-		this.data.requests.push(current);
+	private request(purpose: Request["purpose"], correction?: Request) {
+		const current: Request =
+			correction && !correction.modelCalled
+				? correction
+				: { purpose, result: "interrupted", wait: 0 };
+		if (correction) {
+			current.purpose = purpose;
+			current.modelCalled = true;
+		}
+		if (current !== correction) this.data.requests.push(current);
 		this.checkpoint();
 		return current;
 	}
@@ -134,8 +149,11 @@ export class Inspection {
 		const resume = outer?.run === this ? outer.pause?.() : undefined;
 		const version = this.revision;
 		const summary = args[2]?.purpose === "compaction";
+		const correction = outer?.run === this ? outer.correction : undefined;
+		const purpose = this.data.revising ? "revision" : "conversation";
 		const request = this.request(
-			summary ? "summary" : this.data.revising ? "revision" : "conversation",
+			summary ? "summary" : correction ? "correction" : purpose,
+			correction,
 		);
 		if (!summary) delete this.data.revising;
 		let waiting: number | undefined = this.now();
@@ -212,22 +230,25 @@ export class Inspection {
 		action: () => string | undefined | Promise<string | undefined>,
 		signal: AbortSignal,
 	) {
-		const request = this.request("correction");
+		const correction = this.request("correction");
 		const start = this.now();
+		let answer: string | undefined;
 		try {
-			const answer = await context().run({ run: this, request }, action);
-			request.result = signal.aborted
-				? "interrupted"
-				: typeof answer === "string" && answer.trim()
-					? "answer"
-					: "failed";
+			answer = await context().run(
+				{ run: this, request: correction, correction },
+				action,
+			);
 			return answer;
-		} catch (error) {
-			request.result = signal.aborted ? "interrupted" : "failed";
-			throw error;
 		} finally {
-			request.wait += this.now() - start;
-			this.checkpoint();
+			if (!correction.modelCalled) {
+				correction.result = signal.aborted
+					? "interrupted"
+					: typeof answer === "string" && answer.trim()
+						? "answer"
+						: "failed";
+				correction.wait = this.now() - start;
+				this.checkpoint();
+			}
 		}
 	}
 

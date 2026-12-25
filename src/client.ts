@@ -3,7 +3,12 @@ import {
 	type InspectionOwner,
 	savePreparation,
 } from "./inspection-store.ts";
-import { Inspection, measuredModel, reportUsage } from "./inspection.ts";
+import {
+	Inspection,
+	measuredConnection,
+	measuredModel,
+	reportUsage,
+} from "./inspection.ts";
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { compactConversation, compactionMessages } from "./compaction.ts";
@@ -296,7 +301,12 @@ export async function clientHost(
 				const tools = turn.tools.filter((tool) => visible.has(tool.name));
 				return driver.model({ ...turn, tools }, ...args);
 			};
-			return { model, engine: driver.engine, store, journal };
+			return {
+				model: measuredConnection(model),
+				engine: driver.engine,
+				store,
+				journal,
+			};
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
 			throw error;

@@ -328,6 +328,111 @@ async function checkSummaries(requests) {
 	}
 }
 
+async function checkCorrections() {
+	const requests = [];
+	const server = createServer(async (req, res) => {
+		const { messages, tools } = JSON.parse(await text(req));
+		const input = messages.find((item) => item.role === "user").content;
+		const correction = messages.some(
+			(item) => item.content === "Check the evidence.",
+		);
+		const read = messages.at(-1).role === "tool";
+		const retry = correction && input === "Retry." && requests.length === 2;
+		const usage = retry
+			? { total_tokens: 4, cost: 0.02 }
+			: correction && input === "Missing usage."
+				? undefined
+				: { total_tokens: 10, cost: 0.05 };
+		requests.push({ correction, usage });
+		res.writeHead(retry ? 429 : 200, { "Content-Type": "application/json" });
+		if (retry) {
+			res.end(JSON.stringify({ error: { message: canary }, usage }));
+			return;
+		}
+		const message = read
+			? { content: correction ? "08:45" : "09:45" }
+			: {
+					tool_calls: [
+						{
+							id: canary,
+							type: "function",
+							function: { name: tools[0].function.name, arguments: "{}" },
+						},
+					],
+				};
+		res.end(
+			JSON.stringify({
+				choices: [{ message, finish_reason: read ? "stop" : "tool_calls" }],
+				usage,
+			}),
+		);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	try {
+		const local = {
+			name: "local",
+			model: "local",
+			provider: "local",
+			url: `http://127.0.0.1:${server.address().port}/v1`,
+			contextTokens: 8192,
+			outputTokens: 1024,
+		};
+		writeFileSync(
+			join(root, ".theseus", "models.json"),
+			JSON.stringify({ selected: local.name, profiles: [local] }),
+		);
+		const target = resolve("inspection-host.mjs");
+		const idle = "Ctrl+D to exit.";
+		for (const [input, calls, tokens, cost] of [
+			["Correct locally.", 2, 20, 0.1],
+			["Check the time.", 3, 30, 0.15],
+			["Missing usage.", 3, 20, 0.1],
+			["Retry.", 4, 34, 0.17],
+		]) {
+			requests.length = 0;
+			const chat = interactive(options, "--host", target, "--model", "local");
+			await chat.see(idle);
+			await chat.see("08:45", `${input}\r`);
+			await chat.see(idle);
+			const report = await command(last);
+			await chat.see("Esc to go back.", "/usage\r");
+			await chat.see(idle, "\x1b");
+			const usage = stripVTControlCharacters(await chat.leave());
+			assert.equal(requests.length, calls);
+			assert.deepEqual(
+				requests.map((item) => item.correction),
+				requests.map((_, i) => i >= 2),
+			);
+			assert.equal((report.match(/Conversation {2}/g) ?? []).length, 2);
+			assert.equal(
+				(report.match(/Correction {2}/g) ?? []).length,
+				Math.max(1, calls - 2),
+			);
+			assert.match(report, /Correction {2}answer/);
+			if (calls === 4)
+				assert.match(report, /Correction {2}failed.*\nCorrection {2}answer/);
+			const supplied = requests.filter((entry) => entry.usage).length;
+			const partial =
+				supplied < calls
+					? ` (partial, ${supplied} of ${calls} recorded requests)`
+					: "";
+			for (const line of [
+				`${calls} model requests`,
+				`${tokens} tokens${partial}`,
+				`Cost ${cost}${partial}`,
+			]) {
+				assert.ok(report.split("\n").includes(line), report);
+				assert.ok(usage.includes(line), usage);
+			}
+			if (!partial) assert.doesNotMatch(usage, /partial/);
+		}
+	} finally {
+		server.closeAllConnections();
+		server.close();
+	}
+}
+
 async function adapters() {
 	const requests = [];
 	const server = createServer(async (req, res) => {
@@ -445,6 +550,7 @@ try {
 	await inspectChat();
 	await recover();
 	await checkSteering();
+	await checkCorrections();
 	await adapters();
 } finally {
 	rmSync(root, { recursive: true, force: true });

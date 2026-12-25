@@ -16,6 +16,7 @@ const usage = z.object({
 const request = z.object({
 	purpose: z.enum(["conversation", "summary", "correction", "revision"]),
 	result: z.enum(["interrupted", "failed", "answer", "calls"]),
+	modelCalled: z.boolean().optional(),
 	proposals: tokens,
 	wait: ms,
 	usage: usage.optional(),

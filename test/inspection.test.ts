@@ -4,6 +4,7 @@ import type { Model, ModelContext, ToolResult, Turn } from "../src/index.ts";
 import {
 	Inspection,
 	activeInspection,
+	measuredConnection,
 	measuredModel,
 	reportUsage,
 } from "../src/inspection.ts";
@@ -226,6 +227,56 @@ test("missing reports, missing prices, invalid values and historical gaps never 
 	assert.match(partial, /Cost 0\.2 .*partial/i);
 	assert.doesNotMatch(partial, /NaN|Infinity|private-canary/);
 	assert.match(describeUsage([{ ...previous, partial: true }]), /partial/i);
+});
+
+test("correction attempts keep failed usage and exclude host work from model waits", async () => {
+	let now = 0;
+	let calls = 0;
+	const run = new Inspection({ now: () => now });
+	const adapter = measuredConnection(async function* () {
+		if (++calls === 1) {
+			now += 7;
+			reportUsage({ totalTokens: 4, cost: 0.02 });
+			throw new Error(sensitive);
+		}
+		now += 11;
+		yield { kind: "progress", text: sensitive };
+		now += 2;
+		yield { kind: "candidate", text: sensitive };
+	});
+	const ask = async () => {
+		for await (const reply of adapter(turn, signal)) {
+			if (reply.kind === "candidate") return reply.text;
+			now += 3;
+		}
+	};
+	await run.observe(async () => {
+		await run.correct(async () => {
+			now += 5;
+			await assert.rejects(ask(), /private-canary/);
+			now += 17;
+			const answer = await ask();
+			now += 19;
+			return answer;
+		}, signal);
+	});
+	const facts = run.finish("answered");
+	assert.deepEqual(
+		facts.requests.map(({ purpose, result, wait }) => [purpose, result, wait]),
+		[
+			["correction", "failed", 7],
+			["correction", "answer", 13],
+		],
+	);
+	assert.equal(facts.elapsed, 64);
+	const report = describeRun(facts);
+	assert.match(report, /Model wait 20 ms {2}Host time 44 ms/);
+	for (const text of [report, describeUsage([facts])]) {
+		assert.match(text, /2 model requests/);
+		assert.match(text, /4 tokens \(partial, 1 of 2/);
+		assert.match(text, /Cost 0\.02 \(partial, 1 of 2/);
+		assert.doesNotMatch(text, /private-canary/);
+	}
 });
 
 test("a host correction without a model request does not create a model turn", async () => {

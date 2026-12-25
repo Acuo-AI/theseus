@@ -6,7 +6,7 @@ From the shell, `theseus inspect --last` shows the latest recorded request in th
 
 ## What happened
 
-Each conversation or summary request counts once, even when the model streams several chunks. The report keeps failed attempts alongside later replies. A correction can reuse the evidence from a read. A host that corrects an answer itself adds a correction step without another model request.
+Each conversation or summary request counts once, even when the model streams several chunks. The report keeps failed attempts alongside later replies. A correction can reuse the evidence from a read. Each time a host asks the model for a correction, the report counts a separate request, even when the response omits usage. A host that corrects an answer itself adds a correction step without another model request.
 
 If you change a request while it’s running, the report keeps both the interrupted attempt and the correction. Each queued request gets its own report when it starts. `/usage` counts queued requests and corrections across the conversation.
 

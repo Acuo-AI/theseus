@@ -54,7 +54,10 @@ function duration(value: number) {
 }
 
 function modelRequest(request: Request) {
-	return request.purpose !== "correction" || request.usage !== undefined;
+	return (
+		request.purpose !== "correction" ||
+		(request.modelCalled ?? request.usage !== undefined)
+	);
 }
 
 function purpose(request: Request) {
