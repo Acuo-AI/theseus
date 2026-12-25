@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { assignmentFactory } from "./assignment-host.ts";
-import { createDshEngine } from "./dsh.ts";
+import { createEngine } from "./engine.ts";
 import { createHarness, type Engine, type Model, type Store } from "./index.ts";
 import { createRecoverableDispatcher, type RecoveryOptions } from "./tools.ts";
 import {
@@ -484,7 +484,7 @@ export function modelDriver(
 	settings: ProviderOptions = {},
 ) {
 	const { model, preflight } = prepareProvider(selected.connection, settings);
-	const driver = createDshEngine(selected.connection);
+	const driver = createEngine(selected.connection);
 	const engine: Engine = async function* (turn, source, signal, session) {
 		let failure: ConnectionError | undefined;
 		const checked: Model = async function* (...args) {

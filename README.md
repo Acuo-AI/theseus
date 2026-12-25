@@ -20,17 +20,17 @@ mise run ci
 mise run example
 mise exec -- node examples/calculator.mjs
 mise exec -- node examples/dispatch.mjs
-mise exec -- node examples/dsh.mjs
+mise exec -- node examples/engine.mjs
 mise exec -- node examples/recovery.mjs
 ```
 
-The [text example](examples/collect.mjs) prints `red kite`. The [calculator](examples/calculator.mjs), [registered handler](examples/dispatch.mjs) and [DSH engine](examples/dsh.mjs) all add 7 and 5 and print `12`. They run without credentials, an application or a model server.
+The [text example](examples/collect.mjs) prints `red kite`. The [calculator](examples/calculator.mjs), [registered handler](examples/dispatch.mjs) and [Theseus engine](examples/engine.mjs) all add 7 and 5 and print `12`. They run without credentials, an application or a model server.
 
 The [recovery example](examples/recovery.mjs) saves two receipts, drops the second reply and replaces the worker. It prints `Iris and Moss. 2 writes.`
 
 ## Install the local command
 
-Use Node.js 24.20.0 and npm 11.19.0. If you've already [verified the preview folder](#try-the-standalone-preview), the command is installed there. For a separate project, put the verified second preview archive next to your package manifest and run these commands in that project.
+Use Node.js 24.20.0 and npm 11.19.0. If you've already [verified the preview folder](#try-the-standalone-preview), the command is installed there. For a separate project, put the verified preview archive next to your package manifest and run these commands in that project.
 
 ```sh
 npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz
@@ -311,37 +311,49 @@ Theseus saves visibility and permission choices separately for each project fold
 
 Use a fresh copy of the private preview folder outside any checkout. It includes a small npm project with its own lockfile, two archives and the orders example. Use the full `sha512-` values from the builder for `ORIGINAL_INTEGRITY` and `UPGRADE_INTEGRITY`. Keep their order. A filename alone can't identify the second preview. The first preview used that same filename for a disposable test.
 
-The project installs the second preview and checks its library and command together. The other archive ends in `-test-upgrade`. It only exercises an update. The `previous` directory contains the original first preview and both of its manifests for the separate rollback check.
+The project checks the library and command together. The other archive ends in `-test-upgrade` and only exercises an update. The `previous` and `second` directories hold the original first and second previews, each with its own manifests.
 
 ```sh
-npm --ignore-scripts run verify -- "ORIGINAL_INTEGRITY" "UPGRADE_INTEGRITY" ./previous
+npm --ignore-scripts run verify -- "ORIGINAL_INTEGRITY" "UPGRADE_INTEGRITY" ./previous ./second
 npm exec --offline -- theseus --help
 npm exec --offline -- theseus
 ```
 
-The verifier checks the archives before installing. The first install fetches the public packages pinned in the lockfile. If they're cached, add `--offline` before `run`. Linux and macOS also need Python 3 for the keyboard tests. Each install replaces the test project's `node_modules`. Verification finishes with the second preview installed. If you're testing a source build without a first preview folder, omit `./previous` to skip that comparison.
+The verifier checks the archives before installing. The first install fetches the public packages pinned in the lockfile. If they're cached, add `--offline` before `run`. Linux and macOS also need Python 3 for the keyboard tests. Each install replaces the test project's `node_modules`. Verification finishes with the original build from this folder installed. Omit `./second` if you only have the first preview. Omit both directories to skip comparisons with earlier builds.
 
-Open the folder printed at the end of verification for command output, keyboard captures and `comparison.json`. The recorded usage comes from local fixtures, including a summary and a restart. Check the version and integrity against the builder. The orders example should give May 12 for the ship date, one hold for each approval and zero for a refusal or a revoked grant. The rollback check resumes three interrupted notebooks on copies. Expect six writes in six attempts.
+Open the folder printed at the end of verification for command output, keyboard captures and `comparison.json`. The recorded usage comes from local fixtures, including a summary and a restart. Check the version and integrity against the builder. The orders example should give May 12 for the ship date, one hold for each approval and zero for a refusal or a revoked grant. The first preview check resumes three interrupted notebooks. Expect six writes in six attempts. The second checks an outstanding approval and a lost reply. Expect one write, even after resuming twice and rolling back on a copy.
 
 Use the default **Try Theseus without a model** to see an interrupted notebook reply, then [resume it](#recover-an-interrupted-notebook-reply). To try your own model, choose **Connect a model** and follow the [connection guide](docs/models.md). To try your app's workflow before connecting anything, choose **Open an existing project**, enter `./orders.mjs` and ask “When does order 218 ship?” [Run the same question from a script](#run-a-request-from-a-script), then [import the same host](#use-the-same-host-from-a-terminal-or-an-app).
 
 ### Compatibility
 
-The preview targets Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. The Linux and macOS comparisons use a pseudoterminal. Windows checks the installed command shims and simulates interactive console input. The local and hosted model checks use loopback servers with scripted replies. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. The DSH packages use 0.2.2-rc.5 with Cordis 4.1.0. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
+The preview targets Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. The Linux and macOS comparisons use a pseudoterminal. Windows checks the installed command shims and simulates interactive console input. The local and hosted model checks use loopback servers with scripted replies. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. See the [third-party notices](THIRD-PARTY-NOTICES.md) for the engine dependencies and their versions. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
 
 ### Embed or remove the package
 
-In a private test application, keep the verified archive alongside the application manifests. Install the second preview with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
+In a private test application, keep the verified archive alongside the application manifests. Install the verified build with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
 
 Start with `npm exec --offline -- theseus doctor` to [check the setup](#check-setup). For an unconfirmed operation, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
 
-To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`.
+To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
 
-The first preview can reopen the shared protocol 1 notebook records in this check. It has no CLI. Keep the second preview and its saved sessions available for any CLI work that still needs review.
+### Upgrade an existing host
+
+Stop the workers. Save the host code, `package.json`, `package-lock.json` and matching archive together. Back up the sessions, run store, journals and host receipts at the same point. Try the upgrade on a copy.
+
+Keep the new archive in a separate folder, especially if two builds share a filename. In the copy of your app, run `npm install --ignore-scripts --save-exact` with the path to the new archive. Check the integrity for `node_modules/@acuo/theseus` in the updated lockfile against the builder's SHA-512 value. Run `npm ci --ignore-scripts` to check the new pin.
+
+For new code, import `createEngine` and the type `EngineOptions` from `@acuo/theseus/engine`. The [engine example](examples/engine.mjs) uses the same token budgets as before. The earlier `@acuo/theseus/dsh` import, `createDshEngine` and `DshOptions` remain available through preview 3. Both imports use the same engine.
+
+Resume with the original store and result verifier. Theseus checks earlier checkpoints against the run, pending calls and accepted results. The next tool request saves the new format. An unanswered approval still needs a decision. A lost reply needs the original receipt or reconciliation with the host.
+
+### Roll back a host
+
+Stop the workers and keep a copy of the latest state. Earlier builds can't read new engine checkpoints. Finish or reconcile work that advanced after the backup with the newer build. Never replay an earlier copy against a service that may already have made the change.
+
+Restore the earlier host code, both manifests and their archive, then run `npm ci --ignore-scripts`. Reopen an untouched backup with its matching journals and receipts. Check each outstanding operation against the service before continuing. The first preview can reopen its original notebook records but has no CLI.
 
 If you switch between CLI builds, keep both [model settings files](docs/models.md#switch-between-versions) in `~/.theseus`. An earlier CLI without the provider picker uses your last compatible selection. Check it with `/model` before sending a message. Connections that need the newer CLI are available again when you upgrade.
-
-To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
 
 ## Drive a run
 
@@ -423,7 +435,7 @@ The assignment store loads by assignment ID. Its `commit(state, previousRevision
 
 Check `await guide.isCurrent(event)` before showing progress, asking permission or delivering a result. An older worker can return `superseded`. Discard that answer and retain its receipts. A delivery retry returns `saved` with the original answer and position, `superseded` for an older attempt or `undefined` while there's no answer. The host owns actual delivery. Use the assignment ID, run ID and answer revision to recognize a repeated delivery.
 
-Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
+Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. The Theseus engine includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
 
 For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Correcting or cancelling the assignment aborts local selection, answer checks, authorization and execution on that instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
 
@@ -455,11 +467,11 @@ For an interrupted batch, `current.results` keeps each completed call in order, 
 
 If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
 
-Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
+Plain `createHarness` runs still use protocol 1. Check [engine compatibility](#upgrade-an-existing-host) before switching builds. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
 
 ### Check an answer before saving it
 
-Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default engine and DSH. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
+Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default loop and `createEngine`. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
 
 Suppose a checklist already gives the departure time. A host can bind that document to the question and recognize the forms of answer it supports.
 
@@ -591,7 +603,7 @@ For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers mus
 
 ### Choose which tools to run
 
-Wrap the harness adapters in `selectTools` to resolve repeated reads before the default engine or DSH saves calls. Keep passing `dispatcher.discover()` as the start command's tools. The host chooses a policy for the current request. Return `undefined` for ordinary dispatch.
+Wrap the harness adapters in `selectTools` to resolve repeated reads before the default loop or the Theseus engine saves calls. Keep passing `dispatcher.discover()` as the start command's tools. The host chooses a policy for the current request. Return `undefined` for ordinary dispatch.
 
 ```js
 import { createHarness } from "@acuo/theseus";
@@ -623,7 +635,7 @@ For a follow-up, supply earlier verified `{ tool, result }` pairs in `previous`,
 
 Have `current` check the independent record, current definition, permission and freshness for this request. The check covers every selected value, including the latest batch. One reading can expire while the next is in flight. Return `false` to request a fresh read or a live `AbortSignal` to allow use of the value. Abort the signal if access or freshness changes. The harness checks access again after any answer correction, immediately before handing a candidate to the store. If the grant expires, only the affected reads go back for fresh authorization.
 
-The model can request several observations together or one at a time. Its temporary input includes each current observation with its original run and call IDs. DSH also shows the corresponding calls and values in `context.messages`. If two runs used the same call ID, the earlier pair gets a unique ID in that message list only. The harness saves only actual handoffs and their accepted results.
+The model can request several observations together or one at a time. Its temporary input includes each current observation with its original run and call IDs. The Theseus engine also shows the corresponding calls and values in `context.messages`. If two runs used the same call ID, the earlier pair gets a unique ID in that message list only. The harness saves only actual handoffs and their accepted results.
 
 Discovery can appear before, after or between the readings it helps identify. The model sees the discovery result and the current readings. Theseus keeps the selected calls in proposal order. Other operations can change what a read would return, so an explicit request for the same reading after one of those operations gets a fresh authorization. Refreshing a reading never repeats a write. If the user asked for a write too, report its outcome from the verified results for this run.
 
@@ -801,27 +813,28 @@ Both storage adapters must check revisions and durably commit each replacement b
 
 Before rolling back, stop active workers and copy the session directory and host records together. Test reopening the copy with the same project and host. Finish or reconcile pending operations with the original engine before switching versions. Keep the originals until you've verified the restored conversation and receipts.
 
-### Use the DSH engine
+### Use the Theseus engine
 
-A custom engine can provide `compaction(model)` to make summarization available in the terminal. Return `{ contextTokens, outputTokens, summarize(messages, signal) }`. Return the finished summary as text and honor cancellation. The DSH engine provides this hook automatically.
+A custom engine can provide `compaction(model)` to make summarization available in the terminal. Return `{ contextTokens, outputTokens, summarize(messages, signal) }`. Return the finished summary as text and honor cancellation. The Theseus engine provides this hook automatically.
 
 Select the engine when you create the harness. Set the context window and output budget in tokens for your model. The output budget must fit inside the window.
 
-```js
+```ts
 import { createHarness } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
 
-const engine = createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
+const options: EngineOptions = { contextTokens: 8192, outputTokens: 1024 };
+const engine = createEngine(options);
 const harness = createHarness({ store, model, verifyResult, engine });
 ```
 
-DSH assembles the prompt, manages conversation history and requests summaries when context runs low. It calls your `model(turn, signal, context)`. Send `context.messages` in order. They include the instructions and any tool calls and replies still in context. Use `turn.tools` for the current definitions and `context.toolChoice` for the request. On a `compaction` request, return a summary as a candidate with no calls. DSH uses the summary internally. On a `conversation` request, return calls or a candidate answer. Mark cut-off output with `truncated: true` and throw on a provider error. Neither can finish the run successfully.
+The engine assembles the prompt, manages conversation history and requests summaries when context runs low. It calls your `model(turn, signal, context)`. Send `context.messages` in order. They include the instructions and any tool calls and replies still in context. Use `turn.tools` for the current definitions and `context.toolChoice` for the request. On a `compaction` request, return a summary as a candidate with no calls. The engine uses the summary internally. On a `conversation` request, return calls or a candidate answer. Mark cut-off output with `truncated: true` and throw on a provider error. Neither can finish the run successfully.
 
-If a summary fails, DSH can make a fresh conversation request with the original messages. A failed summary never becomes an answer or a tool request.
+If a summary fails, the engine can make a fresh conversation request with the original messages. A failed summary never becomes an answer or a tool request.
 
 Pass tool arguments as JSON objects. Invalid JSON must be handled by the model adapter before a call can reach the host. Text alongside calls appears as progress. The host still handles permission, execution and verification. String results pass through to the model. Other values and receipts become JSON text. Denials and failures supply the reason.
 
-Save the entire run, including its optional `checkpoint`, in one commit. The checkpoint contains the engine's private session history, which can include model reasoning. Protect it like the conversation. Keep it out of events and model requests. After a restart, use the same engine to resume that run. DSH checks pending calls against its log before resuming or accepting results. When resuming a checkpoint, the harness asks the host to verify saved results again against independent evidence. This also covers an interruption just after acceptance. A summary changes the active conversation but leaves the host's verified results intact.
+Save the entire run, including its optional `checkpoint`, in one commit. The checkpoint contains the engine's private session history, which can include model reasoning. Protect it like the conversation. Keep it out of events and model requests. After a restart, use the same engine to resume that run. The engine checks pending calls against its log before resuming or accepting results. When resuming a checkpoint, the harness asks the host to verify saved results again against independent evidence. This also covers an interruption just after acceptance. A summary changes the active conversation but leaves the host's verified results intact.
 
 Custom engines can use the fourth argument, `session`, to read `session.checkpoint` and stage a replacement with `session.save(value)` before yielding calls. The harness commits that value only with the new batch. A custom engine can supply `validate(state)` to reject an incompatible checkpoint before `resume` or `results`.
 

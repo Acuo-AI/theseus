@@ -63,17 +63,31 @@ jobs:
           mise exec -- npm --prefix .build/history ci --prefer-offline --ignore-scripts --no-audit --no-fund
           mise exec -- npm --prefix .build/history run build
           mise exec -- npm --prefix .build/history run preview
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0e380408e709f6f963bdf2affb5750d196963580
+          path: .build/second
+          persist-credentials: false
+      - name: Rebuild the second preview from its original lock
+        id: second
+        shell: bash
+        run: |
+          mise exec -- npm --prefix .build/second ci --prefer-offline --ignore-scripts --no-audit --no-fund
+          mise exec -- npm --prefix .build/second run build
+          mise exec -- npm --prefix .build/second run preview
       - name: Compare the local archive and isolate the consumer
         shell: bash
         env:
           PREVIEW: ${{ steps.pack.outputs.directory }}
           PREVIOUS: .build/history/${{ steps.history.outputs.directory }}
+          SECOND: .build/second/${{ steps.second.outputs.directory }}
         run: |
           archive=$(mise exec -- node -p 'require("./" + process.env.PREVIEW + "/preview.json").original.filename')
           cmp ".build/$archive" "$PREVIEW/$archive"
           cp -R "$PREVIEW" "$RUNNER_TEMP/standalone"
-          mkdir "$RUNNER_TEMP/standalone/previous"
+          mkdir "$RUNNER_TEMP/standalone/previous" "$RUNNER_TEMP/standalone/second"
           cp "$PREVIOUS"/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.1.tgz} "$RUNNER_TEMP/standalone/previous/"
+          cp "$SECOND"/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.2.tgz} "$RUNNER_TEMP/standalone/second/"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24.20.0
@@ -84,4 +98,4 @@ jobs:
         env:
           ORIGINAL: ${{ needs.preview.outputs.integrity }}
           UPGRADE: ${{ needs.preview.outputs.upgrade }}
-        run: npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous
+        run: npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous ./second

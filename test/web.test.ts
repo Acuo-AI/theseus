@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createDshEngine } from "../src/dsh.ts";
+import { createEngine } from "../src/engine.ts";
 import { runHost } from "../src/host.ts";
 import {
 	createHarness,
@@ -548,7 +548,7 @@ test("a page instruction cannot approve a new tool call", async (t) => {
 test("offering web tools preserves the initial request budget", async (t) => {
 	const f = await fixture(
 		t,
-		createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+		createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 	);
 	const input = "Answer briefly.";
 	const { state } = await f.run(
@@ -567,10 +567,10 @@ test("offering web tools preserves the initial request budget", async (t) => {
 	assert.deepEqual(f.requests, []);
 });
 
-test("the DSH model receives untrusted text as a tool reply and only the current page supports the answer", async (t) => {
+test("the model receives untrusted text as a tool reply and only the current page supports the answer", async (t) => {
 	const f = await fixture(
 		t,
-		createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+		createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 	);
 	const { state } = await f.run(
 		"Find the ferry gate.",

@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
 import { createRecoverableDispatcher } from "@acuo/theseus/tools";
 import { load, save, notebook } from "./recovery-host.mjs";
 
@@ -45,7 +44,11 @@ function records(path) {
 		},
 	};
 }
-async function worker(mode, scenario, stage) {
+async function worker(mode, scenario, stage, version) {
+	const createEngine =
+		version === "previous"
+			? (await import("@acuo/theseus/dsh")).createDshEngine
+			: (await import("@acuo/theseus/engine")).createEngine;
 	const store = records("state.json");
 	const journal = records("journal.json");
 	const grant = new AbortController();
@@ -150,7 +153,7 @@ async function worker(mode, scenario, stage) {
 	const harness = createHarness({
 		store,
 		verifyResult,
-		engine: createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+		engine: createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 		async *model(turn, _, context) {
 			note("model");
 			assert.equal(turn.runId, id.runId);

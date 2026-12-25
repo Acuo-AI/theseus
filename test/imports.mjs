@@ -7,6 +7,7 @@ for (const entry of [
 	"@acuo/theseus/tools",
 	"@acuo/theseus/selection",
 	"@acuo/theseus/mcp",
+	"@acuo/theseus/engine",
 	"@acuo/theseus/dsh",
 ]) {
 	await import(entry);
