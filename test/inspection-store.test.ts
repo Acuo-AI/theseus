@@ -172,7 +172,7 @@ test("a missing notebook reply, restart and verified lookup leave two attempts a
 					lines.push(line);
 					done(index === 0);
 				}
-				inspection.verified(0, results[0]);
+				inspection.verified(results[0]);
 				return {
 					status: "missing",
 					results: [result],

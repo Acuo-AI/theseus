@@ -8,20 +8,24 @@ From the shell, `theseus inspect --last` shows the latest recorded request in th
 
 Each conversation or summary request counts once, even when the model streams several chunks. The report keeps failed attempts alongside later replies. A correction can reuse the evidence from a read. A host that corrects an answer itself adds a correction step without another model request.
 
-A tool proposal explains what the model asked for. Permission can still be denied or withdrawn. An attempt starts when the dispatcher invokes the handler. A read needs a verified value. A verified write needs a matching receipt. A user’s confirmation stays separate.
+If you change a request while it’s running, the report keeps both the interrupted attempt and the correction. Each queued request gets its own report when it starts. `/usage` counts queued requests and corrections across the conversation.
+
+Automatic summaries appear with the request that needed them. Summaries you start with `/compact` count toward `/usage` and leave `/inspect` on the last request.
+
+A tool proposal explains what the model asked for. Permission can still be denied or withdrawn. An attempt starts when the dispatcher invokes the handler. A read needs a verified value. A verified write needs a matching receipt. A successful local command counts as a completed command. It counts as a write only when the host verifies a change. A user’s confirmation stays separate.
 
 For example, the notebook can contain two lines after the second reply is lost. The report shows two attempts and one verified write. Recovering the second receipt brings the verified count to two while the attempts stay at two. Check the line and repeated write counts against the notebook itself.
 
 ## Where the time went
 
-Time starts when the driver begins the request. Total time ends when the driver receives the final answer or work stops. Resuming adds the next measured interval and excludes the gap between sessions.
+Time starts when the driver begins the request and includes any automatic summary work. Total time ends when the driver receives the final answer or work stops. Resuming adds the next measured interval and excludes the gap between sessions.
 
 * **Last tool reply** measures time from the start until the last response arrives, before verification.
 * **Results accepted** includes the checks and save that let the conversation continue.
 * **After the last reply** runs from that reply to the end. This includes verification and any further model work.
 * **Model wait** counts time waiting for the adapter, excluding pauses while the caller handles streamed output. **Tool wait** measures handler execution. **Verification** measures the host’s result checks. **Host time** covers the remaining work, including permission prompts, storage and pauses in consumption.
 
-A direct answer has no tool reply time. Durations use the same clock within a run and are rounded for display.
+A direct answer has no tool reply time. With an older conversation or an interrupted measurement, the report flags missing history when it can detect a gap. Durations use the same clock within a run and are rounded for display.
 
 ## Read the totals
 

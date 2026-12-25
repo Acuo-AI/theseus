@@ -17,6 +17,9 @@ import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 
+import { interactive } from "./terminal-client.mjs";
+import { listSessions } from "@acuo/theseus/sessions";
+
 const root = mkdtempSync(join(tmpdir(), "inspection exercise "));
 const executable = resolve("node_modules/@acuo/theseus/.build/cli.js");
 const host = resolve("pipeline-host.mjs");
@@ -35,8 +38,7 @@ const options = {
 		INSPECTION_FIXTURE: canary,
 	},
 };
-const forbidden =
-	/hidden-|private-service-phrase|sessionId|runId|checkpoint|\.sqlite|\.mjs/;
+const forbidden = /hidden-|private-|sessionId|runId|checkpoint|\.sqlite|\.mjs/;
 const last = ["inspect", "--last"];
 
 async function command(args, expected = 0, input = "") {
@@ -186,7 +188,7 @@ async function recover() {
 		const before = await command(inspect);
 		assert.match(before, /2 attempts {2}0 reads {2}1 verified write/);
 		assert.match(before, /reply missing/);
-		await command(["resume", "notebook"], 0, mode === "missing" ? "yes\n" : "");
+		await command(["resume", "notebook"], 0, mode === "saved" ? "" : "yes\n");
 		const after = await command(inspect);
 		assert.match(after, /2 attempts/);
 		assert.match(after, /2 lines {2}0 repeated writes/);
@@ -217,6 +219,115 @@ async function recover() {
 	}
 }
 
+async function checkSteering() {
+	const target = resolve("steering-host.mjs");
+	const worker = interactive(options, "--host", target);
+	const guide = "Write a 200-word hiking guide for beginners.\r";
+	const change = "For experienced hikers instead.\r";
+	const answer = "Follow the seven-mile ridge trail.";
+	const idle = "Ctrl+D to exit.";
+	await worker.see(idle);
+	await worker.see("Reading the map.", guide);
+	await worker.see(answer, change);
+	await worker.see(idle);
+	const corrected = await command(last);
+	assert.match(corrected, /1 user correction/);
+	assert.match(corrected, /2 model requests/);
+	assert.match(corrected, /Conversation {2}interrupted/);
+	assert.match(corrected, /Correction {2}answer/);
+	await worker.see("1 user correction", "/inspect\r");
+	await worker.see(idle, "\x1b");
+	await worker.see("Reading the map.", guide);
+	await worker.see("Waiting  Family guide", "/queue Family guide\r");
+	await worker.see(answer, change);
+	await worker.see("Take the lakeside trail.");
+	await worker.see(idle);
+	const queued = await command(last);
+	assert.match(queued, /Sent from the queue/);
+	assert.match(queued, /1 model request/);
+	async function totals(shell) {
+		await shell.see("5 model requests", "/usage\r");
+		await shell.see("1 queued request");
+		await shell.see("2 user corrections");
+		await shell.see(idle, "\x1b");
+		assert.equal(await command(last), queued);
+		await shell.leave();
+	}
+	await totals(worker);
+	const [conversation] = listSessions({
+		project: root,
+		directory: join(root, ".theseus", "sessions"),
+		host: target,
+	});
+	const restored = interactive(
+		options,
+		"resume",
+		conversation.id,
+		"--host",
+		target,
+	);
+	await restored.see(idle);
+	await totals(restored);
+}
+
+async function checkSummaries(requests) {
+	const idle = "Ctrl+D to exit.";
+	for (const automatic of [false, true]) {
+		const start = requests.length;
+		const worker = interactive(options, "--model", "hosted");
+		await worker.see(idle);
+		await worker.see("End of notes.", "History please.\r");
+		await worker.see(idle);
+		const prior = await command(last);
+		assert.match(prior, /14 tokens/);
+		if (automatic) {
+			await worker.see("The next request will use small.", "/model small\r");
+			await worker.see(idle);
+			for (const index of requests[start].tools.keys()) {
+				await worker.see("Choose a tool to show or hide", "/tools\r");
+				await worker.see(idle, `${"\x1b[B".repeat(index)}\r`);
+			}
+			await worker.see("Earlier messages summarized.", "Continue.\r");
+			await worker.see("Confirmed");
+		} else {
+			await worker.see("Earlier messages summarized.", "/compact\r");
+		}
+		await worker.see(idle);
+		const report = await command(last);
+		const turns = requests.slice(start);
+		const summaries = turns.filter((item) => item.summary);
+		assert.ok(summaries.length > 0);
+		assert.equal(turns.length, summaries.length + (automatic ? 2 : 1));
+		if (automatic) {
+			assert.match(report, /Summary {2}completed/);
+			assert.match(report, /Conversation {2}answer/);
+			assert.ok(report.includes(`${(turns.length - 1) * 14} tokens`));
+		} else assert.equal(report, prior);
+		await worker.see(`${turns.length} model requests`, "/usage\r");
+		await worker.see(`${summaries.length} summary request`);
+		await worker.see(`${turns.length * 14} tokens`);
+		await worker.see(`Cost ${Number((turns.length * 0.03).toFixed(2))}`);
+		await worker.see(idle, "\x1b");
+		assert.equal(requests.length, start + turns.length);
+		assert.equal(await command(last), report);
+		if (!automatic) {
+			await worker.see("usage limit", "Try again.\r");
+			await worker.see("Enter to continue.");
+			await worker.see(`${turns.length + 1} model requests`, "/usage\r");
+			await worker.see(`${turns.length * 14 + 17} tokens`);
+			await worker.see(
+				`input (partial, ${turns.length} of ${turns.length + 1}`,
+			);
+			await worker.see(
+				`Cost ${Number((turns.length * 0.03 + 0.08).toFixed(2))}`,
+			);
+			await worker.see("Enter to continue.", "\x1b");
+			assert.equal(requests.length, start + turns.length + 1);
+		}
+		await worker.leave();
+	}
+}
+
 async function adapters() {
 	const requests = [];
 	const server = createServer(async (req, res) => {
@@ -226,9 +337,11 @@ async function adapters() {
 			res.end(JSON.stringify({ data: [{ id: "local" }, { id: "hosted" }] }));
 			return;
 		}
-		const { model } = JSON.parse(payload);
-		requests.push({ model, auth: req.headers.authorization });
-		if (requests.length === 3) {
+		const { model, messages, tools = [] } = JSON.parse(payload);
+		const prompt = messages.at(-1).content;
+		const summary = prompt.startsWith("Summarize facts");
+		requests.push({ model, auth: req.headers.authorization, tools, summary });
+		if (requests.length === 3 || prompt === "Try again.") {
 			res.writeHead(429, { "Content-Type": "application/json" });
 			res.end(
 				JSON.stringify({
@@ -240,7 +353,12 @@ async function adapters() {
 		}
 		res.writeHead(200, { "Content-Type": "text/event-stream" });
 		const stream = (body) => res.write(`data: ${JSON.stringify(body)}\n\n`);
-		for (const content of ["Con", "firm", "ed"]) {
+		const output = summary
+			? ["Earlier notes"]
+			: prompt === "History please."
+				? ["Earlier shipping details. ".repeat(90), "End of notes."]
+				: ["Con", "firm", "ed"];
+		for (const content of output) {
 			stream({ choices: [{ index: 0, delta: { content } }] });
 		}
 		stream({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
@@ -272,13 +390,19 @@ async function adapters() {
 				? { provider: "local" }
 				: { provider: "openai", keyEnv: "INSPECTION_FIXTURE" }),
 		}));
+		profiles.push({
+			...profiles[1],
+			name: "small",
+			contextTokens: 512,
+			outputTokens: 96,
+		});
 		writeFileSync(
 			join(directory, "models.json"),
 			JSON.stringify({ selected: "local", profiles }),
 		);
 		for (const name of ["local", "hosted"]) {
 			assert.equal(
-				await command(["run", "--model", name, canary]),
+				await command(["run", "--model", name, "private-prompt"]),
 				"Confirmed",
 			);
 			const data = await command(last);
@@ -287,7 +411,7 @@ async function adapters() {
 			assert.match(data, name === "local" ? /Cost unknown/ : /Cost 0\.03/);
 			assert.equal(await command(last), data);
 		}
-		await command(["run", "--model", "hosted", canary], 1);
+		await command(["run", "--model", "hosted", "private-prompt"], 1);
 		const failed = await command(last);
 		assert.match(failed, /Conversation {2}failed/);
 		assert.match(failed, /17 tokens/);
@@ -298,6 +422,12 @@ async function adapters() {
 		);
 		assert.equal(requests[0].auth, undefined);
 		assert.equal(requests[1].auth, `Bearer ${canary}`);
+		await checkSummaries(requests);
+		await command(["demo", "--model", "hosted"], 1);
+		const notebook = await command([...last, "notebook"]);
+		assert.match(notebook, /result is still unconfirmed/);
+		assert.match(notebook, /0 lines {2}0 repeated writes/);
+		assert.match(notebook, /14 tokens/);
 	} finally {
 		server.closeAllConnections();
 		server.close();
@@ -305,10 +435,16 @@ async function adapters() {
 }
 
 try {
+	assert.equal(
+		await command([...last, "notebook"]),
+		"No measurements are available for this request.",
+	);
+	assert.deepEqual(readdirSync(root), []);
 	await askHost();
 	await checkEvidence();
 	await inspectChat();
 	await recover();
+	await checkSteering();
 	await adapters();
 } finally {
 	rmSync(root, { recursive: true, force: true });

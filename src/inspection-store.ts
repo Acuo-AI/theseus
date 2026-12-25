@@ -1,3 +1,4 @@
+import { projectRoot } from "./file-paths.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
@@ -5,7 +6,7 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
-	realpathSync,
+	statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,24 +20,31 @@ import {
 } from "./host.ts";
 import { record, type Measurement } from "./inspection-record.ts";
 import { Inspection } from "./inspection.ts";
-import { resultFor, type Evidence } from "./output.ts";
+import { resultFor, type Evidence, type Outcome } from "./output.ts";
 
 export interface InspectionScope {
 	project?: string;
 	directory?: string;
 }
 
-type Owner = InspectionScope & { session: string; previousTurns?: number };
+export type InspectionOwner = InspectionScope & {
+	session: string;
+	previousTurns?: number;
+	queued?: boolean;
+	preparation?: Measurement;
+};
 
 function path({ directory, project }: InspectionScope) {
 	const root = directory ?? join(homedir(), ".theseus", "sessions");
 	const key = createHash("sha256")
-		.update(JSON.stringify([realpathSync(project ?? process.cwd()), null]))
+		.update(JSON.stringify([projectRoot(project), null]))
 		.digest("hex");
 	return join(root, key, "inspection.sqlite");
 }
 
 function read(scope: InspectionScope, query: string, ...values: string[]) {
+	if (scope.directory && !statSync(scope.directory, { throwIfNoEntry: false }))
+		return [];
 	const file = path(scope);
 	if (!existsSync(file)) return [];
 	const db = new DatabaseSync(file, { readOnly: true });
@@ -50,7 +58,7 @@ function read(scope: InspectionScope, query: string, ...values: string[]) {
 	}
 }
 
-export function measurements(scope: Owner) {
+export function measurements(scope: InspectionOwner) {
 	return read(
 		scope,
 		"SELECT facts FROM reports WHERE session=? ORDER BY position",
@@ -72,7 +80,7 @@ export function lastRequest(scope: InspectionScope & { session?: string }) {
 	return rows.at(0);
 }
 
-function writer(scope: Owner, run: string, summary: boolean) {
+function writer(scope: InspectionOwner, run: string, summary: boolean) {
 	const file = path(scope);
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	closeSync(
@@ -132,8 +140,8 @@ function writer(scope: Owner, run: string, summary: boolean) {
 }
 
 async function capture<T>(
-	scope: Owner,
-	request: HostRequest | undefined,
+	scope: InspectionOwner,
+	request: { runId: string; kind: HostRequest["kind"] } | undefined,
 	action: (inspection: Inspection) => Promise<T>,
 ) {
 	let store: ReturnType<typeof writer> | undefined;
@@ -146,6 +154,8 @@ async function capture<T>(
 	try {
 		const inspection = new Inspection({
 			prior: target.prior,
+			preparation: scope.preparation,
+			queued: scope.queued,
 			save(facts) {
 				if (!request && !facts.requests.length) return;
 				if (request?.kind === "resume" && !target.prior) facts.partial = true;
@@ -162,8 +172,50 @@ async function capture<T>(
 	}
 }
 
+export function savePreparation(scope: InspectionOwner, facts: Measurement) {
+	if (!facts.requests.length) return;
+	try {
+		const store = writer(scope, randomUUID(), true);
+		try {
+			store.save(facts);
+		} finally {
+			store.close();
+		}
+	} catch {
+		return;
+	}
+}
+
+export async function recordAssignment<T extends { outcome: Outcome }>(
+	scope: InspectionOwner,
+	runId: string,
+	resumed: boolean,
+	signal: AbortSignal,
+	action: (inspection: Inspection) => Promise<T>,
+) {
+	return capture(
+		scope,
+		{ runId, kind: resumed ? "resume" : "start" },
+		async (inspection) => {
+			try {
+				const result = await action(inspection);
+				const { outcome } = result;
+				inspection.finish(
+					outcome === "configuration" || outcome === "invalid"
+						? "failed"
+						: outcome,
+				);
+				return result;
+			} catch (error) {
+				inspection.finish(signal.aborted ? "cancelled" : "failed");
+				throw error;
+			}
+		},
+	);
+}
+
 export async function recordSummary<T>(
-	scope: Owner,
+	scope: InspectionOwner,
 	signal: AbortSignal,
 	action: () => Promise<T>,
 ) {
@@ -183,7 +235,9 @@ export async function recordSummary<T>(
 
 type Options = RunOptions & {
 	evidence?: Evidence;
-	notebook?: () => NonNullable<Measurement["notebook"]>;
+	notebook?: (
+		results: Evidence["results"],
+	) => NonNullable<Measurement["notebook"]> & { complete?: boolean };
 };
 
 function outcome(
@@ -213,7 +267,7 @@ function outcome(
 }
 
 export async function recordRun(
-	scope: Owner,
+	scope: InspectionOwner,
 	host: Host,
 	request: HostRequest,
 	{ evidence, signal, onEvent, onDispatch, notebook }: Options = {},
@@ -238,7 +292,16 @@ export async function recordRun(
 			result = resultFromHost;
 			return resultFromHost;
 		} finally {
-			inspection.finish(outcome(result, proof, signal?.aborted), notebook?.());
+			let status = outcome(result, proof, signal?.aborted);
+			let state: ReturnType<NonNullable<Options["notebook"]>> | undefined;
+			try {
+				state = notebook?.(proof.results);
+				if (status === "answered" && state?.complete === false)
+					status = "unresolved";
+			} catch {
+				inspection.partial();
+			}
+			inspection.finish(status, state);
 		}
 	});
 }

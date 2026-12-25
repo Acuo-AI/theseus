@@ -39,11 +39,10 @@ const permissions = {
 };
 const results = {
 	read: "verified read",
+	command: "command completed",
 	effect: "verified write",
 	denied: "denied",
 	failed: "tool reported a failure",
-	confirmed: "you confirmed it happened",
-	disputed: "you confirmed it didn't happen",
 };
 
 function count(value: number, label: string) {
@@ -62,7 +61,7 @@ function purpose(request: Request) {
 	const title =
 		request.purpose === "summary"
 			? "Summary"
-			: request.purpose === "correction"
+			: request.purpose === "correction" || request.purpose === "revision"
 				? "Correction"
 				: "Conversation";
 	const result =
@@ -81,6 +80,11 @@ function operation(tool: Operation, index: number) {
 		`Tool ${index + 1}`,
 		tool.permission && permissions[tool.permission],
 		count(tool.attempts, "attempt"),
+		tool.confirmation === undefined
+			? undefined
+			: tool.confirmation
+				? "you confirmed it happened"
+				: "you confirmed it didn't happen",
 		tool.firstFailure && `first failure, ${failures[tool.firstFailure]}`,
 		tool.recovery === "lookup"
 			? "recovered by checking the service"
@@ -88,11 +92,12 @@ function operation(tool: Operation, index: number) {
 				? "recovered from a saved receipt"
 				: undefined,
 		tool.outcome &&
+		(tool.outcome !== "failed" || tool.firstFailure !== "failed") &&
 		(tool.outcome !== "denied" ||
 			tool.permission === "allowed" ||
 			!tool.permission)
 			? results[tool.outcome]
-			: tool.attempts && !tool.outcome
+			: tool.attempts && !tool.outcome && tool.confirmation === undefined
 				? "no verified result"
 				: undefined,
 	]
@@ -146,11 +151,22 @@ export function describeUsage(records: Measurement[]) {
 	const requests = records
 		.flatMap((facts) => facts.requests)
 		.filter(modelRequest);
+	const corrections = records.reduce(
+		(n, facts) => n + (facts.corrections ?? 0),
+		0,
+	);
+	const queued = records.filter((facts) => facts.queued).length;
+	const summaries = requests.filter(
+		(item) => item.purpose === "summary",
+	).length;
 	const partial = records.some(
 		(facts) => facts.partial || facts.earlierUnmeasured,
 	);
 	return [
 		count(requests.length, "model request"),
+		queued && count(queued, "queued request"),
+		corrections && count(corrections, "user correction"),
+		summaries && count(summaries, "summary request"),
 		partial && "Some measurements are missing. Totals are partial.",
 		...usage(requests, partial),
 	]
@@ -177,6 +193,8 @@ export function describeRun(facts?: Measurement) {
 	const writes = tools.filter((tool) => tool.outcome === "effect").length;
 	return [
 		outcomes[facts.outcome],
+		facts.queued && "Sent from the queue.",
+		facts.corrections && count(facts.corrections, "user correction"),
 		facts.evidence && evidence[facts.evidence],
 		facts.resumes && `Resumed ${count(facts.resumes, "time")}.`,
 		facts.partial && "Measurements are partial.",

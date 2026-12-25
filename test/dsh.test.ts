@@ -178,6 +178,12 @@ test("real compaction requests four summaries without losing the five verified r
 		}
 		const n = purposes.filter((p) => p === "conversation").length - 1;
 		assert.equal(context.toolChoice, "auto");
+		assert.deepEqual(
+			context.messages.filter(
+				(m) => m.role === "user" && m.content === start.input,
+			),
+			[{ role: "user", content: start.input }],
+		);
 		if (n > 1) assert.ok(context.messages[1].content.includes(summary));
 		const active = context.messages.filter((m) => m.role === "tool");
 		assert.equal(active.length, n === 0 ? 0 : 1);
@@ -498,13 +504,27 @@ test("after denial only the corrected request is handed off", async () => {
 });
 
 test("an unusable summary leaves both results in context for a fresh conversation request", async () => {
-	for (const failed of ["offline", "cutoff", "calls", "empty"]) {
+	for (const failed of [
+		"offline",
+		"cutoff",
+		"calls",
+		"empty",
+		"mixed",
+		"interrupted",
+	]) {
 		let requested = 0;
 		let summaries = 0;
 		const h = harness(async function* (turn, _, context) {
 			assert.ok(context);
 			if (context.purpose === "compaction") {
 				summaries++;
+				yield { kind: "progress", text: "private summary progress" };
+				if (failed === "interrupted" || failed === "mixed") {
+					yield { kind: "candidate", text: "partial" };
+					if (failed === "interrupted") throw new Error("Interrupted");
+					yield { kind: "calls", calls: [write] };
+					return;
+				}
 				if (failed === "offline") throw new Error("Unavailable");
 				if (failed === "calls") yield { kind: "calls", calls: [write] };
 				else
@@ -535,6 +555,7 @@ test("an unusable summary leaves both results in context for a fresh conversatio
 		assert.equal(summaries, 1);
 		assert.equal(h.state().candidate, "Read both.");
 		assert.equal(h.observed.filter((e) => e.kind === "calls").length, 2);
+		assert.doesNotMatch(JSON.stringify(h.observed), /private summary|partial/);
 	}
 });
 

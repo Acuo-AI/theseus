@@ -6,9 +6,13 @@ import type {
 	Request,
 	Usage,
 } from "./inspection-record.js";
-import type { DispatchReport, RecoveryReport } from "./tools.js";
+import type { DispatchReport, RecoveryReport, ToolRequest } from "./tools.js";
 
-type Context = { run: Inspection; request?: Request };
+type Context = {
+	run: Inspection;
+	request?: Request;
+	pause?: () => (() => void) | undefined;
+};
 const key = Symbol.for("@acuo/theseus/inspection/v1");
 const shared = globalThis as { [key]?: AsyncLocalStorage<Context> };
 
@@ -55,6 +59,8 @@ type Options = {
 	now?: () => number;
 	save?: (facts: Measurement) => void;
 	prior?: Measurement;
+	preparation?: Measurement;
+	queued?: boolean;
 };
 
 export class Inspection {
@@ -63,11 +69,22 @@ export class Inspection {
 	private readonly start: number;
 	private readonly data: Measurement;
 	private batch: Operation[] = [];
+	private readonly operations = new Map<string, Operation>();
+	private revision = 0;
 	private end?: number;
 
-	constructor({ now = () => performance.now(), save, prior }: Options = {}) {
+	constructor({
+		now = () => performance.now(),
+		save,
+		prior,
+		preparation,
+		queued,
+	}: Options = {}) {
 		this.now = now;
-		this.start = now() - (prior?.elapsed ?? 0);
+		this.start =
+			now() -
+			(prior?.elapsed ?? 0) -
+			(preparation?.requests.length ? preparation.elapsed : 0);
 		this.save = save;
 		this.data = prior
 			? structuredClone(prior)
@@ -81,6 +98,9 @@ export class Inspection {
 					resumes: 0,
 				};
 		this.data.outcome = "interrupted";
+		if (queued) this.data.queued = true;
+		if (preparation?.requests.length)
+			this.data.requests.push(...preparation.requests);
 	}
 
 	observe<T>(run: () => T) {
@@ -92,6 +112,16 @@ export class Inspection {
 		this.save?.(this.data);
 	}
 
+	corrected() {
+		this.revision++;
+		this.data.revising = true;
+		this.data.corrections = (this.data.corrections ?? 0) + 1;
+		delete this.data.pending;
+		delete this.data.evidence;
+		this.batch = [];
+		this.checkpoint();
+	}
+
 	private request(purpose: Request["purpose"]) {
 		const current: Request = { purpose, result: "interrupted", wait: 0 };
 		this.data.requests.push(current);
@@ -100,11 +130,33 @@ export class Inspection {
 	}
 
 	async *model(model: Model, ...args: Parameters<Model>) {
+		const outer = context().getStore();
+		const resume = outer?.run === this ? outer.pause?.() : undefined;
+		const version = this.revision;
+		const summary = args[2]?.purpose === "compaction";
 		const request = this.request(
-			args[2]?.purpose === "compaction" ? "summary" : "conversation",
+			summary ? "summary" : this.data.revising ? "revision" : "conversation",
 		);
-		const scope = { run: this, request };
+		if (!summary) delete this.data.revising;
 		let waiting: number | undefined = this.now();
+		const stop = () => {
+			if (waiting === undefined) return;
+			request.wait += this.now() - waiting;
+			waiting = undefined;
+		};
+		const begin = () => {
+			if (!args[1].aborted) waiting = this.now();
+		};
+		const scope: Context = {
+			run: this,
+			request,
+			pause() {
+				if (waiting === undefined) return;
+				stop();
+				return begin;
+			},
+		};
+		args[1].addEventListener("abort", stop, { once: true });
 		try {
 			const stream = context().run(scope, () => model(...args));
 			const replies = stream[Symbol.asyncIterator]();
@@ -112,17 +164,21 @@ export class Inspection {
 			try {
 				for (;;) {
 					const next = await context().run(scope, () => replies.next());
-					request.wait += this.now() - waiting;
-					waiting = undefined;
+					stop();
 					if (next.done) {
 						done = true;
-						if (request.result === "interrupted" && !args[1].aborted)
+						if (
+							request.result === "interrupted" &&
+							!args[1].aborted &&
+							version === this.revision
+						)
 							request.result = "failed";
 						break;
 					}
 					const reply = next.value;
 					if (
 						!args[1].aborted &&
+						version === this.revision &&
 						(reply.truncated || reply.kind !== "progress")
 					) {
 						request.result = reply.truncated
@@ -135,17 +191,20 @@ export class Inspection {
 						this.checkpoint();
 					}
 					yield reply;
-					waiting = this.now();
+					begin();
 				}
 			} finally {
 				if (!done) await context().run(scope, () => replies.return?.());
 			}
 		} catch (error) {
-			request.result = args[1].aborted ? "interrupted" : "failed";
+			request.result =
+				args[1].aborted || version !== this.revision ? "interrupted" : "failed";
 			throw error;
 		} finally {
-			if (waiting !== undefined) request.wait += this.now() - waiting;
+			args[1].removeEventListener("abort", stop);
+			stop();
 			this.checkpoint();
+			resume?.();
 		}
 	}
 
@@ -180,6 +239,7 @@ export class Inspection {
 				this.batch = event.calls.map(() => ({ attempts: 0 }));
 				this.data.tools.push(...this.batch);
 				this.data.pending = this.batch.length;
+				this.register(event.runId, event.calls);
 				break;
 			case "resumed":
 				this.data.resumes++;
@@ -194,12 +254,12 @@ export class Inspection {
 				this.batch = event.pending.length
 					? this.data.tools.slice(-event.pending.length)
 					: [];
+				this.register(event.runId, event.pending);
 				break;
 			case "accepted":
 				delete this.data.pending;
 				this.data.accepted = this.now() - this.start;
-				for (const [index, result] of event.results.entries())
-					this.verified(index, result);
+				for (const result of event.results) this.verified(result);
 				break;
 			case "cancelled":
 			case "candidate":
@@ -207,6 +267,17 @@ export class Inspection {
 				break;
 		}
 		this.checkpoint();
+	}
+
+	private register(runId: string, calls: ToolRequest["call"][]) {
+		for (const [i, call] of calls.entries())
+			this.operations.set(JSON.stringify([runId, call.id]), this.batch[i]);
+	}
+
+	private operation(request: ToolRequest) {
+		return this.operations.get(
+			JSON.stringify([request.runId, request.call.id]),
+		);
 	}
 
 	permission(index: number, permission: Operation["permission"]) {
@@ -233,20 +304,30 @@ export class Inspection {
 		};
 	}
 
-	verified(index: number, result: ToolResult) {
-		const operation = this.batch[index];
-		if (!operation || operation.outcome) return;
+	verified(result: ToolResult, value: "read" | "command" = "read") {
+		const operation = this.operation(result);
+		if (
+			!operation ||
+			operation.outcome === "effect" ||
+			operation.outcome === "command"
+		)
+			return;
 		const { kind } = result.outcome;
-		operation.outcome = kind === "value" ? "read" : kind;
+		if (kind !== "value" || operation.confirmation === undefined)
+			operation.outcome = kind === "value" ? value : kind;
 	}
 
-	confirmation(index: number, occurred: boolean) {
-		const operation = this.batch[index];
-		if (operation) operation.outcome = occurred ? "confirmed" : "disputed";
+	confirmation(index: number, occurred: boolean, request?: ToolRequest) {
+		const operation = request ? this.operation(request) : this.batch[index];
+		if (operation) operation.confirmation = occurred;
 	}
 
-	recoveryReply(index: number, source: Operation["recovery"]) {
-		const operation = this.batch[index];
+	recoveryReply(
+		index: number,
+		source: Operation["recovery"],
+		request?: ToolRequest,
+	) {
+		const operation = request ? this.operation(request) : this.batch[index];
 		this.data.reply = this.now() - this.start;
 		return () => {
 			if (operation) operation.recovery = source;
@@ -261,6 +342,10 @@ export class Inspection {
 			}
 		}
 		this.checkpoint();
+	}
+
+	partial() {
+		this.data.partial = true;
 	}
 
 	evidence(value: Measurement["evidence"]) {

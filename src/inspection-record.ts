@@ -14,7 +14,7 @@ const usage = z.object({
 });
 
 const request = z.object({
-	purpose: z.enum(["conversation", "summary", "correction"]),
+	purpose: z.enum(["conversation", "summary", "correction", "revision"]),
 	result: z.enum(["interrupted", "failed", "answer", "calls"]),
 	proposals: tokens,
 	wait: ms,
@@ -24,9 +24,8 @@ const request = z.object({
 const operation = z.object({
 	permission: z.enum(["needed", "allowed", "denied", "revoked"]).optional(),
 	attempts: count,
-	outcome: z
-		.enum(["read", "effect", "denied", "failed", "confirmed", "disputed"])
-		.optional(),
+	confirmation: z.boolean().optional(),
+	outcome: z.enum(["read", "command", "effect", "denied", "failed"]).optional(),
 	firstFailure: z
 		.enum([
 			"missing",
@@ -53,6 +52,9 @@ export const record = z.object({
 	requests: z.array(request),
 	tools: z.array(operation),
 	resumes: count,
+	corrections: count.optional(),
+	queued: z.boolean().optional(),
+	revising: z.boolean().optional(),
 	elapsed: ms,
 	toolWait: ms,
 	verification: ms,

@@ -1,3 +1,4 @@
+import { reportText } from "./terminal-view.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -88,7 +89,8 @@ export function inspectCommand(
 		return exitStatus.invalid;
 	}
 	try {
-		output.log(describeRun(lastRequest(selected)));
+		const text = describeRun(lastRequest(selected));
+		output.log(output === console ? reportText(text) : text);
 		return exitStatus.answered;
 	} catch {
 		output.error(unreadable);

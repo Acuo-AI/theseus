@@ -1,3 +1,4 @@
+import type { AssignmentFactory } from "./assignment-host.js";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -7,6 +8,7 @@ import type {
 	createHarness,
 	Engine,
 	Event,
+	Model,
 	ModelMessage,
 	Store,
 	ToolCall,
@@ -17,11 +19,28 @@ import type {
 	DispatchReport,
 	PendingEvent,
 	RecoveryJournal,
+	RecoveryOptions,
 	RecoveryReport,
 	ToolRequest,
 } from "./tools.js";
 
+import type { ManagedTool, ToolChoice } from "./permissions.js";
+import type { McpPolicy } from "./mcp-tools.js";
+import type { ProcessOptions } from "./processes.js";
+export type { ManagedTool, ToolChoice } from "./permissions.js";
+
 export interface HostOptions {
+	mcpTools?(policy?: McpPolicy): ManagedTool[];
+	localCommand?(
+		policy?: Pick<ProcessOptions, "access" | "lookupChange">,
+	): ManagedTool;
+	manageTools?(tools: () => readonly ManagedTool[]): Omit<
+		RecoveryOptions,
+		"store" | "journal"
+	> & {
+		inventory(): ToolChoice[];
+		approve?: HostOptions["approve"];
+	};
 	approve(
 		request: ToolRequest,
 		signal: AbortSignal,
@@ -29,11 +48,21 @@ export interface HostOptions {
 	sessionId?: string;
 	history?: ModelMessage[];
 	modelName?: string;
+	connectModel?(): {
+		model: Model;
+		engine: Engine;
+		store: Store;
+		journal: RecoveryJournal;
+	};
+	listModels?(): readonly string[];
 	context?: string;
 }
 
 export interface Host {
+	assignment?: AssignmentFactory;
+	inventory?(): ToolChoice[];
 	modelName?: string;
+	listModels?(): readonly string[];
 	expectedEffects?(input: string): Pick<ToolCall, "name" | "arguments">[];
 	harness: ReturnType<typeof createHarness>;
 	dispatcher:
@@ -240,3 +269,5 @@ export async function runHost(
 		await release(host);
 	}
 }
+
+export { assignmentFactory } from "./assignment-host.ts";

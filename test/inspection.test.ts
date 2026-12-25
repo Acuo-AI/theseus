@@ -269,3 +269,33 @@ test("overlapping sessions and a cancelled stream keep each report with its own 
 	assert.match(cancelled, /Conversation {2}interrupted/);
 	assert.match(describeRun(second.finish("answered")), /8 tokens/);
 });
+test("a summary inside a model turn consumes its wait once", async () => {
+	let now = 0;
+	const run = new Inspection({ now: () => now });
+	const summary = measuredModel(async function* () {
+		now += 12;
+		yield { kind: "candidate", text: sensitive };
+	});
+	const model = measuredModel(async function* () {
+		now += 4;
+		for await (const message of summary(turn, signal, {
+			...context,
+			purpose: "compaction",
+		}))
+			assert.equal(message.text, sensitive);
+		now += 6;
+		yield { kind: "candidate", text: sensitive };
+	});
+	await run.observe(async () => {
+		for await (const reply of model(turn, signal))
+			assert.equal(reply.text, sensitive);
+	});
+	const facts = run.finish("answered");
+	assert.deepEqual(
+		facts.requests.map((item) => item.wait),
+		[10, 12],
+	);
+	const report = describeRun(facts);
+	assert.match(report, /Model wait 22 ms/);
+	assert.match(report, /Total 22 ms/);
+});

@@ -1,3 +1,4 @@
+import { activeInspection, measuredModel } from "./inspection.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export function collectText(chunks: readonly string[]): string {
@@ -77,8 +78,15 @@ export type Model = (
 	signal: AbortSignal,
 	context?: ModelContext,
 ) => AsyncIterable<ModelReply>;
+export interface Compaction {
+	contextTokens: number;
+	outputTokens: number;
+	summarize(messages: ModelMessage[], signal: AbortSignal): Promise<string>;
+}
 export interface EngineSession {
+	candidateAccess?: AbortSignal;
 	checkpoint?: Json;
+	originalTools?: Tool[];
 	save(checkpoint: Json): void;
 }
 export interface Engine {
@@ -89,6 +97,7 @@ export interface Engine {
 		session?: EngineSession,
 	): AsyncIterable<Proposal>;
 	validate?(state: RunState): void;
+	compaction?(model: Model): Compaction;
 }
 export type FactSource =
 	{ document: string; value: string } | { callId: string; path?: string[] };
@@ -247,11 +256,17 @@ async function verifyResults(
 	results: ToolResult[],
 	verify: Adapters["verifyResult"],
 ) {
-	for (const result of results)
-		requireValid(
-			(await verify(copy(result))) === true,
-			"Host could not verify the result",
-		);
+	for (const result of results) {
+		const done = activeInspection()?.verifying();
+		try {
+			requireValid(
+				(await verify(copy(result))) === true,
+				"Host could not verify the result",
+			);
+		} finally {
+			done?.();
+		}
+	}
 }
 
 async function transition(
@@ -439,20 +454,41 @@ async function reconcile(
 			return false;
 		}
 	}
-	if (supported(draft)) return draft;
+	const observation = activeInspection();
+	const uncertain = evidence.find(
+		({ kind }) =>
+			kind === "conflict" || kind === "missing" || kind === "unconfirmed",
+	)?.kind;
+	function describe(result: "supported" | "corrected" | "fallback") {
+		observation?.evidence(
+			uncertain === "conflict" ||
+				uncertain === "missing" ||
+				uncertain === "unconfirmed"
+				? uncertain
+				: result,
+		);
+	}
+	if (supported(draft)) {
+		describe("supported");
+		return draft;
+	}
 	if (policy.correct) {
 		signal.throwIfAborted();
 		try {
-			const revised = await policy.correct(
-				copy({ turn, draft, evidence }),
-				signal,
-			);
-			if (typeof revised === "string" && revised.trim() && supported(revised))
+			const correct = () =>
+				policy.correct?.(copy({ turn, draft, evidence }), signal);
+			const revised = observation
+				? await observation.correct(correct, signal)
+				: await correct();
+			if (typeof revised === "string" && revised.trim() && supported(revised)) {
+				describe("corrected");
 				return revised;
+			}
 		} catch {
 			signal.throwIfAborted();
 		}
 	}
+	describe("fallback");
 	return evidence.map(describeClaim).join(" ");
 }
 
@@ -500,10 +536,11 @@ const direct: Engine = async function* (turn, model, signal) {
 export function createHarness({
 	answers,
 	store,
-	model,
+	model: source,
 	engine = direct,
 	verifyResult,
 }: Adapters) {
+	const model = measuredModel(source);
 	const active = new Map<
 		string,
 		{ revision: number; controller: AbortController }
@@ -513,7 +550,10 @@ export function createHarness({
 		return store.commit(copy(state), state.revision - 1);
 	}
 
-	async function* run(input: Command): AsyncGenerator<Event, void> {
+	async function* run(
+		input: Command,
+		visible?: () => ReadonlySet<string>,
+	): AsyncGenerator<Event, void> {
 		checkVersion(input);
 		const command = copy(input);
 		const { runId, version } = command;
@@ -568,7 +608,24 @@ export function createHarness({
 					checkpoint = copy(value);
 				},
 			};
-			for await (const output of engine(turn, model, signal, session)) {
+			function currentTurn(request: Turn) {
+				if (!visible) return request;
+				const names = visible();
+				return {
+					...request,
+					tools: request.tools.filter(({ name }) => names.has(name)),
+				};
+			}
+			if (visible) session.originalTools = copy(turn.tools);
+			const source: Model = visible
+				? (request, ...args) => model(currentTurn(request), ...args)
+				: model;
+			for await (const output of engine(
+				currentTurn(turn),
+				source,
+				signal,
+				session,
+			)) {
 				if (!(await current(state)) || signal.aborted) return;
 				const proposal = copy(output);
 				if (proposal.kind === "progress") {
@@ -588,6 +645,7 @@ export function createHarness({
 				}
 				if (
 					answers &&
+					!session.candidateAccess?.aborted &&
 					proposal.kind === "candidate" &&
 					typeof proposal.text === "string"
 				) {
@@ -606,6 +664,8 @@ export function createHarness({
 					);
 					if (signal.aborted || !(await current(state))) return;
 				}
+				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
+					continue;
 				const [next, update] = finish(state, proposal);
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;
@@ -622,5 +682,8 @@ export function createHarness({
 			if (active.get(runId)?.controller === controller) active.delete(runId);
 		}
 	}
-	return { run };
+	return {
+		run,
+		...(engine.compaction && { compaction: engine.compaction(model) }),
+	};
 }
