@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { projectRoot } from "./file-paths.ts";
-import type { ToolCall, ToolResult } from "./index.js";
+import type { ToolResult } from "./index.js";
+import type { fileActivity } from "./files.js";
 
 const operations = {
 	create_file: ["created", "generated"],
@@ -37,7 +38,7 @@ const separator = new RegExp(
 	`(?:[,;:]\\s+|\\s+and\\s+)(?=(?:(?:I|we)(?:['’]ve| have)?|${verbs.join("|")})\\s)`,
 	"i",
 );
-const modifiers = "(?:(?:just|now|already|successfully)\\s+)*";
+const modifiers = "(?:(?:just|now|already|successfully|both|all)\\s+)*";
 const active = new RegExp(
 	`^(?:(?:done|yes|sure)[,:!]?\\s+)?(?:(?:I|we)(?:['’]ve| have)?\\s+)?${modifiers}${action}\\s+(.+)$`,
 	"i",
@@ -51,16 +52,31 @@ const fragment = new RegExp(`^(.+?)\\s+${resultAction}`, "i");
 const history =
 	/\b(?:was|were)\s+(?:created|generated|written|saved)\s+(?:with|in|on)\b/i;
 const file =
-	/^(?:(?:a|an|the|your|my|this|that|new|requested|existing|updated|attached|uploaded)\s+)*(?:file|document|attachment)(?=$|[\s:])(?:\s+(?:called|named)(?=$|[\s:]))?[\s:]*/i;
+	/^(?:(?:a|an|the|your|my|this|that|new|requested|existing|updated|attached|uploaded)\s+)*(?:files?|documents?|attachments?)(?=$|[\s:])(?:\s+(?:called|named)(?=$|[\s:]))?[\s:]*/i;
 
 const attachment =
 	/(?:^|\s+(?:in|inside|within|to|on|as)\s+)(?:(?:a|an|the|your|my|this|that|updated|new|requested)\s+)*(?:attached|uploaded|attachment|(?:file|document)\s+(?:(?:I|you|we)\s+)?(?:attached|uploaded))(?=$|[\s:])/i;
+const numerals = [
+	"two",
+	"three",
+	"four",
+	"five",
+	"six",
+	"seven",
+	"eight",
+	"nine",
+	"ten",
+];
+const collection = new RegExp(
+	String.raw`(?:^|\s+(?:in|inside|within|to|on)\s+)((?:(?:both|all|of|the|these|those|my|your|our|${numerals.join("|")}|\d+|requested|selected)\s+)*)(?:(?:attached|uploaded)\s+\p{L}+s|(?:files|documents|attachments)(?:\s+(?:(?:I|you|we)\s+)?(?:attached|uploaded))?)(?=$|[\s:])`,
+	"iu",
+);
 const editReport =
 	/^(?:(?:a|an|the|all|your|my|our|requested|necessary|new|following|proposed)\s+)*(?:changes?|edits?|updates?|revisions?|modifications?|corrections?)(?=\s).*?\s+(?:to|in|on|for)\s+(.+)$/i;
 const destination =
 	/^(?:(?:(?:the|a|your|new|updated)\s+)*(?:file|document|it)\s+)?(?:as|to|under)\s+(.+)$/i;
 const followup =
-	/^(it|(?:the|your|this|that)\s+[\p{L} ]+?)\s+((?:now|shows|reads|says|is)\s+.+)$/iu;
+	/^(it|they|both|(?:the|your|this|that|both|these)\s+[\p{L} ]+?)\s+((?:now|shows?|reads?|says?|is|are)\s+.+)$/iu;
 const locationPhrase =
 	/\s+(?:in|inside|within)\s+(.+?)(?=\s+(?:from|to|with|so|now)\s+|$)/i;
 const exchange = /^(?:changed|replaced|set)$/;
@@ -82,6 +98,7 @@ type Replacement = { before?: string; after: string };
 type Claim = {
 	target: string;
 	attached: boolean;
+	collection?: number | "all";
 	verb: string;
 	change?: Replacement;
 };
@@ -262,12 +279,97 @@ function replacement(
 		return { after };
 }
 
-function matchesReplacement(call: ToolCall, change?: Replacement) {
+type Activity = Pick<
+	ReturnType<typeof fileActivity>,
+	"attached" | "attachmentCount" | "passage"
+>;
+type Write = {
+	result: ToolResult;
+	path: string;
+	oldText: string;
+	newText: string;
+	offset?: number;
+	version?: string;
+};
+
+function applyReplacement(previous: Write, next: Write) {
+	const start = previous.offset;
+	const position = next.offset;
+	if (start === undefined || position === undefined) {
+		if (previous.newText === next.oldText) previous.newText = next.newText;
+		return;
+	}
+	const end = start + previous.newText.length;
+	const until = position + next.oldText.length;
+	if (position === start && end === until) {
+		previous.newText = next.newText;
+		return;
+	}
+	if (until <= start) {
+		previous.offset = start + next.newText.length - next.oldText.length;
+		return;
+	}
+	if (position >= end) return;
+	previous.oldText =
+		next.oldText.slice(0, Math.max(0, start - position)) +
+		previous.oldText +
+		next.oldText.slice(end - position);
+	previous.newText =
+		previous.newText.slice(0, Math.max(0, position - start)) +
+		next.newText +
+		previous.newText.slice(until - start);
+	previous.offset = Math.min(start, position);
+}
+
+function finalWrites(root: string, results: ToolResult[], files?: Activity) {
+	const writes: Write[] = [];
+	for (const result of results) {
+		const { call, outcome } = result;
+		if (
+			outcome.kind !== "effect" ||
+			typeof outcome.receipt.path !== "string" ||
+			(call.name !== "edit_file" && call.name !== "create_file")
+		)
+			continue;
+		const path = resolve(root, outcome.receipt.path);
+		const creating = call.name === "create_file";
+		const oldText = creating ? "" : call.arguments.oldText;
+		const newText = creating ? call.arguments.content : call.arguments.newText;
+		if (typeof oldText !== "string" || typeof newText !== "string") continue;
+		const passage = creating ? undefined : files?.passage(result);
+		const next: Write = {
+			result,
+			path,
+			oldText: oldText.replaceAll("\r\n", "\n"),
+			newText: newText.replaceAll("\r\n", "\n"),
+			offset: creating ? 0 : passage?.offset,
+			version: String(outcome.receipt.sha256),
+		};
+		for (const previous of writes) {
+			if (
+				previous.path !== path ||
+				previous.result.runId !== result.runId ||
+				!previous.version
+			)
+				continue;
+			if (creating || (passage && passage.source !== previous.version)) {
+				previous.version = undefined;
+				continue;
+			}
+			applyReplacement(previous, next);
+			previous.version = next.version;
+		}
+		writes.push(next);
+	}
+	return writes;
+}
+
+function matchesReplacement(
+	{ oldText, newText, version }: Write,
+	change?: Replacement,
+) {
 	if (!change) return true;
-	const creating = call.name === "create_file";
-	const oldText = creating ? "" : call.arguments.oldText;
-	const newText = creating ? call.arguments.content : call.arguments.newText;
-	if (typeof oldText !== "string" || typeof newText !== "string") return false;
+	if (!version) return false;
 	const { before, after } = change;
 	if (before === undefined) {
 		const numeric = after.match(number)?.[0] === after;
@@ -335,6 +437,16 @@ function reportedOperation(clause: string, continuing: boolean) {
 	return { verb, object };
 }
 
+function collectionSize(label: string) {
+	for (const word of label.toLowerCase().split(/\s+/)) {
+		if (word === "both") return 2;
+		if (/^\d+$/.test(word)) return Number(word);
+		const index = numerals.indexOf(word);
+		if (index >= 0) return index + 2;
+	}
+	return "all";
+}
+
 function claims(text: string, known: KnownPath) {
 	const sentences = text
 		.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|~~~[\s\S]*?~~~|^\s*>.*$/gm, "")
@@ -350,19 +462,29 @@ function claims(text: string, known: KnownPath) {
 			if (!operation) continue;
 			const { verb, object } = operation;
 			let listing = false;
-			const parts = groupNames(object, known).split(
+			const list = collection.test(object)
+				? object
+				: object.replace(
+						/(^|\s+(?:in|inside|within|to|on)\s+)(?:both|all)\s+(?=.+(?:,\s*|\s+and\s+).+)/i,
+						"$1",
+					);
+			const parts = groupNames(list, known).split(
 				/[,;]\s+(?:and\s+)?|\s+and\s+/i,
 			);
 			for (const part of parts) {
 				const clean = part.replace(/[.,!]+$/u, "").trim();
-				const attached = attachment.test(clean);
+				const group = collection.exec(clean);
+				const attached =
+					attachment.test(clean) ||
+					!!(group && /\b(?:attached|uploaded|attachments)\b/i.test(group[0]));
 				const target =
-					targetOf(clean, verb, known) ?? (attached ? "" : undefined);
+					targetOf(clean, verb, known) ?? (group || attached ? "" : undefined);
 				const change = replacement(clean, verb, target);
 				if (target !== undefined) {
 					related = true;
 					if (!listing) targets = [];
-					const claim = { target, attached, verb };
+					const claim: Claim = { target, attached, verb };
+					if (group && !target) claim.collection = collectionSize(group[1]);
 					targets.push(claim);
 					if (!change) claimed.push(claim);
 					listing = true;
@@ -379,10 +501,7 @@ function claims(text: string, known: KnownPath) {
 	return claimed;
 }
 
-export function fileReview(
-	project = process.cwd(),
-	matchesAttachment?: (result: ToolResult, name: string) => boolean,
-) {
+export function fileReview(project = process.cwd(), files?: Activity) {
 	const root = projectRoot(project);
 	let pending = "";
 	let held = false;
@@ -401,31 +520,42 @@ export function fileReview(
 				paths.add(resolve(root, outcome.receipt.path));
 		}
 		const known = (path: string) => paths.has(resolve(root, path));
-		return claims(answer, known).every(({ target, attached, verb, change }) =>
-			results.some((result) => {
-				const { call, outcome } = result;
-				if (
-					outcome.kind !== "effect" ||
-					(call.name !== "create_file" && call.name !== "edit_file")
-				)
+		const reports = claims(answer, known);
+		if (!reports.length) return true;
+		const writes = finalWrites(
+			root,
+			results,
+			reports.some((report) => report.change) ? files : undefined,
+		);
+		return reports.every(({ target, attached, verb, change, collection }) => {
+			const matches = writes.filter((write) => {
+				const { result, path } = write;
+				const { call } = result;
+				if (call.name !== "create_file" && call.name !== "edit_file")
 					return false;
 				if (
 					!operations.either.includes(verb) &&
 					!operations[call.name].includes(verb)
 				)
 					return false;
-				if (!matchesReplacement(call, change)) return false;
-				if (attached) return matchesAttachment?.(result, target) ?? false;
+				if (!matchesReplacement(write, change)) return false;
+				if (attached) return files?.attached(result, target) ?? false;
 				return (
 					!target ||
-					[outcome.receipt.path, call.arguments.path].some(
-						(path) =>
-							typeof path === "string" &&
-							resolve(root, path) === resolve(root, target),
-					)
+					path === resolve(root, target) ||
+					(typeof call.arguments.path === "string" &&
+						resolve(root, call.arguments.path) === resolve(root, target))
 				);
-			}),
-		);
+			});
+			if (!matches.length) return false;
+			if (collection === undefined) return true;
+			const count = new Set(matches.map((write) => write.path)).size;
+			if (count < 2 || (collection !== "all" && count !== collection))
+				return false;
+			return (
+				!attached || count === files?.attachmentCount(matches[0].result.runId)
+			);
+		});
 	}
 	function progress(text: string) {
 		if (held) return "";

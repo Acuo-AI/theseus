@@ -44,9 +44,10 @@ function valid(input: unknown): string {
 }
 
 export function editBytes(target: FileTarget, args: ToolCall["arguments"]) {
-	if (target.type === "new") return Buffer.from(valid(args.content));
+	if (target.type === "new") return { bytes: Buffer.from(valid(args.content)) };
 	const bytes = target.read();
-	if (args.version !== undefined && args.version !== digest(bytes))
+	const source = digest(bytes);
+	if (args.version !== undefined && args.version !== source)
 		throw new FileError(errors.changed);
 	const { text, encode } = textContent(bytes);
 	const crlf = text.includes("\r\n") && !text.match(/(?<!\r)\n/);
@@ -59,9 +60,15 @@ export function editBytes(target: FileTarget, args: ToolCall["arguments"]) {
 	const index = text.indexOf(before);
 	if (index === -1 || index !== text.lastIndexOf(before))
 		throw new FileError(errors.ambiguous);
-	return encode(
-		text.slice(0, index) + after + text.slice(index + before.length),
-	);
+	return {
+		bytes: encode(
+			text.slice(0, index) + after + text.slice(index + before.length),
+		),
+		passage: {
+			offset: text.slice(0, index).replaceAll("\r\n", "\n").length,
+			source,
+		},
+	};
 }
 
 function matches(expected: BigIntStats, actual?: BigIntStats) {

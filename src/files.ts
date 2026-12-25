@@ -162,6 +162,8 @@ export function fileActivity(scope: FileScope) {
 			}
 		},
 		attached: records.attached,
+		attachmentCount: records.attachmentCount,
+		passage: records.passage,
 	};
 }
 
@@ -229,7 +231,10 @@ export function fileTools({
 							if (target instanceof FileError) throw target;
 							target.current();
 							if (name === "create_file" || name === "edit_file") {
-								const bytes = editBytes(target, request.call.arguments);
+								const { bytes, passage } = editBytes(
+									target,
+									request.call.arguments,
+								);
 								const { receipt, verified } = await saveFile(
 									target,
 									bytes,
@@ -237,7 +242,11 @@ export function fileTools({
 									(path) =>
 										space.locate(path ?? String(request.call.arguments.path)),
 								);
-								return { outcome: { kind: "effect", receipt }, verified };
+								return {
+									outcome: { kind: "effect", receipt },
+									verified,
+									passage,
+								};
 							}
 							let value: Json;
 							if (name === "list_directory") value = list(target);

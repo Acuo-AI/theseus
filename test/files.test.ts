@@ -210,7 +210,7 @@ test("a file change claim needs an effect on the right path from the right opera
 
 test("complete filenames stay distinct from labels, directories and shorter names", async (t) => {
 	const f = fixture(t);
-	const review = fileReview(f.project, fileActivity(f.scope).attached);
+	const review = fileReview(f.project, fileActivity(f.scope));
 	const access = f.open();
 	const paths = [
 		"file.txt",
@@ -480,7 +480,7 @@ test("an attachment claim needs a write to the selected target, including after 
 		.open()
 		.call(f.request("edit_file", { ...change, path }));
 	assert.ok(selected && other);
-	const review = fileReview(f.project, fileActivity(f.scope).attached);
+	const review = fileReview(f.project, fileActivity(f.scope));
 	for (const answer of [
 		"I updated the attached file.",
 		"I edited my attachment.",
@@ -532,6 +532,176 @@ test("an attachment claim needs a write to the selected target, including after 
 	});
 	assert.ok(next);
 	assert.equal(review.supported("I edited the attached file.", [next]), false);
+});
+
+test("a final file report follows each passage through successive verified edits", async (t) => {
+	const f = fixture(t);
+	selectAttachment(f.scope, name).remember("trip");
+	const review = fileReview(f.project, fileActivity(f.scope));
+	const host = f.open();
+	const results: ToolResult[] = [];
+	for (const [oldText, newText] of [
+		["08:45", "09:20"],
+		["Zürich", "Lisbon"],
+		["09:20", "10:00"],
+	]) {
+		const result = await host.call(
+			f.request("edit_file", { path: name, oldText, newText }),
+		);
+		assert.ok(result && result.outcome.kind === "effect");
+		results.push(result);
+	}
+	for (const answer of [
+		"I updated the attached file. It now reads 10:00.",
+		"I changed the time in the attached file from 08:45 to 10:00.",
+		"I changed the time in the attached file from 09:20 to 10:00.",
+		"I edited 行程 list.txt: 08:45 → 10:00.",
+		"I updated the attached file to show 10:00.",
+	]) {
+		assert.ok(review.supported(answer, results), answer);
+		for (const other of ["09:20", "11:15"])
+			assert.equal(
+				review.supported(answer.replace("10:00", other), results),
+				false,
+				answer,
+			);
+	}
+	assert.ok(
+		review.supported(
+			"I changed `Zürich` to `Lisbon` in 行程 list.txt.",
+			results,
+		),
+	);
+	assert.equal(
+		readFileSync(f.file, "utf8"),
+		checklist.replace("08:45", "10:00").replace("Zürich", "Lisbon"),
+	);
+	assert.equal(results[0].call.arguments.newText, "09:20");
+});
+
+test("a later edit to a different passage with the same time keeps both results", async (t) => {
+	const f = fixture(t);
+	writeFileSync(f.file, "Train 08:45\r\nBus 09:20\r\n");
+	const host = f.open();
+	const results: ToolResult[] = [];
+	for (const [oldText, newText] of [
+		["08:45", "09:20"],
+		["Bus 09:20", "Bus 10:00"],
+		["Train", "Next train"],
+		["09:20\n", "10:30\n"],
+	]) {
+		const result = await host.call(
+			f.request("edit_file", { path: name, oldText, newText }),
+		);
+		assert.ok(result && result.outcome.kind === "effect");
+		results.push(result);
+	}
+	const review = fileReview(f.project, fileActivity(f.scope));
+	const report = "I changed 08:45 to 09:20 in 行程 list.txt.";
+	assert.ok(review.supported(report, results.slice(0, 2)));
+	assert.equal(
+		review.supported(report.replace("09:20", "10:00"), results.slice(0, 2)),
+		false,
+	);
+	assert.ok(review.supported(report.replace("09:20", "10:30"), results));
+	assert.equal(review.supported(report, results), false);
+	assert.ok(
+		review.supported("I changed 09:20 to 10:00 in 行程 list.txt.", results),
+	);
+	assert.equal(
+		readFileSync(f.file, "utf8"),
+		"Next train 10:30\r\nBus 10:00\r\n",
+	);
+});
+
+test("claims about multiple attachments require distinct edits to every stated target", async (t) => {
+	const f = fixture(t);
+	const names = [
+		"checklist.txt",
+		"時刻 checklist.txt",
+		"Return trip.txt",
+		"another.txt",
+	];
+	const results: ToolResult[] = [];
+	const review = fileReview(f.project, fileActivity(f.scope));
+	for (const [index, path] of names.entries()) {
+		writeFileSync(join(f.project, path), checklist);
+		if (index < 2) selectAttachment(f.scope, path).remember("trip");
+		const result = await f
+			.open()
+			.call(f.request("edit_file", { ...change, path }));
+		assert.ok(result && result.outcome.kind === "effect");
+		results.push(result);
+	}
+	const [first, second, third, other] = results;
+	for (const answer of [
+		"I updated both attached files.",
+		"I updated the attached files.",
+		"The attached files have both been updated.",
+		"Both attached files have been updated.",
+		"I updated both attachments.",
+		"I updated both attached checklists.",
+		"I changed the times in both checklist.txt and 時刻 checklist.txt from 08:45 to 09:00.",
+		"I edited the attached files checklist.txt and 時刻 checklist.txt.",
+		"I edited the files you attached.",
+		"I updated all attached documents.",
+		"I changed the time in both attached files from 08:45 to 09:00.",
+		"I updated the attached files. They now read 09:00.",
+		"I updated both checklist.txt and 時刻 checklist.txt.",
+		"I edited both `checklist.txt` and `時刻 checklist.txt`.",
+		"I updated checklist.txt and 時刻 checklist.txt.",
+	]) {
+		for (const missing of [
+			[],
+			[first],
+			[second],
+			[first, first],
+			[first, other],
+			[second, other],
+		])
+			assert.equal(review.supported(answer, missing), false, answer);
+		assert.ok(review.supported(answer, [first, second]), answer);
+		if (answer.includes("09:00"))
+			assert.equal(
+				review.supported(answer.replace("09:00", "10:00"), [first, second]),
+				false,
+				answer,
+			);
+	}
+	selectAttachment(f.scope, names[2]).remember("trip");
+	const all = "I updated all the attached files.";
+	assert.equal(review.supported(all, [first, second, other]), false);
+	assert.ok(review.supported(all, [first, second, third, other]));
+	for (const claim of [
+		"I updated all three attached files.",
+		"I updated the 3 attachments.",
+	]) {
+		assert.equal(review.supported(claim, []), false);
+		assert.equal(review.supported(claim, [first, second, other]), false);
+		assert.ok(review.supported(claim, [first, second, third, other]));
+	}
+	assert.equal(
+		review.supported("I updated both attached files.", [first, second, third]),
+		false,
+	);
+	assert.equal(
+		review.supported("I updated all four attached files.", [
+			first,
+			second,
+			third,
+		]),
+		false,
+	);
+	assert.ok(
+		review.supported("I edited both checklist.txt and 時刻 checklist.txt.", [
+			first,
+			second,
+			other,
+		]),
+	);
+	assert.ok(
+		review.supported("The two attached files show a departure of 08:45.", []),
+	);
 });
 
 test("the stated replacement must agree with the verified edit", async (t) => {
@@ -983,6 +1153,53 @@ test("the whole proposal is bound before an unrelated first decision", async (t)
 	assert.ok(result && result.outcome.kind === "failed");
 	assert.match(result.outcome.reason, /changed/i);
 	assert.equal(readFileSync(f.file, "utf8"), bus);
+});
+
+test("a batch read cannot replace the evidence used to propose its edit", async (t) => {
+	for (const source of ["attachment", "read", "write"]) {
+		for (const conflict of [true, false]) {
+			const f = fixture(t);
+			if (source === "attachment")
+				selectAttachment(f.scope, name).remember("trip");
+			if (source === "read")
+				assert.equal((await f.run("read_file", { path: name })).kind, "value");
+			if (source === "write")
+				assert.equal(
+					(
+						await f.run("edit_file", {
+							path: name,
+							oldText: "train time",
+							newText: "departure",
+						})
+					).kind,
+					"effect",
+				);
+			const bus = "Train canceled\r\nBus 08:45\r\n";
+			if (conflict) writeFileSync(f.file, bus);
+			const read = f.request("read_file", { path: name });
+			const edit = f.request("edit_file", change);
+			const batch = [read.call, edit.call];
+			fileActivity(f.scope).propose(read.runId, batch);
+			const observed = await f.open().call(read);
+			assert.ok(observed && observed.outcome.kind === "value");
+			fileActivity(f.scope).propose(read.runId, [edit.call]);
+			assert.equal(await f.open(() => undefined).call(edit), undefined);
+			const next = await f.open().call(structuredClone(edit));
+			assert.ok(next);
+			assert.equal(next.outcome.kind, conflict ? "failed" : "effect");
+			if (conflict) {
+				assert.equal(readFileSync(f.file, "utf8"), bus);
+				const retry = f.request("edit_file", change);
+				fileActivity(f.scope).propose(read.runId, [retry.call]);
+				const fresh = await f.open().call(retry);
+				assert.ok(fresh && fresh.outcome.kind === "effect");
+				assert.equal(
+					readFileSync(f.file, "utf8"),
+					bus.replace("08:45", "09:00"),
+				);
+			}
+		}
+	}
 });
 
 test("sequential edits accept our verified writes and preserve an intervening save", async (t) => {

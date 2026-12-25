@@ -72,12 +72,62 @@ const unversioned = [
 	{ pause: true, attach: true },
 	{ attach: true },
 	{ read: true },
+	{ pause: true, attach: true, paired: true },
+	{ read: true, paired: true },
 ];
-const firstPath = "first.txt";
+const bus = "Train canceled\r\nBus 08:45\r\n";
+const changedBus = bus.replace("08:45", "09:20");
+const firstPath = "checklist.txt";
+const both = "I updated both attached files.";
 const batches = [
 	{ second: "second.txt", conflict: true },
 	{ second: "second.txt" },
 	{ second: firstPath },
+	{
+		second: firstPath,
+		attach: true,
+		resumeAgain: true,
+		reply: "I updated the attached file. It now reads 09:20.",
+		unsupported: true,
+	},
+	{
+		second: firstPath,
+		attach: true,
+		resumeAgain: true,
+		reply: "I changed the time in the attached file from 08:45 to 10:00.",
+	},
+	{
+		second: firstPath,
+		attach: true,
+		reply: "I updated the attached file. It now reads 10:00.",
+	},
+	{
+		second: firstPath,
+		attach: true,
+		reply: "I updated the attached file. It now reads 11:15.",
+		unsupported: true,
+	},
+	{
+		second: filename,
+		attach: true,
+		single: true,
+		reply: both,
+		unsupported: true,
+	},
+	{
+		second: filename,
+		attach: true,
+		single: true,
+		reply: "I updated the attached files.",
+		unsupported: true,
+	},
+	{ second: filename, attach: true, reply: both },
+	{ second: filename, attach: true, reply: "I updated all attached files." },
+	{
+		second: filename,
+		attach: true,
+		reply: "I updated both checklist.txt and 時刻 checklist.txt.",
+	},
 ];
 const finalTime = updated.replace("09:20", "10:00");
 const reportedEdits = [
@@ -179,10 +229,15 @@ function verifyFiles() {
 			saved,
 			saved,
 			...unversioned.map(() => saved),
+			{
+				...saved,
+				bytes: Buffer.byteLength(changedBus),
+				sha256: digest(changedBus),
+			},
 			...reportedEdits.map(([path]) => ({ ...saved, path })),
-			...batches.flatMap(({ second, conflict }) => {
+			...batches.flatMap(({ second, conflict, single }) => {
 				const first = { ...saved, path: firstPath };
-				if (conflict) return [first];
+				if (conflict || single) return [first];
 				return [
 					first,
 					{
@@ -200,7 +255,7 @@ function verifyFiles() {
 		.flatMap(({ id }) => previewSession(scope, id))
 		.filter((turn) => turn.changes.length > 0)
 		.reverse();
-	const prior = 3 + unversioned.length;
+	const prior = 4 + unversioned.length;
 	assert.equal(confirmed.length, prior + reportedEdits.length + batches.length);
 	assert.deepEqual(confirmed[1].changes, [effect]);
 	assert.deepEqual(confirmed[2].changes, [effect]);
@@ -565,8 +620,11 @@ async function testFiles() {
 			(await headless(["Summarize this directory."], 4)).outcome,
 			"needs_approval",
 		);
-		const bus = "Train canceled\r\nBus 08:45\r\n";
 		const proposal = { path: filename, oldText: "08:45", newText: "09:20" };
+		const pairedCalls = [
+			{ name: "read_file", args: { path: filename } },
+			{ name: "edit_file", args: proposal },
+		];
 		writeFileSync(plan, original);
 		calls.push({
 			name: "list_directory",
@@ -588,6 +646,32 @@ async function testFiles() {
 		await batch.see(idle);
 		await batch.leave();
 		assert.deepEqual(preview().turn.changes, []);
+		assert.equal(readFileSync(plan, "utf8"), bus);
+		writeFileSync(plan, original);
+		calls.push({
+			name: "read_file",
+			batch: pairedCalls,
+			beforeReply: () => writeFileSync(plan, bus),
+		});
+		assert.equal(
+			(await headless(["--attach", filename, edit], 4)).outcome,
+			"needs_approval",
+		);
+		const paired = launch("resume", preview().summary.id);
+		await paired.see("Enter to continue.");
+		await paired.see(`Read "${filename}"?`, "\r");
+		await paired.see("> Decline");
+		await paired.see(`Edit "${filename}"?`, "\x1b[B\r");
+		await paired.see("> Decline");
+		answer("I updated the attached file.");
+		await paired.see("file or its path changed", "\x1b[B\r");
+		await paired.see(idle);
+		assert.doesNotMatch(
+			await paired.leave(),
+			/I updated the attached file|Train canceled|Bus 08:45/,
+		);
+		assert.deepEqual(preview().turn.changes, []);
+		assert.match(preview().turn.answer, /file or its path changed/);
 		assert.equal(readFileSync(plan, "utf8"), bus);
 		writeFileSync(plan, updated);
 		const controls = launch();
@@ -672,21 +756,27 @@ async function testFiles() {
 		request("read_file", { path: "binary" });
 		answer("Unsupported.");
 		assert.match((await headless(["Read binary."], 1)).message, /text file/i);
-		for (const { pause, attach, read } of unversioned) {
+		for (const { pause, attach, read, paired } of unversioned) {
 			for (const conflict of [true, false]) {
 				writeFileSync(plan, original);
 				const compete = () => {
 					if (conflict) writeFileSync(plan, bus);
 				};
 				if (read) request("read_file", { path: filename });
-				request("edit_file", proposal, pause ? undefined : compete);
+				if (paired)
+					calls.push({
+						name: "read_file",
+						batch: pairedCalls,
+						beforeReply: compete,
+					});
+				else request("edit_file", proposal, pause ? undefined : compete);
 				let chat;
 				if (pause) {
 					const args = attach ? ["--attach", filename, edit] : [edit];
 					assert.equal((await headless(args, 4)).outcome, "needs_approval");
 					const { summary, turn } = preview();
 					assert.deepEqual(turn.approval, effect);
-					compete();
+					if (!paired) compete();
 					chat = launch("resume", summary.id);
 					await chat.see("Enter to continue.");
 					await chat.see(`Edit "${filename}"?`, "\r");
@@ -734,6 +824,30 @@ async function testFiles() {
 				);
 			}
 		}
+		writeFileSync(plan, original);
+		request("read_file", { path: filename });
+		request("read_file", { path: filename }, () => writeFileSync(plan, bus));
+		request("edit_file", proposal);
+		const fresh = launch();
+		await fresh.see(idle);
+		await fresh.see(`Edit "${filename}"?`, `${edit}\r`);
+		await fresh.see("> Decline");
+		assert.deepEqual(
+			requests
+				.at(-1)
+				.messages.filter((message) => message.role === "tool")
+				.map((message) => JSON.parse(message.content).content),
+			[original, bus],
+		);
+		const newReply = `I edited "${filename}".`;
+		answer(newReply);
+		await fresh.see(newReply, "\x1b[B\r");
+		await fresh.see(idle);
+		await fresh.leave();
+		assert.equal(preview().turn.answer, newReply);
+		assert.deepEqual(preview().turn.changes, [effect]);
+		assert.equal(readFileSync(plan, "utf8"), changedBus);
+		writeFileSync(plan, updated);
 		const withdraw = launch();
 		await withdraw.see(idle);
 		await withdraw.see("Can run now  Read a file", "/permissions\r");
@@ -817,7 +931,42 @@ async function testFiles() {
 			if (path === "June.txt")
 				assert.equal(readFileSync(weekend, "utf8"), original);
 		}
-		for (const { second, conflict } of batches) {
+		writeFileSync(checklist, original);
+		writeFileSync(plan, original);
+		const attachments = ["--attach", firstPath, "--attach", filename, edit];
+		answer(both);
+		assert.deepEqual(await headless(attachments, 6), {
+			type: "result",
+			outcome: "unresolved",
+			effects: 0,
+			message: unconfirmed,
+		});
+		assert.deepEqual(preview().turn.changes, []);
+		assert.equal(preview().turn.answer, unconfirmed);
+		const neither = launch();
+		await neither.see(idle);
+		await neither.see(`Attached ${firstPath}`, `/attach "${firstPath}"\r`);
+		await neither.see(
+			`Attached ${firstPath}, ${filename}`,
+			`/attach "${filename}"\r`,
+		);
+		answer(both);
+		await neither.see("The result is unconfirmed.", `${edit}\r`);
+		await neither.see(idle);
+		assert.equal((await neither.leave()).includes(both), false);
+		assert.deepEqual(preview().turn.changes, []);
+		assert.equal(preview().turn.answer, unconfirmed);
+		assert.equal(readFileSync(checklist, "utf8"), original);
+		assert.equal(readFileSync(plan, "utf8"), original);
+		for (const {
+			second,
+			conflict,
+			resumeAgain,
+			single,
+			attach,
+			reply = `I edited ${firstPath}.`,
+			unsupported,
+		} of batches) {
 			const same = firstPath === second;
 			writeFileSync(join(project, firstPath), original);
 			writeFileSync(join(project, second), original);
@@ -830,30 +979,59 @@ async function testFiles() {
 						: { ...proposal, path: second },
 				},
 			];
-			calls.push({ name: "edit_file", batch });
-			assert.equal((await headless([edit], 4)).outcome, "needs_approval");
+			calls.push({
+				name: "edit_file",
+				batch: single ? batch.slice(0, 1) : batch,
+			});
+			const args = !attach
+				? [edit]
+				: same
+					? ["--attach", firstPath, edit]
+					: attachments;
+			assert.equal((await headless(args, 4)).outcome, "needs_approval");
 			if (conflict) writeFileSync(join(project, second), bus);
-			const chat = launch("resume", preview().summary.id);
+			let chat = launch("resume", preview().summary.id);
 			await chat.see("Enter to continue.");
 			await chat.see(`Edit "${firstPath}"?`, "\r");
 			await chat.see("> Decline");
-			await chat.see(`Edit "${second}"?`, "\x1b[B\r");
-			await chat.see("> Decline");
-			const reply = `I edited ${firstPath}.`;
+			if (!single) {
+				await chat.see(`Edit "${second}"?`, "\x1b[B\r");
+				await chat.see("> Decline");
+			}
+			if (resumeAgain) {
+				await chat.see("Enter to continue.", "\x1b");
+				await chat.leave();
+				assert.equal(preview().turn.changes.length, 1);
+				assert.equal(readFileSync(checklist, "utf8"), updated);
+				chat = launch("resume", preview().summary.id);
+				await chat.see("Enter to continue.");
+				await chat.see(`Edit "${second}"?`, "\r");
+				await chat.see("> Decline");
+			}
 			answer(reply);
-			await chat.see(conflict ? "file or its path changed" : reply, "\x1b[B\r");
+			await chat.see(
+				conflict
+					? "file or its path changed"
+					: unsupported
+						? "The result is unconfirmed."
+						: reply,
+				"\x1b[B\r",
+			);
 			await chat.see(idle);
 			const screen = await chat.leave();
 			assert.doesNotMatch(screen, /Bus 08:45|Train canceled|Platform three/);
 			const { turn } = preview();
+			assert.equal(screen.includes(reply), !conflict && !unsupported);
 			if (conflict) assert.match(turn.answer, /file or its path changed/i);
-			else assert.equal(turn.answer, reply);
+			else assert.equal(turn.answer, unsupported ? unconfirmed : reply);
 			assert.deepEqual(
 				turn.changes,
-				(conflict ? [firstPath] : [firstPath, second]).map((path) => ({
-					description: "Edit a file",
-					details: [`Path ${path}`],
-				})),
+				(conflict || single ? [firstPath] : [firstPath, second]).map(
+					(path) => ({
+						description: "Edit a file",
+						details: [`Path ${path}`],
+					}),
+				),
 			);
 			assert.equal(
 				readFileSync(join(project, firstPath), "utf8"),
@@ -861,7 +1039,7 @@ async function testFiles() {
 			);
 			assert.equal(
 				readFileSync(join(project, second), "utf8"),
-				conflict ? bus : same ? finalTime : updated,
+				conflict ? bus : single ? original : same ? finalTime : updated,
 			);
 		}
 		assert.equal(calls.length, 0);

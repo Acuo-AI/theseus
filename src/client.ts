@@ -374,7 +374,7 @@ export async function perform({
 		selected.host || selected.tools
 			? undefined
 			: fileActivity({ project: selected.project });
-	const files = activity && fileReview(selected.project, activity.attached);
+	const files = activity && fileReview(selected.project, activity);
 	function checked(text: string, results = evidence.results) {
 		if (files && !files.supported(publicText(text), results))
 			evidence.unconfirmed = true;

@@ -5,7 +5,6 @@ import {
 	failure,
 	FileError,
 	fileSpace,
-	inside,
 	textContent,
 	type FileScope,
 } from "./file-paths.ts";
@@ -18,8 +17,7 @@ export function selectAttachment(scope: FileScope, path: string) {
 		return {
 			name: basename(path),
 			remember(runId: string) {
-				if (inside(space.root, target.target))
-					fileRecords(space.root, space.directory).attach(runId, path, target);
+				fileRecords(space.root, space.directory).attach(runId, path, target);
 			},
 			read() {
 				try {

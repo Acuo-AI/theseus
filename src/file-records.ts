@@ -2,11 +2,21 @@ import { closeSync, constants, fstatSync, mkdirSync, openSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { digest, errors, FileError, type FileTarget } from "./file-paths.ts";
+import {
+	digest,
+	errors,
+	FileError,
+	inside,
+	type FileTarget,
+} from "./file-paths.ts";
 import type { ToolResult } from "./index.js";
 import type { ToolRequest } from "./tools.js";
 
-type FileResult = { outcome: ToolResult["outcome"]; verified?: FileTarget };
+type FileResult = {
+	outcome: ToolResult["outcome"];
+	verified?: FileTarget;
+	passage?: { offset: number; source: string };
+};
 
 export function fileRecords(root: string, directory: string) {
 	const file = join(directory, "files.sqlite");
@@ -49,6 +59,16 @@ export function fileRecords(root: string, directory: string) {
 					version TEXT NOT NULL
 				);
 				CREATE INDEX IF NOT EXISTS selected_targets ON selections(target);
+				CREATE TABLE IF NOT EXISTS passages (
+					id TEXT PRIMARY KEY,
+					offset INTEGER NOT NULL,
+					source TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS attachments (
+					scope TEXT NOT NULL,
+					target TEXT NOT NULL,
+					PRIMARY KEY(scope,target)
+				);
 			`);
 			return action(db);
 		} finally {
@@ -88,25 +108,71 @@ export function fileRecords(root: string, directory: string) {
 		);
 	}
 
-	function remember(
-		id: string,
-		target: string | null,
+	function snapshot(runId: string, file: FileTarget) {
+		return digest(JSON.stringify([resource(runId, file.target), file.stamp]));
+	}
+
+	function conflictingVersion(
+		db: DatabaseSync,
+		{ runId, call }: ToolRequest,
 		file: FileTarget | FileError,
 	) {
-		use((db) =>
-			db
-				.prepare(
-					"INSERT OR IGNORE INTO selections(id,target,version) VALUES(?,?,?)",
-				)
-				.run(id, target, selectionVersion(file)),
-		);
+		if (call.name !== "edit_file" || file instanceof FileError) return;
+		const path = resource(runId, resolve(root, String(call.arguments.path)));
+		const target = resource(runId, file.target);
+		const last = db
+			.prepare(`
+			SELECT snapshot FROM operations
+			WHERE (path=? OR target=?) AND snapshot IS NOT NULL
+			ORDER BY rowid DESC LIMIT 1
+		`)
+			.get(path, target);
+		if (last)
+			return last.snapshot === snapshot(runId, file)
+				? undefined
+				: String(last.snapshot);
+		const attachment = db
+			.prepare(
+				"SELECT version FROM selections WHERE (id=? OR target=?) AND version<>? LIMIT 1",
+			)
+			.get(path, target, selectionVersion(file));
+		return attachment ? String(attachment.version) : undefined;
+	}
+
+	function remember(
+		db: DatabaseSync,
+		id: string,
+		target: string | null,
+		version: string,
+	) {
+		db.prepare(
+			"INSERT OR IGNORE INTO selections(id,target,version) VALUES(?,?,?)",
+		).run(id, target, version);
 	}
 
 	function attach(runId: string, path: string, file: FileTarget) {
-		remember(
-			resource(runId, resolve(root, path)),
-			resource(runId, file.target),
-			file,
+		const target = resource(runId, file.target);
+		use((db) => {
+			db.prepare(
+				"INSERT OR IGNORE INTO attachments(scope,target) VALUES(?,?)",
+			).run(resource(runId, ""), target);
+			if (!inside(root, file.target)) return;
+			remember(
+				db,
+				resource(runId, resolve(root, path)),
+				target,
+				selectionVersion(file),
+			);
+		});
+	}
+
+	function attachmentCount(runId: string) {
+		return use((db) =>
+			Number(
+				db
+					.prepare("SELECT COUNT(*) AS total FROM attachments WHERE scope=?")
+					.get(resource(runId, ""))?.total,
+			),
 		);
 	}
 
@@ -141,7 +207,27 @@ export function fileRecords(root: string, directory: string) {
 		file: FileTarget | FileError,
 		target = file,
 	) {
-		remember(proposalId(key(request)), proposedTarget(target), file);
+		use((db) => {
+			const conflict = conflictingVersion(db, request, file);
+			remember(
+				db,
+				proposalId(key(request)),
+				conflict ? null : proposedTarget(target),
+				conflict ?? selectionVersion(file),
+			);
+		});
+	}
+
+	function passage(request: ToolRequest) {
+		return use((db) => {
+			const row = db
+				.prepare(
+					"SELECT offset,source FROM passages JOIN operations USING(id) WHERE id=? AND request=?",
+				)
+				.get(...key(request));
+			if (row)
+				return { offset: Number(row.offset), source: String(row.source) };
+		});
 	}
 
 	function read(request: ToolRequest): ToolResult | undefined {
@@ -168,10 +254,6 @@ export function fileRecords(root: string, directory: string) {
 		const path = resource(runId, resolve(root, String(call.arguments.path)));
 		const target =
 			file instanceof FileError ? null : resource(runId, file.target);
-		const snapshot = (subject: FileTarget | FileError) =>
-			subject instanceof FileError
-				? null
-				: digest(JSON.stringify([target, subject.stamp]));
 		const acquired = use((db) =>
 			db
 				.prepare("INSERT OR IGNORE INTO operations(id,request) VALUES(?,?)")
@@ -185,42 +267,33 @@ export function fileRecords(root: string, directory: string) {
 				const proposed = db
 					.prepare("SELECT target,version FROM selections WHERE id=?")
 					.get(proposalId(keys));
-				const moved = !!proposed && proposed.version !== version;
+				if (conflictingVersion(db, request, file)) return true;
+				if (!proposed || proposed.version === version) return false;
 				if (
-					moved &&
-					(!proposed.target || proposed.target !== proposedTarget(file))
+					call.name !== "edit_file" ||
+					file instanceof FileError ||
+					proposed.target !== proposedTarget(file)
 				)
 					return true;
-				if (call.name !== "edit_file" || !target) return moved;
-				const last = db
+				return !db
 					.prepare(`
-					SELECT snapshot FROM operations
-					WHERE (path=? OR target=?) AND json_extract(outcome,'$.kind') IN ('value','effect')
-					ORDER BY rowid DESC LIMIT 1
-				`)
-					.get(path, target);
-				const current = snapshot(file);
-				if (last?.snapshot && last.snapshot !== current) return true;
-				if (moved)
-					return !db
-						.prepare(`
 					SELECT 1 FROM operations
 					WHERE target=? AND snapshot=? AND json_extract(outcome,'$.kind')='effect'
 					LIMIT 1
 				`)
-						.get(target, current);
-				if (last?.snapshot) return false;
-				return !!db
-					.prepare(
-						"SELECT 1 FROM selections WHERE (id=? OR target=?) AND version<>? LIMIT 1",
-					)
-					.get(path, target, version);
+					.get(target, snapshot(runId, file));
 			});
-		const { outcome, verified }: FileResult = changed
+		const { outcome, verified, passage }: FileResult = changed
 			? { outcome: { kind: "failed", reason: errors.changed } }
 			: await action();
-		const saved = use((db) =>
-			db
+		const saved = use((db) => {
+			if (passage)
+				db.prepare("INSERT INTO passages(id,offset,source) VALUES(?,?,?)").run(
+					keys[0],
+					passage.offset,
+					passage.source,
+				);
+			return db
 				.prepare(
 					"UPDATE operations SET outcome=?,path=?,target=?,snapshot=? WHERE id=? AND request=? AND outcome IS NULL",
 				)
@@ -228,10 +301,10 @@ export function fileRecords(root: string, directory: string) {
 					JSON.stringify(outcome),
 					verified ? path : null,
 					verified ? target : null,
-					verified ? snapshot(verified) : null,
+					verified ? snapshot(runId, verified) : null,
 					...keys,
-				),
-		);
+				);
+		});
 		if (!saved.changes) return;
 		return { runId: request.runId, call: request.call, outcome };
 	}
@@ -239,6 +312,8 @@ export function fileRecords(root: string, directory: string) {
 		read,
 		attach,
 		attached,
+		attachmentCount,
+		passage,
 		propose,
 		perform,
 		verifyResult: (result: ToolResult) =>
