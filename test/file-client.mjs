@@ -79,10 +79,28 @@ const bus = "Train canceled\r\nBus 08:45\r\n";
 const changedBus = bus.replace("08:45", "09:20");
 const firstPath = "checklist.txt";
 const both = "I updated both attached files.";
+const labeled = "checklist.txt: I changed 08:45 to 09:20.";
+const named = "I updated both attached files: checklist.txt and other.txt.";
 const batches = [
 	{ second: "second.txt", conflict: true },
 	{ second: "second.txt" },
 	{ second: firstPath },
+	{ second: firstPath, attach: true, reply: labeled, unsupported: true },
+	{ second: firstPath, attach: true, reply: labeled.replace("09:20", "10:00") },
+	{
+		second: "other.txt",
+		attach: true,
+		single: true,
+		reply: named,
+		unsupported: true,
+	},
+	{ second: "other.txt", attach: true, reply: named },
+	{
+		second: "other.txt",
+		attach: true,
+		reply: "I updated both attached files: checklist.txt and a.txt.",
+		unsupported: true,
+	},
 	{
 		second: firstPath,
 		attach: true,
@@ -131,6 +149,10 @@ const batches = [
 ];
 const finalTime = updated.replace("09:20", "10:00");
 const reportedEdits = [
+	[firstPath, labeled, true, true],
+	["other.txt", labeled, false, true],
+	[firstPath, "- **checklist.txt**: I changed 08:45 to 09:20.", true, true],
+	["other.txt", "- **checklist.txt**: I changed 08:45 to 09:20.", false, true],
 	["checklist.txt", "The changes are saved in checklist.txt.", true],
 	["checklist.txt", "I updated checklist.txt: 08:45 → 09:20.", true],
 	["checklist.txt", "I updated checklist.txt: 08:45 → 10:00.", false],
@@ -933,31 +955,37 @@ async function testFiles() {
 		}
 		writeFileSync(checklist, original);
 		writeFileSync(plan, original);
-		const attachments = ["--attach", firstPath, "--attach", filename, edit];
-		answer(both);
-		assert.deepEqual(await headless(attachments, 6), {
-			type: "result",
-			outcome: "unresolved",
-			effects: 0,
-			message: unconfirmed,
-		});
-		assert.deepEqual(preview().turn.changes, []);
-		assert.equal(preview().turn.answer, unconfirmed);
-		const neither = launch();
-		await neither.see(idle);
-		await neither.see(`Attached ${firstPath}`, `/attach "${firstPath}"\r`);
-		await neither.see(
-			`Attached ${firstPath}, ${filename}`,
-			`/attach "${filename}"\r`,
-		);
-		answer(both);
-		await neither.see("The result is unconfirmed.", `${edit}\r`);
-		await neither.see(idle);
-		assert.equal((await neither.leave()).includes(both), false);
-		assert.deepEqual(preview().turn.changes, []);
-		assert.equal(preview().turn.answer, unconfirmed);
-		assert.equal(readFileSync(checklist, "utf8"), original);
-		assert.equal(readFileSync(plan, "utf8"), original);
+		for (const [paths, reply] of [
+			[[firstPath], labeled],
+			[[firstPath, filename], both],
+		]) {
+			const args = [...paths.flatMap((path) => ["--attach", path]), edit];
+			answer(reply);
+			assert.deepEqual(await headless(args, 6), {
+				type: "result",
+				outcome: "unresolved",
+				effects: 0,
+				message: unconfirmed,
+			});
+			assert.deepEqual(preview().turn.changes, []);
+			assert.equal(preview().turn.answer, unconfirmed);
+			const neither = launch();
+			await neither.see(idle);
+			for (const [index, path] of paths.entries()) {
+				await neither.see(
+					`Attached ${paths.slice(0, index + 1).join(", ")}`,
+					`/attach "${path}"\r`,
+				);
+			}
+			answer(reply);
+			await neither.see("The result is unconfirmed.", `${edit}\r`);
+			await neither.see(idle);
+			assert.equal((await neither.leave()).includes(reply), false);
+			assert.deepEqual(preview().turn.changes, []);
+			assert.equal(preview().turn.answer, unconfirmed);
+			assert.equal(readFileSync(checklist, "utf8"), original);
+			assert.equal(readFileSync(plan, "utf8"), original);
+		}
 		for (const {
 			second,
 			conflict,
@@ -987,7 +1015,7 @@ async function testFiles() {
 				? [edit]
 				: same
 					? ["--attach", firstPath, edit]
-					: attachments;
+					: ["--attach", firstPath, "--attach", second, edit];
 			assert.equal((await headless(args, 4)).outcome, "needs_approval");
 			if (conflict) writeFileSync(join(project, second), bus);
 			let chat = launch("resume", preview().summary.id);

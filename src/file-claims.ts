@@ -40,10 +40,10 @@ const separator = new RegExp(
 );
 const modifiers = "(?:(?:just|now|already|successfully|both|all)\\s+)*";
 const active = new RegExp(
-	`^(?:(?:done|yes|sure)[,:!]?\\s+)?(?:(?:I|we)(?:['’]ve| have)?\\s+)?${modifiers}${action}\\s+(.+)$`,
+	`^(?:(?:done|yes|sure)[,:!]?\\s+)?(?:(?:I|we)(?:['’]ve| have)?\\s+)?${modifiers}${action}(?:\\s+|:\\s*)(.+)$`,
 	"i",
 );
-const resultAction = `(${markers.join("|")})(?=[.!]|$|\\s+(?:successfully|as|with|from|to|for|under|in|on)\\b)(.*)$`;
+const resultAction = `(${markers.join("|")})(?=[.!:]|$|\\s+(?:successfully|as|with|from|to|for|under|in|on)\\b)(.*)$`;
 const passive = new RegExp(
 	`^(.+?)\\s+${modifiers}(?:(?:has|have)\\s+${modifiers}been|was|is|were|are)\\s+${modifiers}${resultAction}`,
 	"i",
@@ -68,7 +68,7 @@ const numerals = [
 	"ten",
 ];
 const collection = new RegExp(
-	String.raw`(?:^|\s+(?:in|inside|within|to|on)\s+)((?:(?:both|all|of|the|these|those|my|your|our|${numerals.join("|")}|\d+|requested|selected)\s+)*)(?:(?:attached|uploaded)\s+\p{L}+s|(?:files|documents|attachments)(?:\s+(?:(?:I|you|we)\s+)?(?:attached|uploaded))?)(?=$|[\s:])`,
+	String.raw`(?:^|\s+(?:in|inside|within|to|on)\s+)((?:(?:both|all|of|the|these|those|my|your|our|${numerals.join("|")}|\d+|requested|selected|following)\s+)*)(?:(?:attached|uploaded)\s+\p{L}+s|(?:files|documents|attachments)(?:\s+(?:(?:I|you|we)\s+)?(?:attached|uploaded))?)(?=$|[\s:])`,
 	"iu",
 );
 const editReport =
@@ -90,15 +90,17 @@ const transition = new RegExp(
 	"i",
 );
 const pathPhrase =
-	/(^|,\s+(?:and\s+)?|\s+(?:and|in|inside|within)\s+)([^<>"'“”‘’\x60,;!?\n]+?\.\p{L}[\p{L}\p{N}_-]*)(?=$|[\s,.!;:])/giu;
+	/(^|,\s+(?:and\s+)?|\s+(?:and|&|in|inside|within)\s+)([^<>"'“”‘’\x60,;!?\n]+?\.\p{L}[\p{L}\p{N}_-]*)(?=$|[\s,.!;:])/giu;
 const bareName =
 	/^(?:[A-Z][A-Z0-9_-]+|[A-Z][a-zA-Z]+file)(?=$|:|\s+(?:file|with|for you|as requested)\b)/;
 
 type Replacement = { before?: string; after: string };
-type Claim = {
+type Reference = {
 	target: string;
 	attached: boolean;
 	collection?: number | "all";
+};
+type Claim = Reference & {
 	verb: string;
 	change?: Replacement;
 };
@@ -447,49 +449,211 @@ function collectionSize(label: string) {
 	return "all";
 }
 
+const listItem = /^\s*(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/;
+const heading = /^\s*#{1,6}\s+/;
+const labelBreak = new RegExp(
+	`^(.+?)(?::(?=\\s|$)|\\s+-\\s+|,(?=\\s+(?:I|we|the|${verbs.join("|")})\\b))\\s*(.*)$`,
+	"i",
+);
+const fileHeading = /^(?:file|document|path):\s*/i;
+const bareAction = new RegExp(
+	`^(?:I\\s+|we\\s+)?${modifiers}${action}[:.!]?$`,
+	"i",
+);
+
+function partsOf(object: string, known: KnownPath) {
+	const list = collection.test(object)
+		? object
+		: object.replace(
+				/(^|\s+(?:in|inside|within|to|on)\s+)(?:both|all)\s+(?=.+(?:,\s*|\s+and\s+).+)/i,
+				"$1",
+			);
+	return groupNames(list, known)
+		.split(/[,;]\s+(?:and\s+)?|\s+(?:and|&)\s+/i)
+		.map((part) => part.replace(/[.,!]+$/u, "").trim());
+}
+
+function reference(
+	clean: string,
+	verb: string,
+	known: KnownPath,
+): Reference | undefined {
+	const group = collection.exec(clean);
+	const attached =
+		attachment.test(clean) ||
+		!!(group && /\b(?:attached|uploaded|attachments)\b/i.test(group[0]));
+	const target =
+		targetOf(clean, verb, known) ?? (group || attached ? "" : undefined);
+	if (target === undefined) return;
+	if (group && !target)
+		return { target, attached, collection: collectionSize(group[1]) };
+	return { target, attached };
+}
+
+function fileLabels(text: string, known: KnownPath) {
+	const phrase = text.trim().replace(/[.:]$/, "");
+	if (
+		!phrase ||
+		active.test(phrase) ||
+		passive.test(phrase) ||
+		/https?:\/\//i.test(phrase)
+	)
+		return;
+	const names = known(literal(phrase))
+		? phrase
+		: phrase
+				.replace(/^(?:in|inside|within|for|on)\s+/i, "")
+				.replace(fileHeading, "");
+	const labels: Reference[] = [];
+	for (const label of partsOf(names, known)) {
+		const ref = reference(label, "edited", known);
+		if (!ref) return;
+		const title = literal(
+			label
+				.slice(nameLabel(label, true).length)
+				.replace(/\s+(?:file|document)$/i, ""),
+		);
+		if (
+			!known(literal(label)) &&
+			title !== ref.target &&
+			collection.exec(label)?.[0] !== label
+		)
+			return;
+		labels.push(ref);
+	}
+	return labels;
+}
+
+function labeledLine(sentence: string, known: KnownPath, member: boolean) {
+	const line = sentence.replace(listItem, "").replace(heading, "").trim();
+	const prefix = labelBreak.exec(line.replace(fileHeading, ""));
+	if (prefix) {
+		const labels = fileLabels(prefix[1], known);
+		if (labels) return { labels, body: prefix[2] };
+	}
+	if (member || heading.test(sentence) || fileHeading.test(line)) {
+		const labels = fileLabels(line, known);
+		if (labels) return { labels, body: "" };
+	}
+	return { body: line };
+}
+
+function listedFiles(object: string, verb: string, known: KnownPath) {
+	const group = collection.exec(object);
+	if (!group) return;
+	const end = group.index + group[0].length;
+	const rest = object.slice(end).trim();
+	if (!/^[:(]/.test(rest)) return;
+	const title = object.slice(0, end);
+	const ref = reference(title, verb, known);
+	if (!ref) return;
+	return {
+		claim: { ...ref, verb, change: replacement(title, verb, ref.target) },
+		members: rest
+			.slice(1)
+			.replace(/\)[.!]?$/, "")
+			.trim(),
+	};
+}
+
+function trailingFiles(object: string, known: KnownPath) {
+	const suffix = /(?:\s+\(|:\s+)(.+?)\)?[.!]?$/.exec(object);
+	if (!suffix || collection.test(object)) return;
+	const before = object.slice(0, suffix.index);
+	if (!transition.test(before)) return;
+	const labels = fileLabels(suffix[1], known);
+	if (labels) return { labels, object: before };
+}
+
 function claims(text: string, known: KnownPath) {
 	const sentences = text
 		.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|~~~[\s\S]*?~~~|^\s*>.*$/gm, "")
 		.replace(quotedText, (quote) => quote.replaceAll(" ", "\0"))
 		.replaceAll("**", "")
+		.replace(/(?<!\w)__(.+?)__(?!\w)/g, "$1")
+		.replace(/^\s*(\d+)\.\s+/gm, "$1) ")
 		.split(/\n|(?<=[.!?])\s+/);
 	const claimed: Claim[] = [];
 	let targets: Claim[] = [];
+	let pending: Reference[] | undefined;
+	let group: Claim | undefined;
 	for (const sentence of sentences) {
+		if (!sentence.trim()) continue;
+		const line = labeledLine(sentence, known, !!group);
+		const { body } = line;
+		if (!listItem.test(sentence) && body) group = undefined;
+		let labels = line.labels ?? pending;
+		pending = undefined;
+		if (labels && !body && !group) {
+			pending = labels;
+			targets = [];
+			continue;
+		}
 		let related = false;
-		for (const clause of sentence.split(separator)) {
-			const operation = reportedOperation(clause, targets.length > 0);
+		for (const clause of body.split(separator)) {
+			const action =
+				(labels || clause.endsWith(":")) && bareAction.exec(clause);
+			if (action && !labels) {
+				group = { target: "", attached: false, verb: action[1].toLowerCase() };
+				continue;
+			}
+			const operation =
+				reportedOperation(clause, !labels && targets.length > 0) ??
+				(action
+					? { verb: action[1].toLowerCase(), object: "" }
+					: group && labels
+						? { verb: group.verb, object: clause }
+						: undefined);
 			if (!operation) continue;
 			const { verb, object } = operation;
+			const tail = trailingFiles(object, known);
+			const scope = tail?.labels ?? labels;
+			labels = undefined;
+			if (scope) {
+				targets = scope.map((ref) => ({
+					...ref,
+					verb,
+					attached:
+						ref.attached || !!group?.attached || attachment.test(object),
+					change: group?.change,
+				}));
+				claimed.push(...targets);
+				related = true;
+			}
+			const list = listedFiles(object, verb, known);
+			if (list) {
+				claimed.push(list.claim);
+				targets = [list.claim];
+				related = true;
+				if (!list.members) group = list.claim;
+			}
 			let listing = false;
-			const list = collection.test(object)
-				? object
-				: object.replace(
-						/(^|\s+(?:in|inside|within|to|on)\s+)(?:both|all)\s+(?=.+(?:,\s*|\s+and\s+).+)/i,
-						"$1",
-					);
-			const parts = groupNames(list, known).split(
-				/[,;]\s+(?:and\s+)?|\s+and\s+/i,
-			);
-			for (const part of parts) {
-				const clean = part.replace(/[.,!]+$/u, "").trim();
-				const group = collection.exec(clean);
-				const attached =
-					attachment.test(clean) ||
-					!!(group && /\b(?:attached|uploaded|attachments)\b/i.test(group[0]));
-				const target =
-					targetOf(clean, verb, known) ?? (group || attached ? "" : undefined);
-				const change = replacement(clean, verb, target);
-				if (target !== undefined) {
+			for (const clean of partsOf(
+				list?.members ?? tail?.object ?? object,
+				known,
+			)) {
+				if (!clean) continue;
+				const ref = reference(clean, verb, known);
+				const named =
+					ref &&
+					!(scope && (!ref.target || transition.exec(clean)?.index === 0));
+				const claim = named
+					? {
+							...ref,
+							verb,
+							attached: ref.attached || !!list?.claim.attached,
+							change: list?.claim.change,
+						}
+					: undefined;
+				const change = replacement(clean, verb, claim?.target);
+				if (claim) {
 					related = true;
 					if (!listing) targets = [];
-					const claim: Claim = { target, attached, verb };
-					if (group && !target) claim.collection = collectionSize(group[1]);
 					targets.push(claim);
 					if (!change) claimed.push(claim);
 					listing = true;
 				}
-				if (change && (target !== undefined || !locationPhrase.test(clean))) {
+				if (change && (claim || scope || !locationPhrase.test(clean))) {
 					for (const previous of targets) claimed.push({ ...previous, change });
 					related = true;
 					listing = false;

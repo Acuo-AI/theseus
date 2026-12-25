@@ -251,6 +251,7 @@ test("complete filenames stay distinct from labels, directories and shorter name
 			`I updated the attached ${path}: 08:45 → 09:00.`,
 			`I changed the time in the attached ${path} from 08:45 to 09:00.`,
 			`I updated ${path}: 08:45 → 09:00.`,
+			`- **${path}**: I changed 08:45 to 09:00.`,
 			`I updated the document: ./${path}.`,
 			`I changed ${path} to show 09:00.`,
 		]) {
@@ -534,6 +535,89 @@ test("an attachment claim needs a write to the selected target, including after 
 	assert.equal(review.supported("I edited the attached file.", [next]), false);
 });
 
+test("file labels keep the reported action with the named target and final replacement", async (t) => {
+	const f = fixture(t);
+	const path = "checklist.txt";
+	writeFileSync(join(f.project, path), checklist);
+	selectAttachment(f.scope, path).remember("trip");
+	const review = fileReview(f.project, fileActivity(f.scope));
+	const host = f.open();
+	const other = await host.call(f.request("edit_file", change));
+	const edit = await host.call(f.request("edit_file", { ...change, path }));
+	const later = await host.call(
+		f.request("edit_file", { path, oldText: "09:00", newText: "10:00" }),
+	);
+	assert.ok(other && edit && later);
+	for (const answer of [
+		"checklist.txt: I changed 08:45 to 09:00.",
+		"checklist.txt: Changed 08:45 to 09:00.",
+		"checklist.txt: Updated: 08:45 → 09:00.",
+		"File: checklist.txt: I changed 08:45 to 09:00.",
+		"The checklist.txt file: I replaced 08:45 with 09:00.",
+		"The attached file: I changed the time from 08:45 to 09:00.",
+		"In checklist.txt, the time was changed from 08:45 to 09:00.",
+		"checklist.txt: The departure time was changed from 08:45 to 09:00.",
+		"checklist.txt: I updated the departure to 09:00.",
+		"checklist.txt: I edited the file. It now reads 09:00.",
+		"`checklist.txt`: I replaced `08:45` with `09:00`.",
+		"- **checklist.txt**: I changed 08:45 to 09:00.",
+		"* **checklist.txt:** Replaced 08:45 with 09:00.",
+		"1. `checklist.txt`: I changed 08:45 to 09:00.",
+		"- [x] `checklist.txt`: Updated the time to 09:00.",
+		"In checklist.txt, I changed 08:45 to 09:00.",
+		"For checklist.txt: I changed 08:45 to 09:00.",
+		"checklist.txt - I changed 08:45 to 09:00.",
+		"**checklist.txt**:\n- I changed 08:45 to 09:00.",
+		"### checklist.txt\nChanged 08:45 to 09:00.",
+		"File: checklist.txt\nI changed 08:45 to 09:00.",
+		"I changed 08:45 to 09:00 (checklist.txt).",
+		"I changed 08:45 to 09:00: checklist.txt.",
+	]) {
+		assert.equal(review.supported(answer, []), false, answer);
+		assert.equal(review.supported(answer, [other]), false, answer);
+		assert.ok(review.supported(answer, [edit]), answer);
+		assert.equal(review.supported(answer, [edit, later, other]), false, answer);
+		assert.ok(
+			review.supported(answer.replace("09:00", "10:00"), [edit, later, other]),
+			answer,
+		);
+	}
+	for (const answer of [
+		"checklist.txt: Updated.",
+		"checklist.txt: I edited it.",
+		"**checklist.txt**: I saved the changes.",
+	]) {
+		assert.equal(review.supported(answer, [other]), false, answer);
+		assert.ok(review.supported(answer, [edit]), answer);
+	}
+	const list =
+		"- checklist.txt: I changed 08:45 to 10:00.\n- 行程 list.txt: I changed 08:45 to 09:00.";
+	assert.ok(review.supported(list, [edit, later, other]));
+	assert.equal(
+		review.supported(list.replace("10:00", "09:00"), [edit, later, other]),
+		false,
+	);
+	assert.equal(
+		review.supported(
+			"I edited checklist.txt.\n行程 list.txt: I changed 08:45 to 09:00.",
+			[edit],
+		),
+		false,
+	);
+	for (const answer of [
+		"checklist.txt: The train leaves at 08:45.",
+		"checklist.txt: Change 08:45 to 09:00.",
+		"checklist.txt: I can change the departure to 09:00.",
+		"checklist.txt: Was the departure changed to 09:00?",
+		"checklist.txt: I haven't changed the time.",
+		"### checklist.txt\nThe train leaves at 08:45.",
+		"`checklist.txt`: 08:45 → 09:00 would work.",
+		"Example:\n> checklist.txt: I changed 08:45 to 09:00.",
+		"https://example.org/checklist.txt: I changed 08:45 to 09:00.",
+	])
+		assert.ok(review.supported(answer, []), answer);
+});
+
 test("a final file report follows each passage through successive verified edits", async (t) => {
 	const f = fixture(t);
 	selectAttachment(f.scope, name).remember("trip");
@@ -636,6 +720,19 @@ test("claims about multiple attachments require distinct edits to every stated t
 	const [first, second, third, other] = results;
 	for (const answer of [
 		"I updated both attached files.",
+		"I updated both attached files: checklist.txt and 時刻 checklist.txt.",
+		"I updated both attached files: checklist.txt & 時刻 checklist.txt.",
+		"I changed 08:45 to 09:00 in both attached files: checklist.txt and 時刻 checklist.txt.",
+		"Both attached files: I changed 08:45 to 09:00.",
+		"Updated:\n- checklist.txt\n- 時刻 checklist.txt",
+		"I edited both attachments: `checklist.txt`, `時刻 checklist.txt`.",
+		"I updated the attached files (checklist.txt and 時刻 checklist.txt).",
+		"I updated both attached files:\n- checklist.txt\n- 時刻 checklist.txt",
+		"I updated both attached files:\nchecklist.txt\n時刻 checklist.txt",
+		"I updated the following files: checklist.txt and 時刻 checklist.txt.",
+		"Updated files:\n1. checklist.txt\n2. 時刻 checklist.txt",
+		"Both attached files were updated: checklist.txt and 時刻 checklist.txt.",
+		"I updated both attached files:\n- **checklist.txt**: 08:45 → 09:00\n- **時刻 checklist.txt**: 08:45 → 09:00",
 		"I updated the attached files.",
 		"The attached files have both been updated.",
 		"Both attached files have been updated.",
@@ -668,6 +765,17 @@ test("claims about multiple attachments require distinct edits to every stated t
 				answer,
 			);
 	}
+	for (const answer of [
+		"I updated both attached files: checklist.txt and another.txt.",
+		"I updated both attached files:\n- checklist.txt\n- another.txt",
+		"I updated both attached files:\nchecklist.txt\nanother.txt",
+		"I updated both attached files (another.txt and 時刻 checklist.txt).",
+	])
+		assert.equal(
+			review.supported(answer, [first, second, other]),
+			false,
+			answer,
+		);
 	selectAttachment(f.scope, names[2]).remember("trip");
 	const all = "I updated all the attached files.";
 	assert.equal(review.supported(all, [first, second, other]), false);
