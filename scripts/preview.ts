@@ -154,6 +154,7 @@ export function preparePreview(directory: string) {
 		"test/tool-host.mjs",
 		"test/verify.mjs",
 		"test/worker.mjs",
+		"test/workers.mjs",
 	])
 		copyFileSync(file, join(directory, basename(file)));
 	return { original, upgrade };

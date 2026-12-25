@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
+import { bindWorker, type WorkerOptions } from "./workers.ts";
 import { protocolVersion } from "./index.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -19,6 +20,8 @@ import type {
 	Store,
 } from "./index.js";
 import type { RecoveryJournal, RecoveryRecord, Release } from "./recovery.js";
+
+export type { ParentRequest, WorkerOptions } from "./workers.js";
 
 export type SessionScope = {
 	directory?: string;
@@ -1149,25 +1152,30 @@ export function openSession(options: SessionOptions = {}) {
 				settings,
 			);
 		},
-		commit(state, previous, visible) {
-			const committed = queue.commit(state, previous, (prior) => {
-				if (prior && prior.current.runId !== visible.runId) {
-					const current = last()?.state;
-					check(current?.runId === prior.current.runId, mismatch);
-					const superseded = {
-						...current,
-						status: "cancelled" as const,
-						candidate: undefined,
-						superseded: true,
-					};
-					replace(superseded);
-				}
-				const turn: RunState =
-					visible.status === "answered"
-						? { ...visible, status: "running" }
-						: visible;
-				check(write(turn, turn.revision - 1), mismatch);
-			});
+		commit(state, previous, visible, recipient) {
+			const committed = queue.commit(
+				state,
+				previous,
+				(prior) => {
+					if (prior && prior.current.runId !== visible.runId) {
+						const current = last()?.state;
+						check(current?.runId === prior.current.runId, mismatch);
+						const superseded = {
+							...current,
+							status: "cancelled" as const,
+							candidate: undefined,
+							superseded: true,
+						};
+						replace(superseded);
+					}
+					const turn: RunState =
+						visible.status === "answered"
+							? { ...visible, status: "running" }
+							: visible;
+					check(write(turn, turn.revision - 1), mismatch);
+				},
+				recipient,
+			);
 			if (committed && visible.status === "cancelled") release(visible.runId);
 			return committed;
 		},
@@ -1192,6 +1200,19 @@ export function openSession(options: SessionOptions = {}) {
 
 	return {
 		id,
+		worker(options: WorkerOptions) {
+			return bindWorker(
+				{
+					id,
+					requests,
+					journal,
+					modelHistory,
+					parent: queue.parent,
+					visible: (runId) => entry(runId)?.state.status,
+				},
+				options,
+			);
+		},
 		turnCount() {
 			const row = db
 				.prepare(

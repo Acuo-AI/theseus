@@ -239,6 +239,7 @@ function install(record, step) {
 		run("notebook.mjs");
 		run("inspection.mjs");
 		run("session-handoffs.mjs");
+		run("workers.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {
 			writeFileSync(

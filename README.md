@@ -801,6 +801,75 @@ Both storage adapters must check revisions and durably commit each replacement b
 
 Before rolling back, stop active workers and copy the session directory and host records together. Test reopening the copy with the same project and host. Finish or reconcile pending operations with the original engine before switching versions. Keep the originals until you've verified the restored conversation and receipts.
 
+### Resume a delegated worker
+
+Open a separate session for each worker. Save its session ID and assignment ID with the parent's request. Two workers can have the same title. Always reopen by ID, even when a different worker answered most recently.
+
+When the parent asks for a tool, bind that exact pending call to the worker's first assignment. Give the worker just the instructions and tools needed for the job.
+
+```js
+import { randomUUID } from "node:crypto";
+import { openSession } from "@acuo/theseus/sessions";
+
+const session = openSession(scope);
+const worker = session.worker({
+  ...adapters,
+  assignmentId,
+  parent: { sessionId: parent.id, runId: request.runId, call: request.call },
+});
+const events = worker.run({
+  kind: "start", version: 1, runId: randomUUID(),
+  input, instructions, tools: worker.dispatcher.discover(),
+});
+```
+
+Use [assignment adapters](#correct-an-assignment-or-start-another) for `model`, `applies`, `verifyResult` and `recovery`. The session supplies the assignment store and the default journal. Supply the same host journal on every open if you use your own. In the model adapter, use `turn.history` for this worker's previous exchanges, `turn.results` for this attempt and `turn.evidence` for applicable results from earlier attempts. Check current permission and the independent service record in `verifyResult`. A worker's private notes stay in its session.
+
+Iterate `events`. Keep the event's `sessionId` when routing it between workers. Send pending calls to `worker.dispatcher.dispatch(event)` and submit complete results through `worker.run`. Close the session once the work settles. After an interruption, stop the old worker and reopen the saved conversation.
+
+```js
+const reopened = openSession({ ...scope, id: sessionId });
+const resumed = reopened.worker({ ...adapters, assignmentId });
+for await (const event of resumed.resume()) {
+  if (await resumed.isCurrent(event)) await handle(event);
+}
+```
+
+The saved assignment keeps its original parent. A `resumed` event can carry the original pending calls. The dispatcher checks their receipts before starting untouched work. A `saved` reply needs no new model request.
+
+To correct the worker or stop it, read its latest position. Iterate the command on that worker.
+
+```js
+const { runId, revision } = reopened.requests.load(assignmentId).current;
+const position = { sessionId, version: 1, runId, revision };
+const command = stop
+  ? { ...position, kind: "cancel" }
+  : { ...position, kind: "correct", nextRunId: randomUUID(), input: correction };
+for await (const event of resumed.run(command)) {
+  if (await resumed.isCurrent(event)) await handle(event);
+}
+```
+
+### Return one result to the parent
+
+Use a current `candidate` or `saved` reply and the original worker operation `source = { runId, call }`. Run the sharing check on the worker's side. This example lets the parent verify an append by its public line number.
+
+```js
+const result = await resumed.handoff(parent, reply, source, async ({ parent, result }) => {
+  if (result?.outcome.kind !== "effect") return;
+  const access = await allowSharing(parent, result);
+  if (!access) return;
+  const { line } = result.outcome.receipt;
+  return { access, outcome: { kind: "effect", receipt: { line } } };
+});
+```
+
+Return a live `AbortSignal` as `access` and abort it if permission changes. Select only fields the parent may receive. To share a checked answer without a tool result, pass `undefined` for `source` and choose a `value` from the callback's `answer`. A value can't establish an effect.
+
+The handoff checks the worker's current answer, the evidence and the parent's pending call again after authorization. It returns a tool result for that parent call or `undefined` when no result can be shared. Use the same check in the parent handler and its recovery reader. Verify the returned result against the original service record and current permission in the parent. A delivery retry should read the same receipt. Keep the original run, call and receipt in the service ledger.
+
+The [installed worker exercise](test/workers.mjs) interleaves two workers, restarts them from a copy and checks the service's write count. To compare visible history, match each request to the previous request in the same session. Only the provider can report cache usage.
+
 ### Use the DSH engine
 
 A custom engine can provide `compaction(model)` to make summarization available in the terminal. Return `{ contextTokens, outputTokens, summarize(messages, signal) }`. Return the finished summary as text and honor cancellation. The DSH engine provides this hook automatically.
