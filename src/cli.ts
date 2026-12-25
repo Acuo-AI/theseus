@@ -2,7 +2,37 @@
 import { readFileSync } from "node:fs";
 import type { CliCommand } from "./commands.ts";
 
-const commands: CliCommand[] = [];
+const commands: CliCommand[] = [
+	{
+		name: "",
+		usage: "[--host file] [--model name] [--project folder]",
+		summary: "Start a conversation.",
+		run: async (args) => (await import("./terminal.ts")).terminal(args, false),
+	},
+	{
+		name: "demo",
+		usage: "demo [--recovery saved|lookup|missing] [--model name]",
+		summary: "Try the notebook offline or with a saved model.",
+		run: async (args) => (await import("./notebook-command.ts")).notebook(args),
+	},
+	{
+		name: "resume",
+		usage: "resume [name] [--host file] [--model name] [--project folder]",
+		summary:
+			"Return to a conversation or use theseus resume notebook for the demo.",
+		run: async (args) =>
+			args.length === 1 && args[0] === "notebook"
+				? (await import("./notebook-command.ts")).notebook([], true)
+				: (await import("./terminal.ts")).terminal(args, true),
+	},
+	{
+		name: "run",
+		usage:
+			"run [--host path] [--model name] [--project folder] [--attach file] [--format text|json|jsonl] [prompt]",
+		summary: "Ask a question or pipe a request.",
+		run: async (args) => (await import("./run.ts")).run(args),
+	},
+];
 
 try {
 	const { route } = await import("./commands.ts");

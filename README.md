@@ -7,7 +7,7 @@
 
 Theseus is a portable TypeScript interface for running an agent in a script or behind an application. You provide the model, available tools, session store and result verification. A caller can change the engine without changing how it handles tool requests or verifies outcomes.
 
-This developer build runs with scripted models. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
+Try the [offline notebook](#recover-an-interrupted-notebook-reply) or [connect a local or hosted model](docs/models.md) from the terminal. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
 
 ## Run the examples
 
@@ -40,6 +40,221 @@ npm exec --offline -- theseus --help
 The local command uses the same package as `import "@acuo/theseus"`. To run it directly, use `./node_modules/.bin/theseus --help` on Linux or macOS and `.\node_modules\.bin\theseus.cmd --help` on Windows.
 
 Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
+
+## Recover an interrupted notebook reply
+
+Start with the [installed command](#install-the-local-command). The default exercise uses a script and an empty notebook. It works offline, even if you've already selected a model.
+
+```sh
+npm exec --offline -- theseus demo
+```
+
+1. Theseus asks to add Iris. Use the arrows to select **Allow once** and press Enter.
+2. Approve Moss the same way. The notebook adds the line, but the exercise interrupts the reply. The command prints the actual notebook and exits with status 6.
+3. Open a new terminal in the same installation and run the following command.
+
+```sh
+npm exec --offline -- theseus resume notebook
+```
+
+At the interruption, `Saved receipts 2` means the notebook saved both receipts. Only the first reached Theseus. On resume, Theseus verifies Moss from the second receipt without writing again. Look for `Verified changes 2`.
+
+```text
+Notebook
+1. "Iris"
+2. "Moss"
+Attempts 2   Verified changes 2   Repeated writes 0   Lookups 0
+```
+
+Run the resume command again to check the finished notebook. Starting another demo creates a fresh notebook. The exercise keeps its own files in `~/.theseus/notebook`, separate from project conversations. The resume command opens the latest exercise.
+
+Try declining the first request or pressing Ctrl+C before approving it. The notebook stays empty. Stopping at the second request keeps Iris. Esc leaves an approval open so you can decide when you resume.
+
+### Try a missing receipt
+
+Run either command below, approve both lines, then run `npm exec --offline -- theseus resume notebook`.
+
+| Start the exercise | What happens on resume |
+| --- | --- |
+| `npm exec --offline -- theseus demo --recovery lookup` | You authorize one lookup for the interrupted write. The service supplies the missing receipt. Expect two verified changes and one lookup. |
+| `npm exec --offline -- theseus demo --recovery missing` | Only Iris has a receipt. Theseus asks whether Moss was added. Choose **Leave unresolved** if you're unsure. You can answer later. |
+
+Your answer survives another restart. If you confirm Moss, you'll still see one verified change because the count comes from receipts. Check the numbered lines for yourself. The notebook keeps every actual write, including repeated text. With redirected input, supply `yes` or `no` on its own line for each decision, or `unsure` to leave a result open.
+
+### Try your model
+
+After you [save a connection](docs/models.md), run `npm exec --offline -- theseus demo --model local` or `npm exec --offline -- theseus demo --model hosted` with the name you chose. You can combine `--model` with any recovery option. Here `--offline` applies to npm. The selected model receives the task and tool outcomes, and a hosted service can charge for requests.
+
+Review each proposed line before approving it. The model might skip a line, change it or ask to write it twice. Compare its actual reply with the notebook. The interrupted request continues with its original connection when you resume.
+
+## Work with files
+
+In chat, type `/attach train checklist.txt` and press Enter. Then ask “When does the train leave?” You can paste the path after typing `/attach `. Repeat the command to add another file. Ctrl+C clears the draft and its attachments. Each attachment gives the selected model or host the file's name and text for this request. Only attach files you're willing to share with that connection. An attachment grants no further access to the file or its folder.
+
+For a script, use `--attach` once per file. Paths are relative to the project folder, which defaults to the current directory. If you select a project through a symbolic link, its files, permissions and conversations all use the folder the link points to. You can also select a file by absolute path. With a prompt, piped text and attachments go in context separately from your question. Hosts receive JSON with an `attachments` array of `name` and `content` pairs and an optional `stdin` string.
+
+```sh
+npm exec --offline -- theseus run --project ./trip --attach "train checklist.txt" "When does the train leave?"
+npm exec --offline -- theseus run --project ./trip --format json "Summarize the files in this directory."
+```
+
+The second command lets a saved model request project files. By default each request needs your approval. To allow unattended reads, open `npm exec --offline -- theseus --project ./trip`, enter `/permissions` and choose **Allow in this project** separately for **List a folder**, **Inspect a file or folder** and **Read a file**. These choices apply to the whole project, including hidden files. Use **Ask every time** or **Revoke access** to change them. A custom host supplies its own tools and access rules.
+
+Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
+
+Theseus checks the version of a project file you attached, read, created or edited during the request. When several changes arrive together, Theseus remembers every proposed file before the first approval, even if you close the terminal. Consecutive edits to one file can build on a verified change. If someone saves the file in the meantime, ask Theseus to read it again and propose a new edit. If a read and an edit arrive together, the model hasn't seen the new text yet. Check the new text before approving another change, even if the passage you want to replace still matches.
+
+If a reply says both attachments changed, Theseus checks for a confirmed edit to each file. It also checks the final value after successive edits. If you changed 08:45 to 09:20 and then to 10:00, a reply that still gives 09:20 as the new time is marked unconfirmed. Both edits stay in your history.
+
+The standalone command checks explicit English claims like “I created update.txt” against verified changes for that request. An unsupported claim returns `unresolved`. Check the saved changes or the script's `effects` count for confirmation. Short replies like “Done” don't identify a file. Keep `~/.theseus` private. Saved requests can include attached text, and `files.sqlite` keeps file version checks, attachment identifiers, edit positions, read results and receipts for recovery.
+
+## Run a local command
+
+In a standalone conversation, ask “Run `node --version` in this project.” Check the executable, each quoted argument and the working directory. Press Enter on **Decline** or select **Allow once**. The decision covers only this invocation. Use `/tools` to hide **Run a local command** or `/permissions` to revoke access.
+
+The folder defaults to the project. To use a subfolder, ask “Run `node --version` in the folder named Build Tools.” Theseus starts the program directly. Spaces, redirections and wildcard characters inside an argument stay literal. If a command needs a shell, review the interpreter and its arguments too.
+
+Output and error output appear as they arrive. Theseus quotes control characters, keeps your keyboard connected to the conversation and checks the exit status. A program that prints “success” and exits with code 7 still fails. Press Ctrl+C to stop a running command and its children. You can send the next message in the same terminal.
+
+Approved commands run with your account's access. Theseus leaves configured service credentials out of the child's environment. The program can still read files and use the network. Output can go to the selected model. Keep credentials out of command arguments and protect the saved conversation and `~/.theseus/commands.sqlite`.
+
+For a script, try the same request with a [saved model](docs/models.md).
+
+```sh
+npm exec --offline -- theseus run --format json "Run node --version in this project."
+```
+
+The standalone command returns `needs_approval` before starting the program. Open `theseus resume` in the same project, select the conversation and press Enter to decide. A [host with permission for that exact command](#connect-a-host-to-the-permission-menus) can run it unattended. Text mode sends progress to stderr and the answer to stdout. JSON Lines sends quoted output as progress. Both JSON formats include a `commands` array for verified runs. Each entry contains `stdout`, `stderr`, `exitCode` and, when applicable, the terminating `signal`.
+
+If you stop a report generator after it writes a file, the file can still exist. An exit code of zero tells you the program finished successfully. Only an independent receipt from the resource owner counts toward `effects`. If the reply is lost, resume the original conversation. Theseus can recover the saved exit status and output without running the command again. A receipt that arrives later can confirm the change even if the command failed. If Theseus can't verify what ran, the request stays unresolved. Check the file before starting a new request.
+
+## Search the web and read a page
+
+With a [model connection](docs/models.md) selected, try “Read https://docs.searxng.org/dev/search_api.html and tell me how to request JSON.” **Read a web page** works without a search service. Review the address and choose **Allow once**. If a site redirects you, check the new address before approving it. Esc leaves the decision open. Ctrl+C stops a pending request.
+
+To find pages, set `THESEUS_SEARCH_URL` to the full [SearXNG search endpoint](https://docs.searxng.org/dev/search_api.html) with JSON enabled. For example, if you run an instance on port 8080, start the terminal from that environment.
+
+```sh
+export THESEUS_SEARCH_URL=http://127.0.0.1:8080/search
+npm exec --offline -- theseus
+```
+
+If the service requires a bearer token, supply `THESEUS_SEARCH_KEY` through your environment. Keep credentials out of URLs and prompts. The key goes only to the configured endpoint. Search sends your query to that service. The selected model receives the results and any page text you choose to read.
+
+Ask “Find the SearXNG search documentation, open it and explain which response formats are available.” Check the links in the answer. Search snippets can be stale. Theseus distinguishes search matches from pages it opened and includes the final addresses after redirects. If a page fails, you can still inspect the links that worked. The reader extracts text without running page scripts. For a follow-up, refer to the previous answer or ask to open the page again for an update. Keep `~/.theseus/web.sqlite` private. It holds queries, addresses and retrieved text for recovery.
+
+Use `/tools` to show or hide **Search the web** and **Read a web page** independently. Both start with **Ask every time**. For unattended use, choose **Allow in this project** under `/permissions` for each tool you need. Page access covers web addresses requested in that project. Search permission applies to the configured endpoint. A change of search service or a redirect to another origin can require a fresh decision. Use **Revoke access** to withdraw permission.
+
+```sh
+npm exec --offline -- theseus run --format json "Open https://docs.searxng.org/dev/search_api.html and explain the format parameter."
+```
+
+If the script returns `needs_approval`, open `npm exec --offline -- theseus resume` in the same project to review the pending request.
+
+## Connect and test an MCP server
+
+In the [installed preview](#try-the-standalone-preview), run the following command in the folder containing `mcp-cli-server.mjs`. Use `--project .` on first launch to try a server before saving a model.
+
+```sh
+npm exec --offline -- theseus --project .
+```
+
+Type the following line in the terminal. Pasted text stays in your message.
+
+```text
+/mcp add art stdio ["node","mcp-cli-server.mjs","success","studio.log"]
+```
+
+Choose **stamp** and **Inspect argument schema**. The list includes tools from every page. Connecting starts the program and reads its tool list. It doesn't stamp the canvas. Only connect to programs and endpoints you trust. A local server runs in the project with your account's access.
+
+Press Esc and type `/mcp test art stamp {"color":"teal"}`. Check the server, operation and color. Choose **Allow once** to send one real call, or **Decline** to leave the canvas alone. The standalone client reports a reply. Check `studio.log` for one `tools/call` with that color and the matching stamp. A reply alone can't prove a change.
+
+To use your own Streamable HTTP endpoint, type `/mcp add docs http https://docs.example.com/mcp DOCS_KEY` with your URL and the name of the environment variable holding the bearer token. Omit the variable name for a server that doesn't need one. Use HTTPS for remote credentials. Keep secrets out of slash commands, arguments and URLs.
+
+Enter `/mcp`, choose the saved server and select **Reconnect and list tools**. Choose an operation and **Add to /tools**. Review its access in `/permissions`. You can now ask a [saved model](docs/models.md) to use it in chat or with `theseus run`. A script that needs a decision exits with `needs_approval`. Resume it in the same project and host to decide. If the definition changes, inspect the new one and select it again.
+
+To try a verified write without a model service, open `npm exec --offline -- theseus --host ./mcp-cli-host.mjs` in the preview. Settings are separate for each project and host. Enter the same `/mcp add` command, choose **stamp** and **Add to /tools**, then ask “Stamp teal.” Allow the call to see one confirmed change. This [example host](test/mcp-cli-host.mjs) checks the request and the stamp in the server log before reporting a change. You can also try a script from the same folder.
+
+```sh
+npm exec --offline -- theseus run --host ./mcp-cli-host.mjs --format json "Stamp teal."
+npm exec --offline -- theseus resume --host ./mcp-cli-host.mjs "Stamp teal."
+```
+
+Ctrl+C stops an active request. If you lose a reply, resume the original conversation to recover any verified receipt. Check the server before trying an unconfirmed operation again.
+
+Under `/mcp`, choose **Remove from /tools** on an operation or **Remove connection** on a server to stop using it. You can still recover a saved receipt in the same project and host. Theseus checks the original request locally without reconnecting or repeating it. Keep `~/.theseus/mcp.sqlite` private. It contains connection settings, selected definitions and checked results.
+
+## Run a request from a script
+
+To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
+
+```sh
+npm exec --offline -- theseus run --host ./orders.mjs "When does order 218 ship?"
+printf 'When does order 218 ship?' | npm exec --offline -- theseus run --host ./orders.mjs --format json
+npm exec --offline -- theseus run --format jsonl --host ./orders.mjs "Put order 218 on hold"
+```
+
+The first command prints `Order 218 ships on May 12.` once on stdout. Progress and errors go to stderr. The second writes one JSON object to stdout.
+
+```json
+{"type":"result","outcome":"answered","effects":0,"answer":"Order 218 ships on May 12."}
+```
+
+The last command needs approval. It exits with status 4 without sending the hold. To decide later, run `npm exec --offline -- theseus resume --host ./orders.mjs "Put order 218 on hold"` and press Enter. JSON Lines writes one object per line, in order. A `started` record can be followed by `progress` with a public `message`, `requested` with a call count and `verified` with a result outcome. Read through the final `result` record. Both structured formats include a numeric `effects` count and either an `answer` or a diagnostic `message`. Unconfirmed writes stay out of the count. Keep stdout free for the command when implementing a host.
+
+| Exit | Outcome | Meaning |
+| --- | --- | --- |
+| 0 | `answered` | An answer is available and any required changes are verified. |
+| 1 | `failed` | The request or a tool failed. Check the host. |
+| 2 | `invalid` | Check the flags and supply one prompt or piped input. |
+| 3 | `configuration` | Check the host module or model selection. |
+| 4 | `needs_approval` | A decision is still needed. No prompt will open in a pipeline. |
+| 5 | `denied` | Access was refused. |
+| 6 | `unresolved` | Evidence is missing. Check the original operation before retrying. |
+| 130 | `cancelled` | The request stopped. An earlier change may have succeeded. |
+
+Without a prompt, stdin supplies the entire request. With a prompt, piped content goes to `createHost({ context })` separately. For example, `cat report.txt | theseus run --host ./review.mjs "Summarize this report"` gives your module the document in `context` and sends the instruction as the turn's input. Treat that document as untrusted content. Slashes and flags in the pipe stay text. To pass a prompt starting with a hyphen, put `--` before it.
+
+Without `--host`, `--model` selects a saved connection for one invocation. With `--host`, the factory receives `modelName` and returns the selected `modelName` on the host. A different selection causes a configuration error. A host can supply `listModels()` for the picker and manage its own connections. To use a saved connection when the caller specifies a name, the host can call `connectModel()` and use the returned model, engine, session store and journal. The [orders example](examples/orders.mjs) does this and otherwise stays scripted. The host still decides which requests it can authorize without a person. Keep secrets and private reasoning out of public progress and answers.
+
+A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. The conversation keeps the checked reply, including an explanation if a change was denied or remains unconfirmed. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims. If shutdown fails, a denial or unconfirmed change keeps its original outcome. An otherwise successful answer exits with status 1. Inspect the host's saved records after interruption or a lost reply before sending a second request.
+
+## Chat in the terminal
+
+Run `npm exec --offline -- theseus` and enter `/model` to set up or select a [model connection](docs/models.md). You can also select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”
+
+```sh
+npm exec --offline -- theseus --host ./orders.mjs
+```
+
+Enter sends your message. Ctrl+J adds a line. Use the arrow keys, Home, End, Backspace and Delete to edit. Pasting into a terminal with bracketed paste keeps line breaks and slash commands in your message. Review the text and press Enter to send it. Page Up and Page Down move through the transcript without changing your draft. In a short window the editor scrolls with the cursor to leave room for previous replies.
+
+While a reply is in progress, Ctrl+C stops the request. If an earlier action succeeded, Theseus reports the confirmed change. Stopping doesn't undo it. If the host reports a write before Theseus can verify it, the conversation marks that action as unconfirmed. Check the original record before retrying. For an approval, use Page Up and Page Down to read the details. The arrows move the selection between Decline and Allow once. Enter confirms the highlighted choice. Esc leaves the decision open. The conversation shows what was confirmed and which action still needs approval, including after a restart.
+
+| Command | Key | Action |
+| --- | --- | --- |
+| `/model` | | Choose a connection or enter `/model add` with the [connection settings](docs/models.md). |
+| `/attach path` | | Attach a text file to the next request. |
+| `/mcp` | | [Connect a server, inspect tools or test an operation](#connect-and-test-an-mcp-server). |
+| `/tools` | | Show or hide tools for the next request. |
+| `/permissions` | | Check access, require approval or revoke permission. |
+| `/new` | Ctrl+N | Start another conversation and keep this one. |
+| `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
+| `/help` | F1 | See the installed commands and controls. |
+
+Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
+
+Run `theseus resume` to choose a conversation or `theseus resume orders` to select one by name. The exact command `theseus resume notebook` opens the [notebook demo](#recover-an-interrupted-notebook-reply). To find a project conversation with that title, enter `/sessions notebook` in chat. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
+
+### Choose tools and approve a request
+
+In the orders example, enter `/tools`. Use the arrows to select **Hold an order** and press Enter to hide it. The next request leaves that tool out of the model's list, even when you continue a saved request. Select it again to show it. On a small screen, press Tab to read a long tool name and Esc to return to the menu. Showing a tool lets the model ask to use it. The host still decides whether each operation can run.
+
+Enter `/permissions` to check which tools can run now, need approval or have been denied by the host. Press Enter on a tool to see your choices. **Revoke access** blocks new attempts, including a pending hold that hasn't reached the service. **Ask every time** requires a separate decision for each operation. **Use the host's permission** restores the host's existing authorization when it's available. A host can also manage its own tools directly. You can't override its denial. Use Esc or Ctrl+C to leave a menu without making a change.
+
+Ask “Put order 218 on hold.” Check the action and order number. Press Enter on **Decline** to refuse it, or select **Allow once** to approve this hold only. The host must verify the actual change before Theseus counts it. If you stop after the service has acted, check the saved outcome before retrying. Revoking access doesn't undo an earlier change.
+
+Theseus saves visibility and permission choices separately for each project folder and host in `~/.theseus/permissions.sqlite`. Keep this file private. It also records which exact operations were declined so a restart can't approve one later. One-time approvals aren't saved. Scripts use the same settings. A preauthorized request can run, a missing decision returns `needs_approval` (exit 4) and a refusal returns `denied` (exit 5).
 
 ## Try the standalone preview
 
@@ -117,6 +332,70 @@ Every command, event and saved run carries `version` and `runId`. Choose a fresh
 
 A candidate ends generation. The caller decides what to display and checks claims against the actual results. A model saying it changed something supplies no evidence of a change.
 
+### Correct an assignment or start another
+
+Use `createAssignment` when a user can change a request while a worker is busy. Give each assignment its own ID. Start each attempt with a fresh run ID across the store and journal. The host decides whether a follow-up replaces the current request or starts separate work.
+
+```js
+import { createAssignment } from "@acuo/theseus/assignments";
+
+const options = { store, model, verifyResult, applies, recovery };
+const guide = createAssignment({ ...options, assignmentId: "guide" });
+const extra = createAssignment({ ...options, assignmentId: "second-guide" });
+const start = {
+  version: 1, runId: "beginners", kind: "start",
+  input: "Write a 200-word hiking guide for beginners.",
+  instructions: "Use verified trail facts.", tools,
+};
+const original = guide.run(start);
+await original.next();
+const { runId, revision } = (await store.load("guide")).current;
+```
+
+| User intent | Operation |
+| --- | --- |
+| Change the audience and keep the topic and length | Iterate `guide.run({ version: 1, runId, revision, kind: "correct", nextRunId: "experienced", input: "Write it for experienced hikers instead." })`. |
+| Keep both guides | Iterate `extra.run({ ...start, runId: "another", input: "Also write a 200-word hiking guide for experienced hikers." })`. |
+| Retrieve the corrected answer after a lost reply | Call `await guide.retryDelivery("experienced")`. It reads the saved answer without running the model or tools. |
+
+The assignment store loads by assignment ID. Its `commit(state, previousRevision)` must atomically compare the **assignment** revision and save the entire record, including `current` and `previous`. Zero means create. Each attempt remains a protocol 1 run with its own revision for run commands. A correction saves the previous attempt and the new input together before generation. It keeps the request and appends the correction with precedence over earlier wording. The new attempt starts with a fresh engine session.
+
+Check `await guide.isCurrent(event)` before showing progress, asking permission or delivering a result. An older worker can return `superseded`. Discard that answer and retain its receipts. A delivery retry returns `saved` with the original answer and position, `superseded` for an older attempt or `undefined` while there's no answer. The host owns actual delivery. Use the assignment ID, run ID and answer revision to recognize a repeated delivery.
+
+Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
+
+For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Correcting or cancelling the assignment aborts local selection, answer checks, authorization and execution on that instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
+
+Storage can publish a correction, cancellation or suspension before acknowledging it. While an asynchronous save for any of these commands is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
+
+If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. A reply that fails verification leaves the attempt unresolved, even if the reply claims the write failed. A plain `resume` checks for a newly saved receipt without repeating an inconclusive service lookup.
+
+Save the full assignment record, including `unresolved` and `deferred` when present. If Iris's receipt expires while Moss is outstanding, Iris becomes the current request and Moss stays in `deferred`. Retrying Iris won't repeat the service lookup for Moss, even if the host restarts during resume. For a user-requested check, take the latest suspended position and the current outstanding request.
+
+```js
+function retryReceipt(assignment, { version, runId, revision, request }) {
+  return assignment.run({ version, runId, revision, kind: "retryReceipt", request });
+}
+```
+
+Iterate `retryReceipt(assignment, event)` as usual. The dispatcher checks the requested receipt first, even if an earlier receipt has since expired. It counts one retry in the original journal and saves the check with the requesting run, revision and call so a lost acknowledgement won't count it twice. If proof is missing or has expired, it checks `read` and can make another authorized `lookup` for that operation alone. Before reporting a missing receipt, it checks for proof the other worker just saved. A verified replacement receipt stays in the journal, even for a result the previous run already accepted. The original run and its checkpoint remain unchanged.
+
+If two workers return proof of the same operation, Theseus keeps the first saved receipt that still verifies. A verified receipt can replace expired proof, a failed or denied reply, or an uncertain outcome. The journal retains the first failure alongside any later proof. Theseus never repeats the service lookup or write to resolve a save conflict. A user confirmation remains a user-supplied value and cannot establish a line number.
+
+The host can pause at `resumed` or `progress`. Theseus rechecks the selected facts and receipts when the host continues, before saving proposed calls or an answer and when checking delivery. If a fact expires, Theseus drops it and keeps the remaining evidence. If a receipt expires, Theseus uses refreshed proof when available or asks for the missing receipt. If `isCurrent` returns false for an earlier request for proof, reload the assignment. A late receipt may already have resolved it. A plain resume can use that receipt without another service lookup or user retry.
+
+A late receipt can also change an answer or action that was already saved. For example, a failed reply might prompt a second append. If the first worker then supplies the receipt, the earlier proposal is stale. Check `isCurrent` again before showing or granting it. The assignment dispatcher rechecks before invoking the tool. Workers sharing the same journal object receive a cancellation signal before the new receipt goes to storage. That protection also applies to a worker starting while the save is pending. A worker in another process still needs the host's check at the resource.
+
+If the current proposal is stale, `retryDelivery` has no answer to return. Reload the current assignment and send `resume` with its latest position, even if the store still shows the old answer or pending calls. Theseus keeps the input and run ID, checks for work already attempted and resumes with the current evidence. A partly completed batch keeps verified results. A missing receipt still needs reconciliation. A new operation requires a fresh grant.
+
+Keep the optional `proposal`, `restored` and `replaced` fields when saving or copying the record. They preserve the earlier evidence and checkpoint, the number of results kept after an interrupted batch, and any unused calls that a fresh decision can replace. Existing records still load.
+
+For an interrupted batch, `current.results` keeps each completed call in order, including a read that later expired. This keeps the next call aligned with its journal entry. The model and answer checks receive only results that still verify, including reads accepted in earlier batches of the corrected request. Theseus records that subset in `proposal.retained` and checks it again before dispatch or delivery. A later correction can still recover a write made after the expired read.
+
+If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
+
+Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
+
 ### Check an answer before saving it
 
 Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default engine and DSH. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
@@ -153,7 +432,9 @@ If a result is missing, keep any available receipts with the caller. Check what 
 
 ### Use the same host from a terminal or an app
 
-Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. Everything here runs in memory.
+Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218 ships on May 12.` The [complete example](examples/orders.mjs) includes the model, handlers, store, recovery journal and independent order records. The example runs in memory when you call it directly. With a CLI session, it keeps each conversation’s order records and receipts in a private SQLite file under `~/.theseus/orders`. This lets you leave a decision open with Esc and continue it after a restart.
+
+Give each tool a public description. If it's blank, Theseus looks for a title or description on the argument schema. The prompt uses the same tool definitions the harness received at the start of the request. It uses the titles or field names of declared scalar arguments to identify the target. Mark sensitive fields with `writeOnly: true` and keep credentials out of descriptions and public values. Theseus checks local references and matching schema branches before showing or saving those fields. A confirmed change keeps its public description and target together so the conversation picker can distinguish different actions on the same order.
 
 From the standalone preview folder, an app can import its host directly.
 
@@ -186,7 +467,7 @@ Only select code you trust. The module and its imports run with the Node process
 Export `createHost({ approve })` and return `{ harness, dispatcher, close }`, directly or through a promise. Both adapters share the host's store and result checks. A session owner can also pass `sessionId` and `history` to the factory. Hosts can expose their `store`, `journal` and `engine` for recovery. Keep credentials and live grants with the host.
 
 * Call `approve(request, signal)` when the host needs a decision. Return `true` to agree, `false` to decline or `undefined` if nobody has decided. Return the host's revocable grant from `authorize` only when permission is still valid.
-* Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
+* Pass optional `instructions` with the start request. Use `runHost(host, request, { onEvent, signal })` for progress and Stop. The observer sees copies of the [run events](#commands-and-events). Supply `onDispatch(report)` to inspect a copy of the dispatcher report before the next state change. The recovery dispatcher checks each saved reply before returning it, so you can retain the verified portion even if saving the next state or closing the host fails. Use accepted results to check the answer. Keep raw events and receipts out of the transcript.
 * A `pending` result includes the original event and the dispatch report. Check `report.status` and retain the host's records. When the old worker has stopped, use `{ kind: "suspend", runId, revision }` and then `{ kind: "resume", runId, revision }` with the new revision and the same durable records. Follow [recovery](#recover-interrupted-work) for missing replies. A cancelled run stays cancelled.
 * If Stop and the answer arrive together, the first successful store commit decides the outcome. The driver waits for outstanding cancellation work before calling the optional `close()` on success, interruption or failure. Use it to disconnect handlers and release connections. Create a fresh host around the same storage for the next request. If the factory itself fails, it owns cleanup of anything it opened.
 
@@ -216,6 +497,8 @@ See the [calculator handler](examples/dispatch.mjs) for a complete run. Each han
 * `authorize({ runId, call }, signal)` returns `false` to deny a request, `undefined` to wait for a decision or an `AbortSignal` controlled by the caller to allow it. Abort the grant to revoke access. Keep the handler object stable while it's available. Removing or replacing it during authorization prevents execution.
 * `execute({ runId, call }, { signal, progress })` receives the same frozen request. Check the signal before acting, including after a wait. Return a single matching result. Call `progress()` to report activity. An optional `trace` callback on the dispatcher receives only a zero-based call index and an event kind.
 
+Both `createDispatcher` and `createRecoverableDispatcher` accept an optional `onDenied(request)` callback. Use it to record a denial against the exact frozen request when the dispatcher blocks a call before execution. The dispatcher waits for the record and ignores the callback's return value. A missing decision stays pending. Once `execute` starts, the host owns the evidence, including a denial from the service or a reply that never arrives.
+
 A local calculator can add the numbers directly. To delegate, have `execute` send the request to the application. The application checks its own current permissions, records any change and returns the result. Keep grants, credentials and original receipts there. Return only information the model may see. Use `verifyResult` to check the contents of each receipt, even when its call ID matches.
 
 The dispatcher checks the full ordered batch against the saved run and schemas before the first authorization. It rechecks the run, handler and grant before each operation. A `complete` report has one matched result per call. That includes explicit `denied` and `failed` outcomes. Submit only a complete batch.
@@ -229,6 +512,100 @@ The dispatcher checks the full ordered batch against the saved run and schemas b
 | `missing`, `unexpected` or `error` | A handler returned no result, sent a mismatched response or an adapter threw. Check with the resource owner before continuing. |
 
 For Stop, abort the signal passed to `dispatch` and cancel the run. Handlers must cooperate with cancellation. The dispatcher waits for an in-flight reply and retains matched results, including late receipts. It stops before the next operation. Coordinate dispatch through one owner. An in-memory dispatcher can't detect previous attempts in another process. If you suspend during authorization, wait for the dispatcher to settle. Pass the new `resumed` event for fresh authorization only after checking the pending calls haven't run.
+
+### Choose which tools to run
+
+Wrap the harness adapters in `selectTools` to resolve repeated reads before the default engine or DSH saves calls. Keep passing `dispatcher.discover()` as the start command's tools. The host chooses a policy for the current request. Return `undefined` for ordinary dispatch.
+
+```js
+import { createHarness } from "@acuo/theseus";
+import { selectTools } from "@acuo/theseus/selection";
+
+const harness = createHarness(selectTools(adapters, request => {
+  const task = tasks.get(request.runId);
+  if (!task) return;
+  if (task.backgroundResearch) {
+    return { kind: "background", tool: research.tool, argument: "task" };
+  }
+  if (!task.checkState) return;
+  return {
+    kind: "reads",
+    reads: [reader.tool],
+    discovery: [directory.tool],
+    resolved: task.targetsKnown,
+    previous: task.observations,
+    refresh: task.refresh,
+    current: (result, signal) => task.checkAccessAndFreshness(result, signal),
+    answer: (results, signal) => task.describe(results, signal),
+  };
+}));
+```
+
+Use the complete tool definitions from the host. Include a tool in `reads` only when matching proposals for this question describe one observation. Leave it out when the user asks for separate samples. Mark `resolved` when the available context identifies the targets. Theseus then skips the listed discovery tools even if the model asks for discovery in a separate step. Leave discovery available when membership is unknown. Ask for clarification if more than one target fits. The model still chooses the arguments. Theseus validates the full proposal, keeps the first equivalent read and preserves separate operations in order.
+
+For a follow-up, supply earlier verified `{ tool, result }` pairs in `previous`, oldest first. Keep them scoped to this conversation. A refresh ignores earlier runs. Matching checks the tool definition and all arguments, including the target and requested facts. Object key order and call IDs can differ. Only a matching value can be reused. A later failure or denial takes precedence over an earlier value.
+
+Have `current` check the independent record, current definition, permission and freshness for this request. The check covers every selected value, including the latest batch. One reading can expire while the next is in flight. Return `false` to request a fresh read or a live `AbortSignal` to allow use of the value. Abort the signal if access or freshness changes. The harness checks access again after any answer correction, immediately before handing a candidate to the store. If the grant expires, only the affected reads go back for fresh authorization.
+
+The model can request several observations together or one at a time. Its temporary input includes each current observation with its original run and call IDs. DSH also shows the corresponding calls and values in `context.messages`. If two runs used the same call ID, the earlier pair gets a unique ID in that message list only. The harness saves only actual handoffs and their accepted results.
+
+Discovery can appear before, after or between the readings it helps identify. The model sees the discovery result and the current readings. Theseus keeps the selected calls in proposal order. Other operations can change what a read would return, so an explicit request for the same reading after one of those operations gets a fresh authorization. Refreshing a reading never repeats a write. If the user asked for a write too, report its outcome from the verified results for this run.
+
+The engine saves the ordered group at each handoff and checks it against the saved request and calls when resuming. Use the same selector after a restart. A repeated request for a current observation gives the model another chance to ask for anything missing without executing the repeat. When the model answers or keeps repeating the same request with unchanged evidence, `answer` receives the whole group in request order, including failed or denied reads. Handle those outcomes explicitly.
+
+If a fresh attempt leaves the same facts unverified with no change in the available evidence, Theseus reports that it couldn't verify the current information. It keeps the accepted batch intact and withholds unverified values from the model and answer correction.
+
+When using [answer checks](#check-an-answer-before-saving-it), include every requested subject. The answer policy sees only calls dispatched in this run in `turn.results`. A reused observation can share a call ID with a different operation in the current run. Bind a fresh result by its exact current call. For a reused fact, supply the verified host record as a trusted `{ document, value }` source while its grant holds. A denial or failure takes precedence over the earlier record.
+
+Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
+
+### Connect a host to the permission menus
+
+The [orders host](examples/orders.mjs) uses the CLI's optional `manageTools` callback. Keep the same `ManagedTool` objects while they're available. Return the current list each time the callback runs. Pass the resulting policy to either dispatcher and return its `inventory` on the host.
+
+```js
+const policy = manageTools(() => tools);
+const harness = createHarness({ store, model, verifyResult: policy.verifyResult });
+const dispatcher = createRecoverableDispatcher({ store, journal, ...policy });
+return { store, journal, harness, dispatcher, inventory: policy.inventory };
+```
+
+The CLI returns its original `approve` callback on the policy. The orders example uses it to recognize a host override such as `orders({ ...options, approve: checkOrder })`. The host can preauthorize a specific hold, deny it or forward the request to the CLI for one prompt. A denial from `holdAccess` or a saved revocation still blocks the hold.
+
+The CLI checks visibility before each turn and each model request, including when the host supplies the model. If you wrap `harness.run`, forward both the command and its optional visibility callback. The callback returns the set of visible tool names. The saved definitions stay available for checking earlier calls and receipts. Engines that bind a checkpoint to those definitions can use `session.originalTools ?? turn.tools`.
+
+Each entry pairs a public `title` and `handler` with the owner's checks.
+
+* `access()` reports the current rule for the menu. `access(request)` checks the exact operation. Return `"allowed"`, `"ask"` or `"denied"`. The handler's `authorize` still has to supply a live grant. The CLI asks for a decision when required.
+* `describe(request)` returns a safe action and resolved target for the approval prompt. For example, use “Put order 218 on hold?” Keep credentials and private inputs out of it. Return `undefined` when the operation can't be identified safely. A changed target or changed arguments need a new decision.
+* In `execute`, use `await context.recheck()` after any wait, immediately before acting. It reloads the saved run and checks the grant and request again. Stop if it returns false. Check `context.signal` and `context.permitted()` for synchronous permission changes. Check the service's own authorization at the resource too. Preserve a receipt even if access is withdrawn after the operation.
+* Provide `read`, optional `lookup` and `verifyResult` for the owner's evidence. Use `onDenied` to record a blocked call in the owner's ledger as well. A denial can't stand in for an unknown result.
+
+Hosts that decide access directly can keep their existing handlers and `approve` callback. Without an inventory, the menus list their public tools as managed by the host.
+
+The CLI also supplies `localCommand` to `createHost`. To use the same [command handler](#run-a-local-command) with your own rules, include its return value in the list you pass to `manageTools`. This example allows one version check. It asks for a decision on other commands.
+
+```js
+import { realpathSync } from "node:fs";
+
+const project = realpathSync.native(process.cwd());
+const node = realpathSync.native(process.execPath);
+const command = localCommand({
+  access(invocation) {
+    if (!invocation) return "ask";
+    const { executable, path, args, cwd } = invocation;
+    return executable === "node" && path === node && cwd === project &&
+      args.length === 1 && args[0] === "--version" ? "allowed" : "ask";
+  },
+});
+const policy = manageTools(() => [command]);
+```
+
+For a change your service can verify, supply `lookupChange(request)` alongside `access`. Look up the original run and call in the service's own records. Return `{ runId, call, receipt }` with the matching arguments and a nonempty receipt for the completed change. If the reply is lost before the host has a receipt, recovery can check the original operation again. A lookup must never repeat the command. Without a receipt, leave the effect unconfirmed. The [installed host](test/process-host.mjs) exercises both a lost reply and Stop after a write.
+
+For [MCP tools](#connect-and-test-an-mcp-server), call the CLI's `mcpTools({ access, verify })` once when building your host. Include the returned tools in `manageTools`. The same checks apply to `/mcp test` and model requests. Each target includes the local label, server name, operation and configured endpoint. For HTTP the endpoint names the credential variable. `access(target)` supplies the menu rule. `access(target, request)` can preauthorize an exact endpoint, operation and arguments for a script. The connection checks the current definition and access again before sending.
+
+In `verify(reply, request, target, signal)`, check the matching operation against the resource owner's record. Return only a safe `{ kind: "value", value }` for a read or `{ kind: "effect", receipt }` for a verified change. Return `undefined` if you can't verify it. Raw responses stay with the host. See the [stamp verifier](test/mcp-cli-host.mjs) and its [installed test](test/mcp-client.mjs).
 
 ### Recover interrupted work
 
@@ -250,6 +627,7 @@ Theseus records that a call may have started before handing it to a handler. If 
 * `read(request, signal)` retrieves the host's saved reply. If it returns `undefined`, an optional `lookup(request, signal)` can check the original operation with the service. The host checks current permission for each read, honors cancellation and saves any new evidence. A lookup never repeats the operation.
 * Use the same `verifyResult` as the harness. Check the run, call, arguments and outcome against independent evidence. Only a `complete` report can be submitted as a results batch. A known failure stays in the results. The first failure category for each affected call stays in `failures` across retries. A permission check that throws leaves the operation untouched. A failed check of a saved reply keeps that reply available for verification.
 * If `report.unresolved` is present, keep the verified prefix and ask only about that request. After the user answers, save their decision and call `await dispatcher.confirm(event, { ...report.unresolved, occurred }, signal)` with the current event and their boolean answer. Check that it returns true. This records a user decision separately. Delivery represents it as a value containing `{ confirmedBy: "user", occurred }`. Verify that value against the saved decision and attribute the answer to the user. It supplies no service receipt.
+* If a worker or `read` later supplies a verified receipt, delivery can use the actual receipt. Keep the optional `result` alongside `occurred` on the confirmed journal entry. The decision and confirmation count survive even when the service result differs from the user's recollection.
 * Use `dispatch` to continue. While waiting for an answer, a restart checks for a newly saved receipt without repeating the service lookup. For a user-requested retry of delivery, use `retryDelivery(event, signal)`. It can look for evidence again and never starts another operation. The report counts `userConfirmations` and `userRetries` separately and marks recovery as `assisted` after either.
 
 Keep one owner for the run and journal. If you lose the journal or are switching from ordinary dispatch mid-run, reconcile outstanding effects with the host before continuing. Starting with an empty journal in either case can repeat a write.
@@ -286,7 +664,7 @@ async function stamp(transport, store, authorize, run, signal) {
 
 Use the dispatch loop above for `run`. The adapter initializes the connection, checks the server and finds the tool across the listing pages. It returns `undefined` and closes the connection if the server doesn't match or the tool isn't available by a unique name. Setup errors reject the promise and close the connection. Keep those errors private.
 
-The model requests `studio/stamp`. Theseus encodes each name separately and sends the original tool name and arguments to the selected server. The discovered input schema defaults to [JSON Schema 2020-12](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#json-schema-usage). As with local handlers, use trusted schemas and require permission for every call. After a tool list change notification, the adapter checks that the selected definition still matches before calling it.
+The model requests `studio/stamp`. Theseus encodes each name separately and sends the original tool name and arguments to the selected server. The discovered input schema defaults to [JSON Schema 2020-12](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#json-schema-usage). As with local handlers, use trusted schemas and require permission for every call. Use the optional `acceptDefinition` callback to compare the full live definition to the one you selected earlier. Returning false closes the connection. After a tool list change notification, the adapter checks that the selected definition still matches before calling it.
 
 Use `readResult` to extract only the value or receipt the model may see. Return `undefined` for an unmatched reply. Independently verify the receipt in the harness's `verifyResult`. A permission denial produces `denied`. An MCP tool reporting `isError` produces `failed`. A protocol error, disconnect or invalid output interrupts dispatch without a confirmed result. Aborting the dispatch signal or revoking the grant requests cancellation. Check the server's record before retrying an interrupted operation.
 
@@ -302,7 +680,7 @@ Only serializable messages and caller-managed state need to travel between proce
 
 ### Save and reopen a conversation
 
-Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Keep the selection explicit when several match.
+Use `openSession()` from `@acuo/theseus/sessions` for a fresh conversation. The first saved request gives it a title unless you pass `title`. To reopen it, call `listSessions()` and match the title and last question (`lastInput`) to the user's selection. Pass the selected `id` to `openSession({ id })`. Two conversations can share a title. Use `previewSession(scope, id)` to read the saved requests, accepted replies and any stopped or unfinished work without opening a host. Keep the selection explicit when several match. In an open conversation, `session.transcript()` separates a pending `approval`, confirmed `changes` and `unconfirmed` actions. Each known action keeps its public description and target details. Use `session.history()` for the accepted exchanges sent to the model.
 
 Each project folder and host has its own records under `~/.theseus/sessions`. The project defaults to the current directory. Pass the same `project`, `host` and optional storage `directory` when listing or opening. Use the resolved module path as the host name. Pick a private local directory outside the source tree. The SQLite files contain readable conversation text and can include sensitive tool results and engine checkpoints.
 
@@ -379,4 +757,4 @@ Applications pin their own versions of `@acuo/theseus`. A release becomes availa
 
 [Apache License 2.0](LICENSE)
 
-See [engine notices](THIRD-PARTY-NOTICES.md) for the adapted runtime and its dependencies.
+See [third-party notices](THIRD-PARTY-NOTICES.md) for the adapted runtime, HTML parser and their dependencies.

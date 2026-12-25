@@ -1,3 +1,4 @@
+import { projectRoot } from "./file-paths.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
@@ -6,7 +7,6 @@ import {
 	fstatSync,
 	mkdirSync,
 	openSync,
-	realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -34,14 +34,15 @@ export function mcpSettings({
 	project = process.cwd(),
 	host,
 }: SessionScope) {
-	const scope = JSON.stringify([realpathSync(project), host ?? null]);
+	const scope = JSON.stringify([projectRoot(project), host ?? null]);
 	const file = join(directory, "mcp.sqlite");
 
-	function use<T>(action: (db: DatabaseSync) => T) {
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+	function use<T>(action: (db: DatabaseSync) => T, readOnly = false) {
+		if (!readOnly) mkdirSync(directory, { recursive: true, mode: 0o700 });
 		const fd = openSync(
 			file,
-			constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW,
+			(readOnly ? constants.O_RDONLY : constants.O_RDWR | constants.O_CREAT) |
+				constants.O_NOFOLLOW,
 			0o600,
 		);
 		try {
@@ -55,9 +56,10 @@ export function mcpSettings({
 		} finally {
 			closeSync(fd);
 		}
-		const db = new DatabaseSync(file, { timeout: 5000 });
+		const db = new DatabaseSync(file, { timeout: 5000, readOnly });
 		try {
-			db.exec(`
+			if (!readOnly)
+				db.exec(`
 				PRAGMA synchronous = FULL;
 				CREATE TABLE IF NOT EXISTS servers (
 					scope TEXT NOT NULL, label TEXT NOT NULL, revision TEXT NOT NULL,
@@ -73,13 +75,15 @@ export function mcpSettings({
 		}
 	}
 
-	function list(): McpServer[] {
+	function list(readOnly = false): McpServer[] {
 		if (!existsSync(file)) return [];
-		return use((db) =>
-			db
-				.prepare("SELECT config FROM servers WHERE scope=? ORDER BY label")
-				.all(scope)
-				.map(({ config }) => JSON.parse(String(config))),
+		return use(
+			(db) =>
+				db
+					.prepare("SELECT config FROM servers WHERE scope=? ORDER BY label")
+					.all(scope)
+					.map(({ config }) => JSON.parse(String(config))),
+			readOnly,
 		);
 	}
 
@@ -142,8 +146,11 @@ export function mcpSettings({
 			.digest("hex");
 
 	function read(request: ToolRequest): ToolResult | undefined {
-		const row = use((db) =>
-			db.prepare("SELECT result FROM evidence WHERE id=?").get(key(request)),
+		if (!existsSync(file)) return;
+		const row = use(
+			(db) =>
+				db.prepare("SELECT result FROM evidence WHERE id=?").get(key(request)),
+			true,
 		);
 		if (typeof row?.result !== "string") return;
 		const result: ToolResult = JSON.parse(row.result);

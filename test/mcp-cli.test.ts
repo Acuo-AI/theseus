@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,11 +20,13 @@ import { mcpAction } from "../src/mcp-actions.ts";
 import { mcpSettings } from "../src/mcp-settings.ts";
 import {
 	connectServer,
+	mcpReceipts,
 	mcpTools,
 	testOperation,
 	type McpOptions,
 } from "../src/mcp-tools.ts";
-import { createToolAccess } from "../src/permissions.ts";
+import { resultFor } from "../src/output.ts";
+import { createToolAccess, createToolPolicy } from "../src/permissions.ts";
 import { openSession } from "../src/sessions.ts";
 import { createToolSettings } from "../src/tool-settings.ts";
 import { createRecoverableDispatcher } from "../src/tools.ts";
@@ -126,6 +135,56 @@ test("stdio inspection walks every page and a deliberate test checks one stamp w
 	assert.doesNotMatch(JSON.stringify(report), /Private|stderr/);
 });
 
+test("removed operations retain only the original receipt within its project and host", async (t) => {
+	const f = studio(t);
+	const { server, tools } = await f.connect();
+	const selected = f.saved.select(server, tools[1], true);
+	const result = (await f.invoke()).results[0];
+	assert.equal(result.outcome.kind, "effect");
+	f.saved.remove(selected);
+	const before = f.records();
+	const policy = createToolPolicy({
+		settings: createToolSettings(f.scope),
+		tools: () => mcpTools(f.options),
+		archived: (request) => mcpReceipts(f.scope, request),
+	});
+	assert.deepEqual(policy.handlers(), []);
+	assert.deepEqual(policy.inventory(), []);
+	assert.deepEqual(await policy.read(result, f.signal), result);
+	assert.equal(await policy.verifyResult(result), true);
+	assert.equal(
+		await policy.verifyResult({
+			...result,
+			outcome: { kind: "effect", receipt: { mark: "other" } },
+		}),
+		false,
+	);
+	for (const wrong of [
+		{ ...result, runId: "other" },
+		{ ...result, call: { ...result.call, id: "other" } },
+		{ ...result, call: { ...result.call, name: "mcp/other/stamp" } },
+		{ ...result, call: { ...result.call, name: "mcp/art/other" } },
+		{ ...result, call: { ...result.call, arguments: { color: "gold" } } },
+	]) {
+		assert.equal(await policy.read(wrong, f.signal), undefined);
+		assert.equal(await policy.verifyResult(wrong), false);
+	}
+	for (const scope of [
+		{ ...f.scope, host: "other" },
+		{ ...f.scope, project: process.cwd() },
+	])
+		assert.equal(mcpReceipts(scope, result)?.read(result), undefined);
+	assert.equal(
+		mcpReceipts(f.scope, {
+			...result,
+			call: { ...result.call, name: "stamp" },
+		}),
+		undefined,
+	);
+	assert.deepEqual(f.saved.list(true), []);
+	assert.deepEqual(f.records(), before);
+});
+
 test("denial, revocation, replacement and removal while waiting prevent dispatch", async (t) => {
 	const f = studio(t);
 	const { server, tools } = await f.connect();
@@ -225,13 +284,48 @@ async function loopback(t: TestContext) {
 				description: state.leak ? secret : "Stamp a canvas.",
 				inputSchema: {
 					type: "object",
+					$defs: {
+						hidden: { type: "string", writeOnly: true },
+						detail: {
+							type: "object",
+							properties: {
+								public: { type: "string" },
+								values: {
+									type: "array",
+									items: { $ref: "#/$defs/hidden" },
+								},
+							},
+						},
+					},
 					properties: {
 						color: { type: "string" },
+						notes: {
+							type: "array",
+							items: { type: "string", description: "Sensitive detail" },
+						},
+						entries: {
+							type: "array",
+							items: { $ref: "#/$defs/hidden" },
+						},
+						details: { type: "array", items: { $ref: "#/$defs/detail" } },
+						pair: {
+							type: "array",
+							prefixItems: [
+								{ type: "string" },
+								{ allOf: [{ $ref: "#/$defs/hidden" }] },
+							],
+							minItems: 2,
+							maxItems: 2,
+						},
 						layers: {
 							type: "array",
 							items: {
 								type: "object",
-								properties: { label: { type: "string", writeOnly: true } },
+								properties: {
+									label: { type: "string", writeOnly: true },
+									cookie: { type: "string" },
+									note: { description: "Sensitive detail", type: "string" },
+								},
 							},
 						},
 					},
@@ -340,7 +434,15 @@ test("loopback authentication and definition changes stop stale grants before a 
 		return true;
 	};
 	const unavailable = await f.invoke();
-	assert.match(JSON.stringify(unavailable), /unavailable/);
+	const diagnostic = resultFor({ results: unavailable.results, expected: [] });
+	assert.equal(diagnostic.outcome, "failed");
+	assert.match(diagnostic.message, /unavailable.*\/mcp/);
+	const forged = structuredClone(unavailable.results);
+	forged[0].outcome = { kind: "failed", reason: "Private failure" };
+	assert.doesNotMatch(
+		JSON.stringify(resultFor({ results: forged, expected: [] })),
+		/Private/,
+	);
 	assert.equal(f.calls.length, 0);
 	assert.equal(f.sessions.size, 0);
 	f.options.approve = () => true;
@@ -625,15 +727,60 @@ test("the MCP menu inspects, tests, adds and removes operations without a model"
 test("approval shows the requested action and redacts nested private fields", async (t) => {
 	const f = await loopback(t);
 	await f.connect();
-	const report = await f.invoke({
+	const layers = [
+		{
+			label: "hidden layer",
+			token: "hidden value",
+			cookie: "hidden cookie",
+			note: "hidden detail",
+		},
+	];
+	const args = {
 		color: "teal",
-		layers: [{ label: "hidden layer", token: "hidden value" }],
-	});
+		layers,
+		notes: ["hidden note"],
+		entries: ["hidden value"],
+		details: [{ public: "seaside", values: ["hidden reference"] }],
+		pair: ["sunlit", "hidden tuple"],
+	};
+	const report = await f.invoke(args);
 	assert.equal(report.results[0].outcome.kind, "effect");
 	assert.equal(f.calls.length, 1);
-	assert.deepEqual(f.calls[0].arguments.layers, [
-		{ label: "hidden layer", token: "hidden value" },
-	]);
+	assert.deepEqual(f.calls[0].arguments, args);
 	assert.match(f.prompts[0], /art.*stamp.*teal/);
+	assert.match(f.prompts[0], /seaside/);
+	assert.match(f.prompts[0], /sunlit/);
 	assert.doesNotMatch(f.prompts[0], /hidden/);
+});
+
+test("read-only diagnostics leave missing profiles and existing schemas unchanged", async (t) => {
+	const f = studio(t);
+	const directory = join(f.scope.directory, "absent");
+	assert.deepEqual(mcpSettings({ ...f.scope, directory }).list(true), []);
+	assert.equal(existsSync(directory), false);
+	const path = join(f.scope.directory, "mcp.sqlite");
+	writeFileSync(path, "", { mode: 0o600 });
+	const db = new DatabaseSync(path);
+	try {
+		db.exec("CREATE TABLE servers (scope TEXT, label TEXT, config TEXT)");
+	} finally {
+		db.close();
+	}
+	const before = readFileSync(path);
+	assert.deepEqual(f.saved.list(true), []);
+	assert.deepEqual(readFileSync(path), before);
+});
+
+test("reconnecting from an old menu cannot recreate a removed server", async (t) => {
+	const f = studio(t);
+	const { server } = await f.connect();
+	assert.deepEqual(f.saved.list(true), [server]);
+	f.saved.remove(server);
+	const before = f.records();
+	await assert.rejects(
+		connectServer(f.options, server.label, server.endpoint, f.signal, server),
+		/reopen/i,
+	);
+	assert.deepEqual(f.records(), before);
+	assert.deepEqual(f.saved.list(true), []);
 });

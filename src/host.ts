@@ -7,8 +7,10 @@ import type {
 	createHarness,
 	Engine,
 	Event,
+	Model,
 	ModelMessage,
 	Store,
+	ToolCall,
 } from "./index.js";
 import type {
 	createDispatcher,
@@ -16,20 +18,50 @@ import type {
 	DispatchReport,
 	PendingEvent,
 	RecoveryJournal,
+	RecoveryOptions,
 	RecoveryReport,
 	ToolRequest,
 } from "./tools.js";
 
+import type { ManagedTool, ToolChoice } from "./permissions.js";
+import type { McpPolicy } from "./mcp-tools.js";
+import type { ProcessOptions } from "./processes.js";
+export type { ManagedTool, ToolChoice } from "./permissions.js";
+
 export interface HostOptions {
+	mcpTools?(policy?: McpPolicy): ManagedTool[];
+	localCommand?(
+		policy?: Pick<ProcessOptions, "access" | "lookupChange">,
+	): ManagedTool;
+	manageTools?(tools: () => readonly ManagedTool[]): Omit<
+		RecoveryOptions,
+		"store" | "journal"
+	> & {
+		inventory(): ToolChoice[];
+		approve?: HostOptions["approve"];
+	};
 	approve(
 		request: ToolRequest,
 		signal: AbortSignal,
 	): boolean | undefined | Promise<boolean | undefined>;
 	sessionId?: string;
 	history?: ModelMessage[];
+	modelName?: string;
+	connectModel?(): {
+		model: Model;
+		engine: Engine;
+		store: Store;
+		journal: RecoveryJournal;
+	};
+	listModels?(): readonly string[];
+	context?: string;
 }
 
 export interface Host {
+	inventory?(): ToolChoice[];
+	modelName?: string;
+	listModels?(): readonly string[];
+	expectedEffects?(input: string): Pick<ToolCall, "name" | "arguments">[];
 	harness: ReturnType<typeof createHarness>;
 	dispatcher:
 		| ReturnType<typeof createDispatcher>
@@ -48,6 +80,7 @@ export type HostRequest = { runId: string } & (
 export interface RunOptions {
 	signal?: AbortSignal;
 	onEvent?(event: Event): void | Promise<void>;
+	onDispatch?(report: Report): void;
 }
 
 type Report = DispatchReport | RecoveryReport;
@@ -206,6 +239,7 @@ export async function runHost(
 			);
 			if (typeof report?.status !== "string")
 				throw new Error("Return a dispatch report from dispatcher.dispatch().");
+			options.onDispatch?.(structuredClone(report));
 			if (options.signal?.aborted)
 				return { ...(await cancel(harness, event, options.onEvent)), report };
 			if (report.status !== "complete")

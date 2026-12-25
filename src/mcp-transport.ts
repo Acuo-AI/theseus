@@ -1,5 +1,5 @@
+import { projectRoot } from "./file-paths.ts";
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
 import {
 	Client,
 	DEFAULT_REQUEST_TIMEOUT_MSEC,
@@ -19,7 +19,8 @@ import {
 export class McpAccessError extends McpError {}
 
 const denied = "Access denied. Check the credentials for this server.";
-const unavailable = "Server unavailable. Check the connection in /mcp.";
+export const serverUnavailable =
+	"Server unavailable. Check the connection in /mcp.";
 
 export function failure(error: unknown) {
 	if (error instanceof McpError) return error;
@@ -29,7 +30,7 @@ export function failure(error: unknown) {
 			(error.status === 401 || error.status === 403))
 	)
 		return new McpAccessError(denied);
-	return new McpError(unavailable);
+	return new McpError(serverUnavailable);
 }
 
 class RemoteTransport extends StreamableHTTPClientTransport {
@@ -66,7 +67,7 @@ export function transport(
 		return new StdioClientTransport({
 			command,
 			args,
-			cwd: realpathSync(project ?? process.cwd()),
+			cwd: projectRoot(project),
 			stderr: "ignore",
 		});
 	}

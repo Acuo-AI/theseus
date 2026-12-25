@@ -4,7 +4,12 @@ import {
 	type McpEndpoint,
 	type McpServer,
 } from "./mcp-settings.ts";
-import { connectServer, testOperation, type McpOptions } from "./mcp-tools.ts";
+import {
+	connectServer,
+	testOperation,
+	type McpOptions,
+	type McpPolicy,
+} from "./mcp-tools.ts";
 import type { SessionScope } from "./sessions.js";
 
 type Menu = (
@@ -75,11 +80,17 @@ function ask(shell: Shell, signal: AbortSignal, question: string) {
 	});
 }
 
-export function mcpAction(config?: (shell: Shell) => McpOptions) {
+export function mcpAction<T extends Shell = Shell>(
+	config?: (shell: T) => McpOptions,
+	authority?: (
+		shell: T,
+		signal: AbortSignal,
+	) => Promise<(McpPolicy & { close(): void | Promise<void> }) | undefined>,
+) {
 	return {
 		name: "/mcp",
 		help: "Connect a server, inspect its tools or test an operation.",
-		async run(shell: Shell, argument: string, signal: AbortSignal) {
+		async run(shell: T, argument: string, signal: AbortSignal) {
 			const options: McpOptions = config?.(shell) ?? shell.options;
 			const settings = mcpSettings(options);
 
@@ -116,12 +127,14 @@ export function mcpAction(config?: (shell: Shell) => McpOptions) {
 				label: string,
 				endpoint: McpEndpoint,
 				active: AbortSignal,
+				reconnect?: McpServer,
 			) {
 				const { server, tools } = await connectServer(
 					options,
 					label,
 					endpoint,
 					active,
+					reconnect,
 				);
 				const heading = `Connected to ${label}. Choose an operation to inspect.`;
 				if (!tools.length)
@@ -175,7 +188,7 @@ export function mcpAction(config?: (shell: Shell) => McpOptions) {
 					["Reconnect and list tools", "Remove connection"],
 					(index, active) => {
 						if (index === 0)
-							return inspect(server.label, server.endpoint, active);
+							return inspect(server.label, server.endpoint, active, server);
 						settings.remove(server);
 						shell.show(`Removed ${server.label}.`);
 					},
@@ -208,19 +221,27 @@ export function mcpAction(config?: (shell: Shell) => McpOptions) {
 					const args = JSON.parse(input);
 					if (!args || typeof args !== "object" || Array.isArray(args))
 						return shell.show(test);
-					const report = await testOperation(
-						{
-							...options,
-							approve:
-								options.approve ??
-								((_request, active, question) => ask(shell, active, question)),
-						},
-						label,
-						operation,
-						args,
-						signal,
-					);
-					shell.show(summary(report));
+					const owner = await authority?.(shell, signal);
+					try {
+						signal.throwIfAborted();
+						const report = await testOperation(
+							{
+								...options,
+								...owner,
+								approve:
+									options.approve ??
+									((_request, active, question) =>
+										ask(shell, active, question)),
+							},
+							label,
+							operation,
+							args,
+							signal,
+						);
+						shell.show(summary(report));
+					} finally {
+						await owner?.close();
+					}
 				} catch (error) {
 					if (error instanceof SyntaxError)
 						return shell.show(action === "add" ? add : test);
