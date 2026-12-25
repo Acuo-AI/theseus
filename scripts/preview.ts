@@ -105,6 +105,7 @@ export function preparePreview(directory: string) {
 		"test/assignments.mjs",
 		"test/compaction.mjs",
 		"test/continued-evidence.mjs",
+		"test/reused-evidence.mjs",
 		"test/consumer.mts",
 		"test/engine-comparison.mjs",
 		"test/engine-parity.mjs",

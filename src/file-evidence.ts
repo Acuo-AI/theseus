@@ -9,11 +9,14 @@ import {
 } from "./file-paths.ts";
 import type {
 	Adapters,
+	EngineSession,
 	Json,
 	Model,
 	ModelContext,
 	ModelMessage,
 	RunState,
+	Store,
+	Tool,
 	ToolCall,
 	ToolResult,
 	Turn,
@@ -234,27 +237,174 @@ export function earlierReads(results: ToolResult[]) {
 }
 
 type Dependency = NonNullable<RunState["fileDependencies"]>[number];
-export type Replay = { result: ToolResult; allowed: Adapters["verifyResult"] };
+export type Replay = {
+	result: ToolResult;
+	allowed: Adapters["verifyResult"];
+	external?: true;
+};
 type Resolve = (key: Dependency) => Replay[] | undefined;
 const sources = new WeakMap<ModelMessage[], Resolve>();
 const replay = new WeakMap<ModelMessage, Replay[]>();
 const views = new WeakMap<ModelMessage[], { reads: Replay[] }>();
+const selected = new WeakMap<
+	EngineSession,
+	{
+		reads: Replay[];
+		grants: Map<string, Replay>;
+		external(key: Dependency): Promise<Replay | undefined>;
+	}
+>();
 
 export function rememberHistory(messages: ModelMessage[], resolve: Resolve) {
 	sources.set(messages, resolve);
 }
 
-export function restoredReads(
+export function inheritHistory(
+	original: ModelMessage[],
+	visible: ModelMessage[],
+) {
+	const resolve = sources.get(original);
+	if (resolve) rememberHistory(visible, resolve);
+	return visible;
+}
+
+function referenceFor(result: ToolResult, position: number): Dependency {
+	return {
+		runId: result.runId,
+		callId: result.call.id,
+		digest: fingerprint(result),
+		position,
+	};
+}
+
+export function observedReads(session: EngineSession) {
+	return selected.get(session)?.reads ?? [];
+}
+
+function granted(read: Replay, grant?: Replay): Replay {
+	if (!grant) return read;
+	return {
+		result: read.result,
+		allowed: async (result) =>
+			(await read.allowed(result)) && (await grant.allowed(result)),
+	};
+}
+
+export function trackSelections(
+	session: EngineSession | undefined,
+	verify: Adapters["verifyResult"],
+	signal: AbortSignal,
+	store: Store,
+	authorize: (result: ToolResult, tool: Tool) => Promise<AbortSignal | false>,
+) {
+	const reads: Replay[] = [];
+	const grants = new Map<string, Replay>();
+	if (session) selected.set(session, { reads, grants, external });
+	const seen = new Set<string>();
+	let requested = 0;
+	function current() {
+		const check = currentReads([], verify, signal, true, undefined, reads);
+		return !check || check();
+	}
+	function register(result: ToolResult, access: AbortSignal | false) {
+		if (!fileValue(result, true)) return;
+		const grant = {
+			result,
+			allowed: () => access instanceof AbortSignal && !access.aborted,
+		};
+		grants.set(fingerprint(result), grant);
+		return grant;
+	}
+	async function external(key: Dependency) {
+		const grant = grants.get(key.digest);
+		if (grant)
+			return grant.result.runId === key.runId &&
+				grant.result.call.id === key.callId
+				? grant
+				: undefined;
+		try {
+			const state = await store.load(key.runId);
+			if (state?.runId !== key.runId || state.status !== "answered") return;
+			const result = state.results.find(({ call }) => call.id === key.callId);
+			if (!result || fingerprint(result) !== key.digest) return;
+			const tool = state.tools.find(({ name }) => name === result.call.name);
+			if (tool)
+				return register(result, await authorize(structuredClone(result), tool));
+		} catch {
+			signal.throwIfAborted();
+		}
+	}
+	async function includeStored(key: Dependency) {
+		try {
+			const state = await store.load(key.runId);
+			if (state?.runId !== key.runId) return true;
+			const index = state.results.findIndex(
+				({ call }) => call.id === key.callId,
+			);
+			if (index < 0 || fingerprint(state.results[index]) !== key.digest)
+				return false;
+			for (const source of state.fileDependencies ?? []) {
+				if (source.position > index || seen.has(source.digest)) continue;
+				const read = await external(source);
+				if (!read) return false;
+				reads.push({ ...read, external: true });
+				seen.add(source.digest);
+			}
+			return true;
+		} catch {
+			signal.throwIfAborted();
+			return false;
+		}
+	}
+	return {
+		register,
+		requested() {
+			requested = reads.length;
+		},
+		retry() {
+			reads.length = requested;
+		},
+		async observe(observations: ToolResult[], history?: ModelMessage[]) {
+			const resolve = history && sources.get(history);
+			for (const result of observations) {
+				if (!grants.size || !fileValue(result, true)) continue;
+				const key = referenceFor(result, 0);
+				const grant = grants.get(key.digest);
+				if (!grant || seen.has(key.digest)) continue;
+				const [read, ...dependencies] = resolve?.(key) ?? [];
+				if (resolve && !read) return false;
+				seen.add(key.digest);
+				if (read) reads.push(granted(read, grant), ...dependencies);
+				else {
+					reads.push({ ...grant, external: true });
+					if (!(await includeStored(key))) return false;
+				}
+			}
+			return current();
+		},
+		current,
+	};
+}
+
+export async function restoredReads(
 	saved: Dependency[],
 	messages: ModelMessage[] | undefined,
 	results: ToolResult[],
 	retired: ReadonlySet<ToolResult>,
+	session: EngineSession,
 ) {
 	const resolve = messages && sources.get(messages);
+	const selection = selected.get(session);
 	const dependencies: Dependency[] = [];
 	const carried: (Replay | undefined)[] = [];
 	for (const key of saved) {
-		const [read, ...sources] = resolve?.(key) ?? [];
+		const [record, ...sources] = key.external
+			? [await selection?.external(key)]
+			: (resolve?.(key) ?? []);
+		const read =
+			record && !key.external
+				? granted(record, selection?.grants.get(key.digest))
+				: record;
 		if (read) {
 			const later = results.slice(key.position);
 			const { call, outcome } = read.result;
@@ -290,16 +440,11 @@ export function saveReads(
 	history?: ReturnType<typeof historyReads>,
 ) {
 	const known = new Set(dependencies.map((key) => key.digest));
-	for (const { result } of history?.reads ?? []) {
-		const digest = fingerprint(result);
-		if (known.has(digest)) continue;
-		known.add(digest);
-		dependencies.push({
-			runId: result.runId,
-			callId: result.call.id,
-			digest,
-			position,
-		});
+	for (const { result, external } of history?.reads ?? []) {
+		const key = referenceFor(result, position);
+		if (known.has(key.digest)) continue;
+		known.add(key.digest);
+		dependencies.push(external ? { ...key, external } : key);
 	}
 }
 
@@ -320,8 +465,7 @@ export function copyContext<T extends { history?: ModelMessage[] } | undefined>(
 ): T {
 	const copy = structuredClone(context);
 	if (context?.history && copy?.history) {
-		const resolve = sources.get(context.history);
-		if (resolve) rememberHistory(copy.history, resolve);
+		inheritHistory(context.history, copy.history);
 		for (const [index, message] of context.history.entries()) {
 			const saved = replay.get(message);
 			if (saved) replay.set(copy.history[index], saved);

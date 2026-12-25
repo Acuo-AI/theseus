@@ -4,6 +4,8 @@ import {
 	copyContext,
 	fileEvidenceModel,
 	supersededReads,
+	trackSelections,
+	unavailableFile,
 } from "./file-evidence.ts";
 import { fileTitle, fileTools } from "./files.ts";
 import { createToolPolicy, type ApproveTool } from "./permissions.ts";
@@ -85,6 +87,7 @@ type Reads = Extract<Selection, { kind: "reads" }>;
 type Decision = Exclude<ModelReply, { kind: "progress" }>;
 type Plan = {
 	verify: Adapters["verifyResult"];
+	previous: ReturnType<typeof trackSelections>;
 	evidence?: ToolResult[];
 	group: ToolCall[];
 	replacements: ToolCall[];
@@ -292,6 +295,7 @@ async function selectReads(
 				signal.throwIfAborted();
 				grant = false;
 			}
+			if (!turn.results.includes(result)) plan.previous.register(result, grant);
 			if (grant instanceof AbortSignal && !grant.aborted) {
 				if (!saved) plan.grants.push({ result, grant });
 				observations[position] = result;
@@ -349,7 +353,15 @@ async function selectReads(
 			if (!observations.length) return unconfirmed(plan);
 		}
 		try {
+			if (!(await plan.previous.current())) {
+				active.throwIfAborted();
+				return unconfirmed(plan);
+			}
 			const text = await options.answer(structuredClone(observations), active);
+			if (!(await plan.previous.current())) {
+				active.throwIfAborted();
+				return unconfirmed(plan);
+			}
 			for (const file of files)
 				if (!(await plan.verify(structuredClone(file))))
 					return unconfirmed(plan);
@@ -365,6 +377,7 @@ async function selectReads(
 			if (!active.aborted) throw error;
 		}
 		signal.throwIfAborted();
+		plan.previous.retry();
 		calls = pending();
 	}
 	return reply?.kind === "calls"
@@ -465,14 +478,10 @@ async function selectedModel(
 	turn: Turn,
 	originalTools: readonly Tool[],
 	model: Model,
-	choose: Choose,
+	options: Selection | undefined,
 	signal: AbortSignal,
 	plan: Plan,
 ): Promise<Model> {
-	const { input, instructions, tools, runId } = turn;
-	const options = choose(
-		structuredClone({ input, instructions, tools, runId }),
-	);
 	if (options?.kind !== "reads") plan.group = [];
 	if (!options) return model;
 	const prepared =
@@ -507,22 +516,38 @@ async function selectedModel(
 		while (!next || next.kind === "continue") {
 			const current = next;
 			const active = current ? AbortSignal.any([step, current.access]) : step;
-			const { view, messages } = modelInput(
-				turn,
-				request,
-				context,
-				plan.group,
-				current?.observations ?? [],
-				current?.advice,
-			);
 			try {
 				active.throwIfAborted();
+				const observations = current?.observations ?? [];
+				const valid = await plan.previous.observe(
+					observations,
+					context?.history,
+				);
+				active.throwIfAborted();
+				if (!valid) {
+					yield unconfirmed(plan);
+					return;
+				}
+				const { view, messages } = modelInput(
+					turn,
+					request,
+					context,
+					plan.group,
+					observations,
+					current?.advice,
+				);
 				for await (const reply of model(view, active, messages)) {
 					active.throwIfAborted();
+					if (!(await plan.previous.current())) {
+						active.throwIfAborted();
+						yield unconfirmed(plan);
+						return;
+					}
 					if (reply.truncated || reply.kind === "progress") {
 						yield reply;
 						continue;
 					}
+					if (reply.kind === "calls") plan.previous.requested();
 					next = await selectReads(turn, reply, options, signal, plan);
 					break;
 				}
@@ -530,8 +555,10 @@ async function selectedModel(
 				if (!active.aborted) throw error;
 			}
 			step.throwIfAborted();
-			if (current?.access.aborted && next === current)
+			if (current?.access.aborted && next === current) {
+				plan.previous.retry();
 				next = { kind: "calls", calls: current.retry() };
+			}
 			if (next === current) return;
 		}
 		yield next;
@@ -550,8 +577,28 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			session?.checkpoint,
 		);
 		const retired = supersededReads(turn.results);
+		const verify = adapters.verifyResult.bind(adapters);
+		const { input, instructions, tools, runId } = turn;
+		const options = choose(
+			structuredClone({ input, instructions, tools, runId }),
+		);
 		const plan: Plan = {
-			verify: adapters.verifyResult.bind(adapters),
+			verify,
+			previous: trackSelections(
+				session,
+				verify,
+				signal,
+				adapters.store,
+				async (result, tool) => {
+					if (
+						options?.kind !== "reads" ||
+						!tools.some((entry) => isDeepStrictEqual(entry, tool)) ||
+						!options.reads.some((entry) => isDeepStrictEqual(entry, tool))
+					)
+						return false;
+					return options.current(result, signal);
+				},
+			),
 			group: group.filter((call) => {
 				const latest = turn.results.findLast((result) =>
 					sameRequest(result.call, call),
@@ -566,10 +613,14 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			turn,
 			original.tools,
 			model,
-			choose,
+			options,
 			signal,
 			plan,
 		);
+		if (!engine && session?.checkHistory && !(await session.checkHistory())) {
+			yield { kind: "candidate", text: unavailableFile };
+			return;
+		}
 		for (;;) {
 			let saved: Json | undefined;
 			const inner: EngineSession = {
@@ -632,6 +683,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			}
 			signal.throwIfAborted();
 			if (!plan.access?.aborted || !plan.retry) return;
+			plan.previous.retry();
 			plan.recheck = plan.retry();
 			plan.access = undefined;
 		}

@@ -12,6 +12,8 @@ import {
 	afterEdits,
 	currentReads,
 	historyReads,
+	observedReads,
+	type Replay,
 	readHistory,
 	restoredReads,
 	saveReads,
@@ -71,6 +73,7 @@ export type RunState = Turn &
 			callId: string;
 			digest: string;
 			position: number;
+			external?: true;
 		}[];
 		deliveries?: DeliveryCheck[];
 		checkpoint?: Json;
@@ -280,6 +283,7 @@ function checkState(state: RunState, id: string) {
 						identifier(key.runId) &&
 						identifier(key.callId) &&
 						typeof key.digest === "string" &&
+						(key.external === undefined || key.external === true) &&
 						/^[0-9a-f]{64}$/.test(key.digest) &&
 						Number.isSafeInteger(key.position) &&
 						key.position >= 0 &&
@@ -717,19 +721,16 @@ export function createHarness({
 			}
 			if (visible) session.originalTools = copy(turn.tools);
 			const retired = supersededReads(state.results);
-			let { dependencies, carried } = restoredReads(
-				state.fileDependencies ?? [],
-				undefined,
-				results,
-				retired,
-			);
+			let dependencies = [...(state.fileDependencies ?? [])];
+			let carried: (Replay | undefined)[] = dependencies.map(() => undefined);
 			if (dependencies.length)
 				session.checkHistory = async (messages) => {
-					({ dependencies, carried } = restoredReads(
+					({ dependencies, carried } = await restoredReads(
 						dependencies,
 						messages,
 						results,
 						retired,
+						session,
 					));
 					const check = currentReads(
 						[],
@@ -761,6 +762,8 @@ export function createHarness({
 			)) {
 				if (!(await current(state)) || signal.aborted) return;
 				let proposal = copy(output);
+				const observed = observedReads(session);
+				const required = [...carried, ...observed];
 				if (proposal.kind !== "candidate") {
 					const currentHistory = currentReads(
 						results.filter((result) => !retired.has(result)),
@@ -768,7 +771,7 @@ export function createHarness({
 						signal,
 						true,
 						history,
-						carried,
+						required,
 					);
 					if (currentHistory && !(await currentHistory()))
 						proposal = { kind: "candidate", text: unavailableFile };
@@ -815,7 +818,7 @@ export function createHarness({
 						signal,
 						true,
 						history,
-						carried,
+						required,
 					);
 					if (policy) {
 						const answer = await reconcile(
@@ -841,6 +844,7 @@ export function createHarness({
 				const [next, update] = finish(state, proposal);
 				if (next.status === "waiting") {
 					saveReads(dependencies, results.length, history);
+					saveReads(dependencies, results.length, { reads: observed });
 					if (dependencies.length) next.fileDependencies = dependencies;
 					else delete next.fileDependencies;
 				}

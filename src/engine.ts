@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
-import { copyContext, unavailableFile } from "./file-evidence.ts";
+import {
+	copyContext,
+	inheritHistory,
+	unavailableFile,
+} from "./file-evidence.ts";
 import {
 	appendResults,
 	begin,
@@ -110,7 +114,10 @@ function request(
 		...budget,
 		messages,
 		...(context?.history && {
-			history: visibleMessages(context.history, turn.tools),
+			history: inheritHistory(
+				context.history,
+				visibleMessages(context.history, turn.tools),
+			),
 		}),
 		...(context?.temporary && { temporary: context.temporary }),
 		purpose: compact ? "compaction" : "conversation",
@@ -279,6 +286,7 @@ export function createEngine({
 				};
 			}
 			if (context) await refresh();
+			else if (session.checkHistory) valid = await session.checkHistory();
 			for (let pass = 0; valid && pass < 2; pass++) {
 				const plan = planSummary(
 					history,

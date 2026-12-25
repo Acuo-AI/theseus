@@ -714,6 +714,10 @@ For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requ
 
 Keep `fileDependencies` when saving a run. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
 
+This also applies when `selectTools` supplies the route through `previous` after a summary replaced the original exchange. Reusing the count to find a platform still requires the original route and the booking records. A refreshed route needs a fresh count. An observation offered in `previous` only affects later calls once the model sees it.
+
+If your host supplies observations without a conversation history, keep the original runs in the store and check access to each source in `current`. Pass the earlier observations again when resuming work that uses them. Theseus saves references to the results and checks them against the original records when the work continues.
+
 The same check applies when the route and count come from successive tool calls in one request. On a follow-up, Theseus checks the earlier files before sharing a later call’s arguments, description or result. A shorter transcript can omit the route without losing that check. Reads requested together can still be shared independently.
 
 With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
