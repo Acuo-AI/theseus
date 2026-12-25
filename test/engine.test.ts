@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { createDshEngine } from "../src/dsh.ts";
+import { createEngine } from "../src/engine.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -63,7 +63,7 @@ const continuation =
 const summary =
 	"Read results verified. Preserve completed writes and continue the assignment.";
 
-function harness(model: Model, engine: Engine = createDshEngine(budget)) {
+function harness(model: Model, engine: Engine = createEngine(budget)) {
 	let saved: RunState | undefined;
 	const authorized: ToolResult[] = [];
 	const observed: Event[] = [];
@@ -195,7 +195,7 @@ test("real compaction requests four summaries without losing the five verified r
 		if (n === 5)
 			yield { kind: "candidate", text: "Completed after compaction." };
 		else yield { kind: "calls", calls: [read(n ? `next-${n - 1}` : "read-1")] };
-	}, createDshEngine(small));
+	}, createEngine(small));
 	await h.send(start);
 	for (let i = 0; i < 5; i++)
 		await h.submit([
@@ -287,6 +287,73 @@ test("corrupt checkpoints cannot authorize a resume or consume a receipt", async
 		"cancelled",
 	);
 });
+
+for (const [format, tag] of [
+	["historical", "dsh"],
+	["current", "theseus"],
+]) {
+	test(`a ${format} checkpoint must match the run, calls and receipts before resuming`, async () => {
+		let requests = 0;
+		const calls = [write, read("check"), read("next")];
+		const h = harness(async function* (turn) {
+			requests++;
+			yield { kind: "calls", calls: [calls[turn.results.length]] };
+		});
+		await h.send(start);
+		await h.submit([{ kind: "effect", receipt: { line: 1 } }]);
+		await h.send({ ...run, kind: "suspend", revision: 4 });
+		const resume = { ...run, kind: "resume", revision: 5 } as const;
+		const checkpoint = h.state().checkpoint;
+		assert.ok(
+			checkpoint &&
+				typeof checkpoint === "object" &&
+				!Array.isArray(checkpoint),
+		);
+		assert.equal(checkpoint.engine, "theseus");
+		assert.equal(checkpoint.version, 1);
+		const original = { ...checkpoint, engine: tag };
+		const before = structuredClone(original);
+		const count = h.observed.length;
+		for (const [field, value] of Object.entries({
+			runId: "other",
+			engine: "other",
+			version: 2,
+			resultKinds: ["value"],
+		})) {
+			h.state().checkpoint = { ...original, [field]: value };
+			await assert.rejects(
+				h.send(resume),
+				/Invalid engine checkpoint|Mismatched saved result/,
+			);
+		}
+		h.state().checkpoint = original;
+		h.state().pending = [read("other")];
+		await assert.rejects(h.send(resume), /Mismatched saved call/);
+		h.state().pending = [calls[1]];
+		const saved = h.state().results[0];
+		h.state().results[0] = {
+			...saved,
+			outcome: { kind: "effect", receipt: { line: 2 } },
+		};
+		await assert.rejects(h.send(resume), /Mismatched saved result/);
+		h.state().results[0] = saved;
+		assert.equal(h.state().revision, 5);
+		assert.equal(h.observed.length, count);
+		assert.equal(requests, 2);
+		assert.equal((await h.send(resume))?.kind, "resumed");
+		assert.deepEqual(h.state().checkpoint, before);
+		assert.deepEqual(h.state().pending, [calls[1]]);
+		await h.submit([{ kind: "value", value: "Checked" }]);
+		assert.deepEqual(original, before);
+		const next = h.state().checkpoint;
+		assert.ok(next && typeof next === "object" && !Array.isArray(next));
+		assert.equal(next.engine, "theseus");
+		assert.equal(next.sessionId, checkpoint.sessionId);
+		assert.deepEqual(h.state().results, h.authorized);
+		assert.deepEqual(h.state().pending, [calls[2]]);
+		assert.equal(requests, 3);
+	});
+}
 
 test("a verified result survives interruption before the next engine turn", async () => {
 	let requests = 0;
@@ -546,7 +613,7 @@ test("an unusable summary leaves both results in context for a fresh conversatio
 			);
 			assert.ok(!context.messages.some((m) => m.content.includes("partial")));
 			yield { kind: "candidate", text: "Read both." };
-		}, createDshEngine(small));
+		}, createEngine(small));
 		await h.send(start);
 		for (let i = 0; i < 2; i++)
 			await h.submit([
@@ -731,4 +798,138 @@ test("a second value under the same JSON key cannot enter model history", async 
 	await h.submit([{ kind: "value", value: "Saved" }]);
 	assert.equal(h.state().candidate, "Checked.");
 	assert.equal(requests, 3);
+});
+
+test("closing progress cancels the model before its cleanup and never requests the next reply", async () => {
+	let cleanup = false;
+	let advanced = false;
+	const h = harness(async function* (_, signal) {
+		try {
+			yield { kind: "progress", text: "Checking" };
+			advanced = true;
+			yield { kind: "calls", calls: [write] };
+		} finally {
+			cleanup = signal.aborted;
+		}
+	});
+	const events = h.connect().run(start);
+	await events.next();
+	assert.equal((await events.next()).value?.kind, "progress");
+	await events.return();
+	assert.ok(cleanup);
+	assert.ok(!advanced);
+	assert.deepEqual(h.state().pending, []);
+});
+
+test("Stop during a summary keeps verified evidence and prevents the next request", async () => {
+	const entered = Promise.withResolvers<AbortSignal>();
+	const release = Promise.withResolvers<void>();
+	let requests = 0;
+	const h = harness(async function* (_, signal, context) {
+		if (context?.purpose === "compaction") {
+			entered.resolve(signal);
+			await release.promise;
+			yield { kind: "candidate", text: summary };
+		} else yield { kind: "calls", calls: [read(String(++requests))] };
+	}, createEngine(small));
+	await h.send(start);
+	const outcome = {
+		kind: "value",
+		value: "verified evidence ".repeat(600),
+	} as const;
+	await h.submit([outcome]);
+	const connection = h.connect();
+	const state = h.state();
+	const result = { runId: run.runId, call: state.pending[0], outcome };
+	h.authorized.push(result);
+	const work = connection.run({
+		...run,
+		kind: "results",
+		revision: state.revision,
+		results: [result],
+	});
+	assert.equal((await work.next()).value?.kind, "accepted");
+	const late = work.next();
+	const signal = await entered.promise;
+	const stop = connection.run({
+		...run,
+		kind: "cancel",
+		revision: h.state().revision,
+	});
+	for await (const event of stop) assert.equal(event.kind, "cancelled");
+	assert.ok(signal.aborted);
+	release.resolve();
+	assert.ok((await late).done);
+	assert.equal(requests, 2);
+	assert.deepEqual(h.state().results, h.authorized);
+	assert.deepEqual(h.state().pending, []);
+	assert.equal(h.state().candidate, undefined);
+});
+
+test("a saved summary cannot move a tool reply outside its batch", async () => {
+	let requests = 0;
+	const h = harness(async function* (_, __, context) {
+		if (context?.purpose === "compaction")
+			yield { kind: "candidate", text: summary };
+		else yield { kind: "calls", calls: [read(String(++requests))] };
+	}, createEngine(small));
+	await h.send(start);
+	for (let i = 0; i < 2; i++)
+		await h.submit([
+			{ kind: "value", value: "verified evidence ".repeat(600) },
+		]);
+	await h.send({ ...run, kind: "suspend", revision: h.state().revision });
+	const saved = h.state().checkpoint as {
+		events: {
+			seq: number;
+			type: string;
+			surfaceOp?: { op: string; endSeq: number };
+			sourceEventSeqs: number[];
+		}[];
+	};
+	const changed = saved.events.find(
+		(event) => event.surfaceOp?.op === "replace",
+	);
+	assert.ok(changed?.surfaceOp);
+	const assistant = saved.events.findLast(
+		(e) => e.seq < changed.seq && e.type === "assistant/message",
+	);
+	assert.ok(assistant);
+	changed.surfaceOp.endSeq = assistant.seq;
+	changed.sourceEventSeqs.push(assistant.seq);
+	await assert.rejects(
+		h.send({ ...run, kind: "resume", revision: h.state().revision }),
+		/Invalid summary replacement/,
+	);
+	assert.equal(requests, 3);
+	assert.deepEqual(h.state().results, h.authorized);
+	assert.equal(h.state().status, "suspended");
+});
+
+test("a failed model cannot expose private errors or deliver a terminal reply after cleanup fails", async () => {
+	const h = harness(async function* () {
+		try {
+			yield { kind: "calls", calls: [write] };
+		} finally {
+			await Promise.reject(new Error("private model details"));
+		}
+	});
+	await assert.rejects(h.send(start), { message: "Model turn failed" });
+	assert.equal(h.state().checkpoint, undefined);
+	assert.deepEqual(h.state().pending, []);
+});
+
+test("cloning model output cannot turn non-JSON arguments into valid calls", async () => {
+	class Input {
+		path = "fixture.txt";
+		content = "2";
+	}
+	for (const value of [new Input(), Object.create(null)]) {
+		const h = harness(async function* () {
+			yield { kind: "calls", calls: [{ ...write, arguments: value }] };
+		});
+		await assert.rejects(h.send(start), /Model turn failed/);
+		assert.deepEqual(h.state().pending, []);
+		assert.equal(h.state().checkpoint, undefined);
+	}
 });

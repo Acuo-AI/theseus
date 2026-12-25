@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { background, fitHistory, size, tokens } from "../src/budget.ts";
 import { compactAction, compactConversation } from "../src/compaction.ts";
-import { createDshEngine } from "../src/dsh.ts";
+import { createEngine } from "../src/engine.ts";
 import { runHost } from "../src/host.ts";
 import {
 	createHarness,
@@ -70,7 +70,7 @@ function fixture(t: TestContext) {
 function source(model: Model) {
 	const harness = createHarness({
 		model,
-		engine: createDshEngine(budget),
+		engine: createEngine(budget),
 		store: {
 			load: () => undefined,
 			commit: () => {
@@ -397,7 +397,7 @@ for (const automatic of [false, true]) {
 			return true;
 		};
 		function host({ store, journal }: typeof session) {
-			const engine = createDshEngine(budget);
+			const engine = createEngine(budget);
 			const harness = createHarness({
 				store,
 				engine,

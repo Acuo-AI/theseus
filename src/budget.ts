@@ -1,7 +1,3 @@
-import {
-	estimateContent,
-	ROLE_OVERHEAD,
-} from "@deepseek-ai/dsh-token-meter/estimate";
 import type { ModelMessage } from "./index.js";
 
 type SummarySource = {
@@ -14,8 +10,14 @@ export const background = "Earlier context only. Verify actions separately.\n";
 const instruction =
 	"Summarize facts, targets, decisions, corrections, denials and open tasks. No tools.";
 
+export const framing = 4;
+
+export function density(text: string) {
+	return Math.ceil(text.length / 4);
+}
+
 export function tokens(text: string) {
-	return ROLE_OVERHEAD + estimateContent([{ type: "text", text }]);
+	return framing * 2 + density(text);
 }
 
 export function size(messages: ModelMessage[]) {
@@ -23,7 +25,21 @@ export function size(messages: ModelMessage[]) {
 }
 
 export function structure(value: unknown) {
-	return estimateContent([{ type: "text", text: JSON.stringify(value) }]);
+	return framing + density(JSON.stringify(value));
+}
+
+export function pressure(
+	contextTokens: number,
+	outputTokens: number,
+	reserved = outputTokens,
+) {
+	const available = contextTokens - outputTokens;
+	return Math.floor(
+		Math.min(
+			contextTokens * 0.8,
+			contextTokens - reserved - Math.min(65536, Math.floor(available / 4)),
+		),
+	);
 }
 
 export async function summarize(

@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { loadHost, runHost } from "@acuo/theseus/host";
 import { createHost } from "./orders.mjs";
 
@@ -497,7 +497,7 @@ for (const factory of [createHost, open]) {
 
 for (const engine of [
 	undefined,
-	createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+	createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 ]) {
 	const host = createHost({
 		approve: permit,

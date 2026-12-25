@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { createDispatcher } from "@acuo/theseus/tools";
 
 const range = "Is the range light available?";
@@ -258,9 +258,9 @@ async function replay(engine, send, options) {
 	};
 }
 
-async function compare(send, label, dsh) {
-	const engine = dsh
-		? createDshEngine({ contextTokens: 8192, outputTokens: 1024 })
+async function compare(send, label, withEngine) {
+	const engine = withEngine
+		? createEngine({ contextTokens: 8192, outputTokens: 1024 })
 		: undefined;
 	const run = (overrides = {}) =>
 		replay(engine, send(), {
@@ -311,7 +311,7 @@ async function compare(send, label, dsh) {
 	assert.deepEqual(fixed.purposes, ["select", "answer", "correction"]);
 	assert.deepEqual(fixed.reads, ["range"]);
 	assert.equal(fixed.after, 2);
-	if (dsh) {
+	if (withEngine) {
 		const compact = await run({ input: kitchen, partial: true, large: true });
 		assert.equal(compact.answer, "Mixed.");
 		assert.deepEqual(compact.purposes, [
@@ -334,7 +334,7 @@ async function compare(send, label, dsh) {
 	}
 	console.log(
 		label,
-		dsh ? "DSH" : "direct",
+		withEngine ? "Theseus" : "direct",
 		"range and kitchen correct",
 		normal.purposes.join(", "),
 		normal.reads.length,
@@ -356,8 +356,8 @@ if (process.argv[2] === "serve") {
 } else {
 	const service = fork(import.meta.filename, ["serve"]);
 	try {
-		for (const dsh of [false, true]) {
-			await compare(endpoint, "local", dsh);
+		for (const withEngine of [false, true]) {
+			await compare(endpoint, "local", withEngine);
 			await compare(
 				() => {
 					let reset = true;
@@ -369,7 +369,7 @@ if (process.argv[2] === "serve") {
 					};
 				},
 				"remote",
-				dsh,
+				withEngine,
 			);
 		}
 	} finally {

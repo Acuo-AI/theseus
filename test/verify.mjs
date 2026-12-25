@@ -15,7 +15,12 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { checkHistory, rollback } from "./preview-history.mjs";
+import {
+	checkHistory,
+	replay,
+	rollback,
+	typecheck,
+} from "./preview-history.mjs";
 
 const npm = process.env.npm_execpath;
 assert.ok(npm, "Run npm run verify with both expected SHA-512 values");
@@ -25,7 +30,7 @@ const { original, upgrade, bin, dependencies, devDependencies } =
 assert.deepEqual(bin, { theseus: ".build/cli.js" });
 const name = "@acuo/theseus";
 const installed = `node_modules/${name}`;
-const [expected, expectedUpgrade, previous] = process.argv.slice(2);
+const [expected, expectedUpgrade, previous, second] = process.argv.slice(2);
 assert.equal(
 	original.integrity,
 	expected,
@@ -51,7 +56,7 @@ function checkArchive(record) {
 	);
 }
 assert.match(upgrade.version, /-test-upgrade$/);
-checkHistory(previous, original);
+checkHistory(previous, original, second);
 checkArchive(original);
 checkArchive(upgrade);
 
@@ -73,6 +78,8 @@ function checkPin(record) {
 	assert.deepEqual(lock.packages[""].dependencies, manifest.dependencies);
 	assert.deepEqual(manifest.devDependencies, devDependencies);
 	assert.deepEqual(lock.packages[""].devDependencies, devDependencies);
+	for (const path of Object.keys(lock.packages))
+		assert.doesNotMatch(path, /node_modules\/@deepseek-ai\//);
 	const entry = lock.packages[installed];
 	assert.equal(entry.resolved, pin);
 	assert.equal(entry.version, record.version);
@@ -201,6 +208,7 @@ function install(record, step) {
 		...(step === "original" ? [] : ["--offline"]),
 	);
 	checkPin(record);
+	assert.ok(!existsSync("node_modules/@deepseek-ai"));
 	const manifest = read(join(installed, "package.json"));
 	assert.equal(manifest.name, name);
 	assert.equal(manifest.version, record.version);
@@ -273,20 +281,8 @@ const npmVersion = execFileSync(process.execPath, [npm, "--version"], {
 }).trim();
 console.log(process.platform, process.arch, process.version, npmVersion);
 install(original, "original");
-run(
-	"node_modules/typescript/bin/tsc",
-	"--ignoreConfig",
-	"--noEmit",
-	"--strict",
-	"--types",
-	"node",
-	"--target",
-	"ES2024",
-	"--module",
-	"NodeNext",
-	"consumer.mts",
-);
-for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
+run(...typecheck);
+for (const script of ["calculator.mjs", "dispatch.mjs", "engine.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
 run("assignments.mjs");
@@ -296,7 +292,12 @@ run("preview-orders.mjs", output);
 run("pipeline.mjs");
 run("permissions-client.mjs");
 run("process-client.mjs");
-for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
+for (const script of [
+	"host.mjs",
+	"engine-comparison.mjs",
+	"placement.mjs",
+	"restart.mjs",
+])
 	run(script);
 run("terminal.mjs");
 run("first-launch.mjs");
@@ -328,7 +329,9 @@ try {
 	rmSync(files, { recursive: true, force: true });
 }
 
-const history = previous ? rollback(previous, original) : null;
+const native = replay(process.cwd(), "native");
+checks.add("engine-parity.mjs");
+const history = previous ? rollback(previous, original, second, native) : null;
 if (!history)
 	console.log(
 		"Pass the saved first preview folder after the two digests to check rollback.",

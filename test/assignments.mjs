@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { protocolVersion as version } from "@acuo/theseus";
 import { createAssignment } from "@acuo/theseus/assignments";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { selectTools } from "@acuo/theseus/selection";
 import { load, save } from "./recovery-host.mjs";
 
@@ -27,7 +27,8 @@ const fact = {
 };
 const draft = "The beginners' guide";
 const answer = "The experienced hikers' guide";
-const dsh = () => createDshEngine({ contextTokens: 8192, outputTokens: 1024 });
+const makeEngine = () =>
+	createEngine({ contextTokens: 8192, outputTokens: 1024 });
 const position = ({ runId, revision }) => ({ version, runId, revision });
 const send = async (owner, command) =>
 	(await Array.fromAsync(owner.run(command))).at(-1);
@@ -254,7 +255,12 @@ async function race(first, engine) {
 	assert.equal(retry.text, answer);
 	assert.equal(current().candidate, answer);
 	assert.deepEqual(requests, [guide.runId, guide.runId, "replacement"]);
-	console.log(first, "first,", engine ? "DSH" : "direct", "one current answer");
+	console.log(
+		first,
+		"first,",
+		engine ? "Theseus" : "direct",
+		"one current answer",
+	);
 }
 
 async function independent(cancel) {
@@ -369,7 +375,7 @@ async function notebookRace(stage) {
 	const options = {
 		assignmentId: "book",
 		store,
-		engine: dsh(),
+		engine: makeEngine(),
 		verifyResult: (r) => receipts.some((item) => isDeepStrictEqual(item, r)),
 		applies: () => true,
 		recovery: {
@@ -558,7 +564,7 @@ async function waitingRetry() {
 	const options = {
 		assignmentId: "book",
 		store,
-		engine: dsh(),
+		engine: makeEngine(),
 		applies: () => true,
 		verifyResult: (r) => receipts.some((item) => isDeepStrictEqual(item, r)),
 		recovery: {
@@ -796,7 +802,7 @@ async function correctedNotebook(
 	const options = {
 		assignmentId: "book",
 		store,
-		engine: dsh(),
+		engine: makeEngine(),
 		applies: () => true,
 		verifyResult(result) {
 			if (host.failIris && result.call.id === lines[0].id) {
@@ -1141,7 +1147,7 @@ async function correctionSave(
 	const owner = createAssignment({
 		assignmentId: "book",
 		store,
-		engine: dsh(),
+		engine: makeEngine(),
 		applies: () => same,
 		verifyResult: (result) =>
 			receipts.some((r) => isDeepStrictEqual(r, result)) ||
@@ -2196,7 +2202,7 @@ async function expiredGuide(journaled, direct, stage) {
 			else yield { kind: "candidate", text: used ? "7 km" : "Length unknown" };
 		},
 	};
-	if (!direct) options.engine = dsh();
+	if (!direct) options.engine = makeEngine();
 	const owner = createAssignment(options);
 	let original = await send(owner, guide);
 	if (journaled) await owner.dispatcher.dispatch(original);
@@ -2854,7 +2860,7 @@ if (!process.argv[2]) {
 	for (const kind of ["suspend", "cancel"])
 		for (const outcome of ["saved", "lost", "rejected", "failed"]) {
 			await pendingStop(kind, outcome);
-			await pendingStop(kind, outcome, dsh());
+			await pendingStop(kind, outcome, makeEngine());
 		}
 	for (const split of [false, true])
 		for (const stage of [
@@ -2876,7 +2882,7 @@ if (!process.argv[2]) {
 	for (const stage of ["current", "answer", "correction"])
 		for (const cancel of [false, true]) {
 			await stopSelection(stage, cancel);
-			await stopSelection(stage, cancel, dsh());
+			await stopSelection(stage, cancel, makeEngine());
 		}
 	for (const split of [false, true]) {
 		for (const direct of [false, true])
@@ -3034,7 +3040,7 @@ if (!process.argv[2]) {
 		await localSupersession(stage);
 	for (const first of ["original", "replacement"]) {
 		await race(first);
-		await race(first, dsh());
+		await race(first, makeEngine());
 	}
 	await independent(false);
 	await independent(true);
@@ -3066,7 +3072,7 @@ async function restart(stage) {
 	const owner = createAssignment({
 		assignmentId: "hike",
 		store,
-		engine: dsh(),
+		engine: makeEngine(),
 		applies: () => true,
 		verifyResult: (r) => isDeepStrictEqual(r, fact),
 		async *model(turn) {
