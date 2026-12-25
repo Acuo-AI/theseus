@@ -308,6 +308,129 @@ async function history(base, source) {
 	}
 }
 
+async function answerChecks(base, mode, stage, revoke) {
+	const file = join(base, "schedule", "departure.txt");
+	writeFileSync(file, "08:45");
+	const id = [mode, stage, revoke].join("-");
+	let allowed = true;
+	const reader = open(base, id, () => (allowed ? "allowed" : "denied"));
+	const args = fetch({ path: "departure.txt" }, { kind: "range", from: 1 });
+	const call = { id: "time", name: "read_file", arguments: args };
+	let saved;
+	const store = {
+		load: () => saved,
+		commit(next, previous) {
+			assert.equal(previous, saved?.revision ?? 0);
+			saved = structuredClone(next);
+			return true;
+		},
+	};
+	const dispatcher = createDispatcher({ ...reader, store });
+	const reads = dispatcher.discover();
+	const prior =
+		mode === "reuse" &&
+		(
+			await ask(
+				reader,
+				`prior-${id}`,
+				(results) => (results.length ? undefined : args),
+				() => "Ready.",
+			)
+		).results[0];
+	const expected =
+		stage === "corrected" ? "It leaves at 08:45." : "Departure is 08:45.";
+	let changed = false;
+	function change() {
+		changed = true;
+		if (revoke) allowed = false;
+		else writeFileSync(file, "12:00");
+	}
+	let corrections = 0;
+	const draft =
+		stage === "supported" || stage === "claims" ? expected : "Unknown.";
+	const adapters = {
+		store,
+		engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+		verifyResult: reader.verifyResult,
+		model: reader.model(async function* (turn) {
+			if (!turn.results.length) yield { kind: "calls", calls: [call] };
+			else {
+				if (stage === "draft" || stage === "before correction") change();
+				yield { kind: "candidate", text: draft };
+			}
+		}),
+		answers: {
+			subjects: () => [
+				{
+					kind: "fact",
+					label: "Departure",
+					sources: [
+						prior
+							? { document: "Verified line", value: value(prior).content }
+							: { callId: call.id, path: ["content"] },
+					],
+				},
+			],
+			claims(text) {
+				if (stage === "claims") change();
+				if (text === expected)
+					return [{ kind: "value", label: "Departure", value: "08:45" }];
+			},
+			...(["correct", "fallback", "corrected", "before correction"].includes(
+				stage,
+			) && {
+				async correct({ evidence }) {
+					corrections++;
+					assert.deepEqual(evidence, [
+						{ kind: "value", label: "Departure", value: "08:45" },
+					]);
+					await Promise.resolve();
+					if (stage !== "corrected") change();
+					if (stage !== "fallback") return expected;
+				},
+			}),
+		},
+	};
+	const harness = createHarness(
+		mode === "plain"
+			? adapters
+			: selectTools(adapters, () => ({
+					kind: "reads",
+					reads,
+					previous: prior ? [{ tool: reads[0], result: prior }] : [],
+					current: (_, signal) => signal,
+					answer: () => draft,
+				})),
+	);
+	const reply = await runHost(
+		{ harness, dispatcher },
+		{
+			kind: "start",
+			runId: id,
+			input: "When is departure?",
+		},
+	);
+	assert.equal(reply.kind, "candidate", id);
+	assert.equal(reply.text, saved.candidate, id);
+	assert.equal(
+		corrections,
+		Number(["correct", "fallback", "corrected"].includes(stage)),
+		id,
+	);
+	if (["supported", "corrected", "verified fallback"].includes(stage)) {
+		assert.equal(reply.text, expected, id);
+	} else {
+		assert.equal(changed, true, id);
+		assert.equal(
+			await reader.verifyResult(prior || saved.results[0]),
+			false,
+			id,
+		);
+		assert.match(reply.text, /couldn’t verify/, id);
+		assert.doesNotMatch(reply.text, /08:45|12:00/, id);
+	}
+}
+
 async function receive(base) {
 	const source = JSON.parse(readFileSync(join(base, "source.json"), "utf8"));
 	assert.deepEqual(Object.keys(source).sort(), ["path", "reference"]);
@@ -364,6 +487,19 @@ async function run(base) {
 	);
 	assert.equal(expected.length, 1);
 	await compare(base, expected);
+	for (const mode of ["plain", "selected", "reuse"]) {
+		for (const stage of [
+			"draft",
+			"before correction",
+			"correct",
+			"fallback",
+			"claims",
+		])
+			for (const revoke of [true, false])
+				await answerChecks(base, mode, stage, revoke);
+		for (const stage of ["supported", "corrected", "verified fallback"])
+			await answerChecks(base, mode, stage, false);
+	}
 	const matches = await find(base, "Moss");
 	assert.equal(matches.text, "Which booking number?");
 	assert.deepEqual(

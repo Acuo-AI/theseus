@@ -30,10 +30,13 @@ import { resultFor } from "../src/output.ts";
 import { validateBatch } from "../src/validation.ts";
 import {
 	createHarness,
+	type Adapters,
 	type RunState,
 	type ToolCall,
 	type ToolResult,
 } from "../src/index.ts";
+import { createEngine } from "../src/engine.ts";
+import { openSession } from "../src/sessions.ts";
 import { runHost } from "../src/host.ts";
 import { createFileReader, selectTools } from "../src/selection.ts";
 import { fileEvidenceModel } from "../src/file-evidence.ts";
@@ -2337,5 +2340,212 @@ test("revocation during selection or the host answer leaves no stale claim", asy
 		assert.ok(reply.kind === "candidate");
 		assert.match(reply.text, /couldn’t verify/);
 		assert.equal(answers, during === "draft" ? 0 : 1);
+	}
+});
+
+test("an edit proves the earlier selection was replaced only for that recorded operation", async (t) => {
+	const f = fixture(t);
+	const open = f.open();
+	const path = name;
+	const read = await open.call(
+		f.request("read_file", {
+			path,
+			select: { kind: "range", from: 1 },
+		}),
+	);
+	assert.ok(read && read.outcome.kind === "value");
+	const edit = await open.call(f.request("edit_file", change));
+	assert.ok(edit && edit.outcome.kind === "effect");
+	const check = (result: ToolResult, call: ToolCall) =>
+		f.open().verifyResult(result, { followingEdits: [call] });
+	assert.equal(await check(read, edit.call), true);
+	assert.equal(await open.verifyResult(read), false);
+	assert.equal(await open.read(read, signal), undefined);
+	assert.equal(await check(read, { ...edit.call, id: "other" }), false);
+	assert.equal(
+		await check(read, {
+			...edit.call,
+			arguments: { ...edit.call.arguments, newText: "11:00" },
+		}),
+		false,
+	);
+	assert.equal(
+		await check(
+			{
+				...read,
+				outcome: { kind: "value", value: "made up" },
+			},
+			edit.call,
+		),
+		false,
+	);
+	assert.equal(await check({ ...read, runId: "elsewhere" }, edit.call), false);
+	const other = "other.txt";
+	writeFileSync(join(f.project, other), checklist);
+	const different = await open.call(
+		f.request("edit_file", { ...change, path: other }),
+	);
+	assert.ok(different && different.outcome.kind === "effect");
+	assert.equal(await check(read, different.call), false);
+	const fresh = await open.call(
+		f.request("read_file", { path, select: { kind: "full" } }),
+	);
+	assert.ok(fresh && fresh.outcome.kind === "value");
+	writeFileSync(f.file, "changed separately");
+	assert.equal(await check(fresh, edit.call), false);
+	f.settings.change("read_file", f.settings.read("read_file"), {
+		mode: "revoke",
+	});
+	assert.equal(await check(read, edit.call), false);
+});
+
+test("selected reads retire across a batch, a later approval and a restarted journal", async (t) => {
+	for (const selected of [false, true]) {
+		for (const mode of ["batch", "separate", "journal"]) {
+			const f = fixture(t);
+			const { call: read } = f.request("read_file", {
+				path: name,
+				select: { kind: "range", from: 1 },
+			});
+			const { call: edit } = f.request("edit_file", change);
+			const { call: later } = f.request("create_file", {
+				path: "notice.txt",
+				content: "Ready.",
+			});
+			const { call: fresh } = f.request("read_file", read.arguments);
+			let resumed = false;
+			let edits = 0;
+			let corrections = 0;
+			function host(session: ReturnType<typeof openSession>) {
+				const { store, journal } = session;
+				const access = f.open((request) => {
+					if (request.call.id === edit.id) edits++;
+					if (request.call.id === later.id && !resumed) return;
+					return true;
+				});
+				const dispatcher = createRecoverableDispatcher({
+					...access,
+					store,
+					journal,
+				});
+				const adapters: Adapters = {
+					store,
+					engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+					verifyResult: access.verifyResult,
+					model: fileEvidenceModel(async function* (turn, _, context) {
+						const has = (call: ToolCall) =>
+							turn.results.some((r) => r.call.id === call.id);
+						if (!turn.results.length) {
+							const calls =
+								mode === "batch"
+									? [read, edit]
+									: mode === "journal"
+										? [read, edit, later]
+										: [read];
+							yield { kind: "calls", calls };
+						} else if (!has(edit)) {
+							assert.ok(has(read));
+							yield { kind: "calls", calls: [edit] };
+						} else {
+							assert.equal(has(read), false);
+							assert.doesNotMatch(JSON.stringify(context), /train time 08:45/);
+							if (mode !== "batch" && !has(later))
+								yield { kind: "calls", calls: [later] };
+							else if (!has(fresh)) yield { kind: "calls", calls: [fresh] };
+							else yield { kind: "candidate", text: "Check the record." };
+						}
+					}, access.verifyResult),
+					answers: {
+						subjects: () => [
+							{
+								kind: "fact",
+								label: "Departure",
+								sources: [read, fresh].map(({ id }) => ({
+									callId: id,
+									path: ["content"],
+								})),
+							},
+							{ kind: "action", label: "edit the time", callId: edit.id },
+						],
+						claims: () => undefined,
+						correct({ turn, evidence }) {
+							assert.ok(!turn.results.some((r) => r.call.id === read.id));
+							assert.deepEqual(evidence, [
+								{
+									kind: "value",
+									label: "Departure",
+									value: "train time 09:00\r\n",
+								},
+								{ kind: "completed", label: "edit the time" },
+							]);
+							corrections++;
+							return undefined;
+						},
+					},
+				};
+				const options = selected
+					? selectTools(adapters, () => ({
+							kind: "reads",
+							reads: dispatcher
+								.discover()
+								.filter((tool) => tool.name === "read_file"),
+							current: (_, signal) => signal,
+							answer: () => "Check the record.",
+						}))
+					: adapters;
+				return {
+					harness: createHarness(options),
+					dispatcher,
+					engine: options.engine,
+					store,
+					journal,
+				};
+			}
+			let session = openSession(f.scope);
+			try {
+				let active = host(session);
+				const start = await session.start("Update the time.", active);
+				let reply = await runHost(active, start);
+				if (mode !== "batch") {
+					assert.ok(reply.kind === "pending");
+					assert.equal(reply.report.status, "needs_approval");
+					const stop = await runHost(active, {
+						kind: "suspend",
+						runId: start.runId,
+						revision: reply.event.revision,
+					});
+					assert.equal(stop.kind, "suspended");
+					const { id } = session;
+					session.close();
+					session = openSession({ ...f.scope, id });
+					resumed = true;
+					active = host(session);
+					reply = await runHost(active, await session.resume(active));
+				}
+				assert.ok(reply.kind === "candidate", JSON.stringify(reply));
+				assert.match(reply.text, /09:00/);
+				assert.match(reply.text, /edit the time succeeded/);
+				assert.doesNotMatch(reply.text, /08:45/);
+				assert.equal(corrections, 1);
+				assert.equal(edits, 1);
+				assert.equal(
+					readFileSync(f.file, "utf8"),
+					checklist.replace("08:45", "09:00"),
+				);
+				const saved = await session.current(active);
+				assert.ok(saved);
+				assert.equal(saved.status, "answered");
+				assert.deepEqual(
+					saved.results.map(({ outcome }) => outcome.kind),
+					mode === "batch"
+						? ["value", "effect", "value"]
+						: ["value", "effect", "effect", "value"],
+				);
+				assert.equal(await f.open().verifyResult(saved.results[0]), false);
+				assert.equal(await f.open().verifyResult(saved.results[1]), true);
+			} finally {
+				session.close();
+			}
+		}
 	}
 });

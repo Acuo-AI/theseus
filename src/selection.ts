@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { fileEvidenceModel } from "./file-evidence.ts";
+import { fileEvidenceModel, supersededReads } from "./file-evidence.ts";
 import { fileTitle, fileTools } from "./files.ts";
 import { createToolPolicy, type ApproveTool } from "./permissions.ts";
 import { createToolSettings } from "./tool-settings.ts";
@@ -81,6 +81,7 @@ type Reads = Extract<Selection, { kind: "reads" }>;
 type Decision = Exclude<ModelReply, { kind: "progress" }>;
 type Plan = {
 	verify: Adapters["verifyResult"];
+	evidence?: ToolResult[];
 	group: ToolCall[];
 	replacements: ToolCall[];
 	repeated: ToolCall[];
@@ -266,18 +267,18 @@ async function selectReads(
 			continue;
 		}
 		if (result && result.outcome.kind === "value") {
+			const saved = plan.grants.find((entry) =>
+				isDeepStrictEqual(entry.result, result),
+			);
 			if (tool.name === "read_file" && fileTitle(tool)) {
 				if (!(await plan.verify(structuredClone(result)))) {
-					if (turn.results.includes(result)) return unconfirmed(plan);
+					if (saved || turn.results.includes(result)) return unconfirmed(plan);
 					selected.push({ call });
 					continue;
 				}
 				files.push(result);
 			}
 			plan.replacements.push(call);
-			const saved = plan.grants.find((entry) =>
-				isDeepStrictEqual(entry.result, result),
-			);
 			let grant: AbortSignal | false;
 			try {
 				grant =
@@ -349,6 +350,9 @@ async function selectReads(
 				if (!(await plan.verify(structuredClone(file))))
 					return unconfirmed(plan);
 			if (!active.aborted) {
+				plan.evidence = files.filter(
+					(result) => !turn.results.includes(result),
+				);
 				plan.access = active;
 				plan.retry = pending;
 				return { kind: "candidate", text };
@@ -541,9 +545,15 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			original,
 			session?.checkpoint,
 		);
+		const retired = supersededReads(turn.results);
 		const plan: Plan = {
 			verify: adapters.verifyResult.bind(adapters),
-			group,
+			group: group.filter((call) => {
+				const latest = turn.results.findLast((result) =>
+					sameRequest(result.call, call),
+				);
+				return !latest || !retired.has(latest);
+			}),
 			replacements: [],
 			repeated: [],
 			grants: [],
@@ -608,8 +618,10 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 						});
 					} else if (saved !== undefined) session.save(saved);
 				}
-				if (session && output.kind === "candidate")
+				if (session && output.kind === "candidate") {
 					session.candidateAccess = plan.access;
+					session.candidateEvidence = plan.evidence;
+				}
 				yield output;
 				if (output.kind !== "progress") break;
 			}

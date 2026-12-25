@@ -118,10 +118,11 @@ function fields(value: Json): value is Record<string, Json> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-export function currentFile(target: FileTarget, value: Json) {
+export function currentFile(target: FileTarget, value: Json, retired = false) {
 	if (!fields(value)) return false;
 	const { source, version } = value;
 	if (typeof version !== "string") return false;
+	if (retired) return fields(source) && source.path === target.name;
 	if (
 		source !== undefined &&
 		(!fields(source) ||
@@ -132,16 +133,44 @@ export function currentFile(target: FileTarget, value: Json) {
 	return digest(target.read()) === version;
 }
 
-function afterEdits(turn: Turn, context?: ModelContext) {
+export const unavailableFile =
+	"I couldn’t verify that file. Check access and read it again.";
+
+export function readHistory(
+	{ call, outcome }: ToolResult,
+	later: () => { call: ToolCall; outcome?: ToolResult["outcome"] }[],
+) {
+	if (!selectedFile(call) || outcome.kind !== "value") return;
+	const { value } = outcome;
+	if (!fields(value) || !fields(value.source)) return;
+	const { path } = value.source;
+	if (typeof path !== "string") return;
+	const followingEdits = later().flatMap(({ call: edit, outcome }) => {
+		if (edit.name !== "edit_file") return [];
+		if (outcome)
+			return outcome.kind === "effect" && outcome.receipt.path === path
+				? [edit]
+				: [];
+		return edit.arguments.path === path ||
+			edit.arguments.path === call.arguments.path
+			? [edit]
+			: [];
+	});
+	if (followingEdits.length)
+		return { followingEdits: structuredClone(followingEdits) };
+}
+
+export function supersededReads(results: ToolResult[]) {
 	const edited = new Set<string>();
-	const old = new Set<string>();
-	for (const { call, outcome } of turn.results.toReversed()) {
+	const old = new Set<ToolResult>();
+	for (const result of results.toReversed()) {
+		const { runId, call, outcome } = result;
 		if (
 			call.name === "edit_file" &&
 			outcome.kind === "effect" &&
 			typeof outcome.receipt.path === "string"
 		)
-			edited.add(outcome.receipt.path);
+			edited.add(JSON.stringify([runId, outcome.receipt.path]));
 		if (!edited.size || !selectedFile(call) || outcome.kind !== "value")
 			continue;
 		const { value } = outcome;
@@ -149,21 +178,31 @@ function afterEdits(turn: Turn, context?: ModelContext) {
 			fields(value) &&
 			fields(value.source) &&
 			typeof value.source.path === "string" &&
-			edited.has(value.source.path) &&
-			(!context || context.messages.some((m) => m.callId === call.id))
+			edited.has(JSON.stringify([runId, value.source.path]))
 		)
-			old.add(call.id);
+			old.add(result);
 	}
+	return old;
+}
+
+export function afterEdits(
+	turn: Turn,
+	context?: ModelContext,
+	old = supersededReads(turn.results),
+) {
 	if (!old.size) return { turn, context };
+	const ids = new Set(Array.from(old, (result) => result.call.id));
 	return {
 		turn: {
 			...turn,
-			results: turn.results.filter(({ call }) => !old.has(call.id)),
+			results: turn.results.filter(
+				(result) => result.runId !== turn.runId || !ids.has(result.call.id),
+			),
 		},
 		context: context && {
 			...context,
 			messages: context.messages.map((m) =>
-				m.callId && old.has(m.callId)
+				m.callId && ids.has(m.callId)
 					? {
 							...m,
 							content:
@@ -172,6 +211,38 @@ function afterEdits(turn: Turn, context?: ModelContext) {
 					: m,
 			),
 		},
+	};
+}
+
+export function currentReads(
+	results: ToolResult[],
+	verify: Adapters["verifyResult"],
+	signal: AbortSignal,
+	includeOrdinary = false,
+) {
+	const reads = results.filter(
+		({ call, outcome }) =>
+			outcome.kind === "value" &&
+			(selectedFile(call) ||
+				(includeOrdinary &&
+					call.name === "read_file" &&
+					fields(outcome.value) &&
+					typeof outcome.value.version === "string" &&
+					typeof outcome.value.content === "string")),
+	);
+	if (!reads.length) return;
+	return async () => {
+		for (const read of reads) {
+			signal.throwIfAborted();
+			try {
+				if ((await verify(structuredClone(read))) !== true) return false;
+			} catch {
+				signal.throwIfAborted();
+				return false;
+			}
+		}
+		signal.throwIfAborted();
+		return true;
 	};
 }
 
@@ -184,27 +255,17 @@ export function fileEvidenceModel(
 		const { turn, context } = afterEdits(request, messages);
 		const previous: ToolResult[] =
 			"evidence" in turn && Array.isArray(turn.evidence) ? turn.evidence : [];
-		const reads = [...previous, ...turn.results].filter(
-			({ call, outcome }) =>
-				outcome.kind === "value" &&
-				(selectedFile(call) || (includeOrdinary && call.name === "read_file")),
+		const current = currentReads(
+			[...previous, ...turn.results],
+			verify,
+			signal,
+			includeOrdinary,
 		);
-		if (!reads.length) {
+		if (!current) {
 			yield* model(turn, signal, context);
 			return;
 		}
-		const unavailable = {
-			kind: "candidate" as const,
-			text: "I couldn’t verify that file. Check access and read it again.",
-		};
-		async function current() {
-			for (const read of reads) {
-				signal.throwIfAborted();
-				if (!(await verify(read))) return false;
-			}
-			signal.throwIfAborted();
-			return true;
-		}
+		const unavailable = { kind: "candidate" as const, text: unavailableFile };
 		if (!(await current())) {
 			yield unavailable;
 			return;

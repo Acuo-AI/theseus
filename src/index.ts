@@ -8,6 +8,13 @@ import {
 } from "./deliverables.ts";
 export type { Deliverable, DeliveryEvidence } from "./deliverables.ts";
 import { activeInspection, measuredModel } from "./inspection.ts";
+import {
+	afterEdits,
+	currentReads,
+	readHistory,
+	supersededReads,
+	unavailableFile,
+} from "./file-evidence.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export function collectText(chunks: readonly string[]): string {
@@ -97,6 +104,7 @@ export interface Compaction {
 }
 export interface EngineSession {
 	candidateAccess?: AbortSignal;
+	candidateEvidence?: ToolResult[];
 	checkpoint?: Json;
 	originalTools?: Tool[];
 	save(checkpoint: Json): void;
@@ -149,7 +157,10 @@ export interface Adapters {
 	store: Store;
 	model: Model;
 	engine?: Engine;
-	verifyResult(result: ToolResult): Awaitable<boolean>;
+	verifyResult(
+		result: ToolResult,
+		history?: { followingEdits: ToolCall[] },
+	): Awaitable<boolean>;
 }
 
 function requireValid(condition: unknown, reason: string): asserts condition {
@@ -275,12 +286,17 @@ function checkState(state: RunState, id: string) {
 async function verifyResults(
 	results: ToolResult[],
 	verify: Adapters["verifyResult"],
+	pending: ToolCall[] = [],
 ) {
-	for (const result of results) {
+	for (const [index, result] of results.entries()) {
 		const done = activeInspection()?.verifying();
 		try {
+			const history = readHistory(result, () => [
+				...results.slice(index + 1),
+				...pending.map((call) => ({ call })),
+			]);
 			requireValid(
-				(await verify(copy(result))) === true,
+				(await verify(copy(result), history)) === true,
 				"Host could not verify the result",
 			);
 		} finally {
@@ -337,7 +353,7 @@ async function transition(
 				"Suspend the run before resuming it",
 			);
 			if (current.checkpoint !== undefined)
-				await verifyResults(current.results, verify);
+				await verifyResults(current.results, verify, current.pending);
 			return [
 				{ ...next, status: next.pending.length ? "waiting" : "running" },
 				{ ...position, kind: "resumed", pending: next.pending },
@@ -463,11 +479,16 @@ async function reconcile(
 	turn: Turn,
 	draft: string,
 	signal: AbortSignal,
+	facts: ToolResult[],
+	current?: () => Promise<boolean>,
 ) {
+	if (current && !(await current()))
+		return { text: unavailableFile, deliveries: [] };
 	const subjects = structuredClone(policy.subjects(copy(turn)));
 	if (!subjects.length) return { text: draft, deliveries: [] };
-	const facts = [...(policy[priorFacts]?.() ?? []), ...turn.results];
 	let deliveries = await checkDeliveries(policy, subjects, turn, signal);
+	if (deliveries.length && current && !(await current()))
+		return { text: unavailableFile, deliveries };
 	function checked() {
 		let index = 0;
 		return subjects.map(
@@ -515,6 +536,8 @@ async function reconcile(
 	}
 	if (policy.correct) {
 		signal.throwIfAborted();
+		if (current && !(await current()))
+			return { text: unavailableFile, deliveries };
 		let revised: string | undefined;
 		try {
 			const correct = () =>
@@ -525,8 +548,12 @@ async function reconcile(
 		} catch {
 			signal.throwIfAborted();
 		}
+		if (current && !(await current()))
+			return { text: unavailableFile, deliveries };
 		if (deliveries.length) {
 			deliveries = await checkDeliveries(policy, subjects, turn, signal);
+			if (current && !(await current()))
+				return { text: unavailableFile, deliveries };
 			evidence = checked();
 		}
 		if (typeof revised === "string" && revised.trim() && supported(revised)) {
@@ -663,9 +690,11 @@ export function createHarness({
 				};
 			}
 			if (visible) session.originalTools = copy(turn.tools);
-			const source: Model = visible
-				? (request, ...args) => model(currentTurn(request), ...args)
-				: model;
+			const retired = supersededReads(state.results);
+			const source: Model = (request, step, context) => {
+				const view = afterEdits(currentTurn(request), context, retired);
+				return model(view.turn, step, view.context);
+			};
 			for await (const output of engine(
 				currentTurn(turn),
 				source,
@@ -691,13 +720,11 @@ export function createHarness({
 				}
 				let deliveries: DeliveryCheck[] = [];
 				if (
-					answers &&
-					!session.candidateAccess?.aborted &&
 					proposal.kind === "candidate" &&
-					typeof proposal.text === "string"
+					typeof proposal.text === "string" &&
+					!session.candidateAccess?.aborted
 				) {
-					const answer = await reconcile(
-						answers,
+					const view = afterEdits(
 						{
 							version,
 							runId,
@@ -706,12 +733,35 @@ export function createHarness({
 							tools: state.tools,
 							results: state.results,
 						},
-						proposal.text,
+						undefined,
+						retired,
+					).turn;
+					const policy: CheckedPolicy | undefined = answers;
+					const facts = [...(policy?.[priorFacts]?.() ?? []), ...view.results];
+					const checkFiles = currentReads(
+						[...facts, ...(session.candidateEvidence ?? [])],
+						verifyResult,
 						signal,
+						true,
 					);
-					proposal.text = answer.text;
-					deliveries = answer.deliveries;
-					if (signal.aborted || !(await current(state))) return;
+					if (policy) {
+						const answer = await reconcile(
+							policy,
+							view,
+							proposal.text,
+							signal,
+							facts,
+							checkFiles,
+						);
+						proposal.text = answer.text;
+						deliveries = answer.deliveries;
+						if (signal.aborted || !(await current(state))) return;
+					}
+					if (checkFiles && !(await checkFiles())) {
+						activeInspection()?.evidence("missing");
+						proposal.text = unavailableFile;
+					}
+					if (signal.aborted) return;
 				}
 				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
 					continue;

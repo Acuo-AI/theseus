@@ -712,6 +712,10 @@ Use the count only for questions it answers. A text match can occur in a heading
 
 For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
 
+Theseus rechecks selected reads before answer correction and before saving an answer. An edit to the same file retires the earlier selection. The run keeps both records, including after a restart. Read the file again to answer from its new contents.
+
+If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection. Use `reader.verifyResult(result)` without history to check a current value.
+
 ### Connect a host to the permission menus
 
 The [orders host](examples/orders.mjs) uses the CLI's optional `manageTools` callback. Keep the same `ManagedTool` objects while they're available. Return the current list each time the callback runs. Pass the resulting policy to either dispatcher and return its `inventory` on the host.

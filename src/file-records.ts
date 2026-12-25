@@ -9,7 +9,8 @@ import {
 	inside,
 	type FileTarget,
 } from "./file-paths.ts";
-import type { ToolResult } from "./index.js";
+import { selectedFile } from "./file-evidence.ts";
+import type { Adapters, ToolResult } from "./index.js";
 import { ordered } from "./tool-settings.ts";
 import type { ToolRequest } from "./tools.js";
 
@@ -27,7 +28,7 @@ export function fileRecords(
 		scope(
 			request: ToolRequest,
 		): { worker?: string; access: string } | undefined;
-		current(result: ToolResult): boolean;
+		current(result: ToolResult, retired?: boolean): boolean;
 	},
 ) {
 	const file = join(directory, "files.sqlite");
@@ -284,6 +285,38 @@ export function fileRecords(
 		}
 	}
 
+	const verifyResult: Adapters["verifyResult"] = (result, history) => {
+		if (isDeepStrictEqual(read(result), result)) return true;
+		if (
+			!history?.followingEdits?.length ||
+			!selectedFile(result.call) ||
+			result.outcome.kind !== "value" ||
+			!reader?.current(result, true)
+		)
+			return false;
+		const original = key(result);
+		return use((db) => {
+			const replaced = db.prepare(`
+				SELECT prior.outcome FROM operations AS prior
+				JOIN operations AS edit ON edit.target=prior.target AND edit.rowid>prior.rowid
+				WHERE prior.id=? AND prior.request=? AND edit.id=? AND edit.request=?
+				AND json_extract(edit.outcome,'$.kind')='effect'
+				AND json_extract(edit.outcome,'$.receipt.path')=json_extract(prior.outcome,'$.value.source.path')
+			`);
+			return history.followingEdits.some((call) => {
+				if (call.name !== "edit_file") return false;
+				const proof = replaced.get(
+					...original,
+					...key({ runId: result.runId, call }),
+				);
+				return (
+					typeof proof?.outcome === "string" &&
+					isDeepStrictEqual(JSON.parse(proof.outcome), result.outcome)
+				);
+			});
+		});
+	};
+
 	async function perform(
 		request: ToolRequest,
 		file: FileTarget | FileError,
@@ -356,7 +389,6 @@ export function fileRecords(
 		passage,
 		propose,
 		perform,
-		verifyResult: (result: ToolResult) =>
-			isDeepStrictEqual(read(result), result),
+		verifyResult,
 	};
 }

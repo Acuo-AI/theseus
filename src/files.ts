@@ -204,7 +204,7 @@ export function fileTools({
 			);
 			return { worker, access: JSON.stringify([decision, policy?.revision]) };
 		},
-		current(result) {
+		current(result, retired) {
 			if (result.outcome.kind !== "value" || !scoped(result.call)) return true;
 			try {
 				const file = locate(space, result.call);
@@ -217,7 +217,7 @@ export function fileTools({
 					settings?.denied(result)
 				)
 					return false;
-				return currentFile(file, result.outcome.value);
+				return currentFile(file, result.outcome.value, retired);
 			} catch {
 				return false;
 			}

@@ -467,13 +467,13 @@ export function createModelHost(
 		store,
 		engine,
 		model,
-		verifyResult: (result) => options.verifyResult(result),
+		verifyResult: (result, history) => options.verifyResult(result, history),
 	});
 	const dispatcher = createRecoverableDispatcher(options);
 	const assignment = assignmentFactory({
 		model,
 		engine,
-		verifyResult: (result) => options.verifyResult(result),
+		verifyResult: (result, history) => options.verifyResult(result, history),
 		recovery: options,
 	});
 	return { store, journal, engine, harness, dispatcher, assignment };
