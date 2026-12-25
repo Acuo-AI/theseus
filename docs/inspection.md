@@ -34,7 +34,7 @@ A direct answer has no tool reply time. With an older conversation or an interru
 
 ## Read the totals
 
-Theseus uses the reported token total, or adds input and output when both are available. Cached and reasoning tokens are shown separately and aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
+Theseus uses the reported token total, or adds input and output when both are available. Tokens read from cache, tokens written to cache and reasoning tokens are shown separately when reported. They aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
 
 The report includes optional model calls in the totals and lists their usage with each operation. Their waits stay out of the answer’s model wait. The host can call `reportUsage` with a cumulative usage report for an external model request. Sending the report again updates the same charge. A price reported later preserves the token counts. Calls through the measured connection already include their own usage. A late report updates its original request even if you’ve since opened a different conversation. It won’t change which request `inspect --last` shows.
 

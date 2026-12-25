@@ -19,7 +19,7 @@ type Scope = {
 	askInitially?(name: string): boolean;
 };
 
-function ordered(value: Json): Json {
+export function ordered(value: Json): Json {
 	if (!value || typeof value !== "object") return value;
 	if (Array.isArray(value)) return value.map(ordered);
 	return Object.fromEntries(

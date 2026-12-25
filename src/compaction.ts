@@ -1,5 +1,12 @@
 import { recordSummary } from "./inspection-store.ts";
-import { background, planHistory, size, structure, tokens } from "./budget.ts";
+import {
+	background,
+	planHistory,
+	pressure,
+	size,
+	structure,
+	tokens,
+} from "./budget.ts";
 import type { Compaction, Tool } from "./index.js";
 import type { openSession } from "./sessions.js";
 
@@ -28,6 +35,8 @@ export async function compactConversation(
 	source: Compaction,
 	signal: AbortSignal,
 	upcoming?: Upcoming | number,
+	historyTokens?: number,
+	evidence?: readonly number[],
 ) {
 	try {
 		signal.throwIfAborted();
@@ -38,14 +47,8 @@ export async function compactConversation(
 		const limit =
 			typeof upcoming === "number" ? upcoming : available - reserve(upcoming);
 		const reserved = available - limit;
-		const target =
-			Math.floor(
-				Math.min(
-					contextTokens * 0.8,
-					available - Math.min(65536, Math.floor(available / 4)),
-				),
-			) - reserved;
-		const before = size(messages);
+		const target = pressure(contextTokens, outputTokens) - reserved;
+		const before = historyTokens ?? size(messages);
 		if (
 			limit <= tokens(background) ||
 			(upcoming !== undefined &&
@@ -56,6 +59,7 @@ export async function compactConversation(
 			messages,
 			Math.min(limit, before - 1),
 			source,
+			evidence,
 		);
 		if (before <= limit && before <= protectedSize + tokens(background))
 			return "unchanged";

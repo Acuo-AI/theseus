@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { createEngine } from "../src/engine.ts";
+import { createEngine, modelMessages } from "../src/engine.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -62,6 +62,71 @@ const continuation =
 	"Continue the assignment using the saved tool results. Do not repeat completed actions.";
 const summary =
 	"Read results verified. Preserve completed writes and continue the assignment.";
+
+test("a resumed turn reads current instructions and reminders and omits a withdrawn observation", async () => {
+	const request = read("private");
+	let updated = false;
+	const engine = createEngine({
+		...budget,
+		context(turn) {
+			assert.equal(turn.instructions, start.instructions);
+			return {
+				instructions: updated ? "Use the new scope." : turn.instructions,
+				history: [
+					{ role: "user", content: "Earlier question." },
+					{ role: "assistant", content: "Earlier answer." },
+				],
+				temporary: [updated ? "Fresh reminder." : "Old reminder."],
+			};
+		},
+	});
+	const observed: ModelContext[] = [];
+	const h = harness(async function* (turn, _, context) {
+		assert.ok(context);
+		observed.push(context);
+		assert.deepEqual(turn.results, []);
+		if (!updated) yield { kind: "calls", calls: [request] };
+		else {
+			assert.deepEqual(turn.tools, [tools[1]]);
+			yield { kind: "candidate", text: "Ready." };
+		}
+	}, engine);
+	await h.send(start);
+	assert.doesNotMatch(JSON.stringify(h.state()), /reminder|Earlier/);
+	const result: ToolResult = {
+		runId: run.runId,
+		call: request,
+		outcome: { kind: "value", value: "Private note." },
+	};
+	h.authorized.push(result);
+	const stream = h
+		.connect()
+		.run({ ...run, kind: "results", results: [result], revision: 2 });
+	assert.equal((await stream.next()).value?.kind, "accepted");
+	await stream.return();
+	await h.send({ ...run, kind: "suspend", revision: 3 });
+	updated = true;
+	const events: Event[] = [];
+	for await (const event of h
+		.connect()
+		.run({ ...run, kind: "resume", revision: 4 }, () => new Set(["write"])))
+		events.push(event);
+	assert.equal(events.at(-1)?.kind, "candidate");
+	assert.equal(observed.length, 2);
+	assert.equal(
+		modelMessages({ results: [] }, observed[0]).at(-1)?.content,
+		"Old reminder.",
+	);
+	const resumed = modelMessages({ results: [] }, observed[1]);
+	assert.equal(resumed[0].content, "Use the new scope.");
+	assert.deepEqual(resumed.slice(1, 3), observed[0].history);
+	assert.equal(resumed.at(-1)?.content, "Fresh reminder.");
+	assert.doesNotMatch(
+		JSON.stringify(resumed),
+		/Old reminder|Complete the assignment|Private note|fixture.txt/,
+	);
+	assert.deepEqual(h.state().results, [result]);
+});
 
 function harness(model: Model, engine: Engine = createEngine(budget)) {
 	let saved: RunState | undefined;
@@ -405,6 +470,11 @@ test("the model sees errors, receipts and previous reasoning without exposing pr
 			{ role: "tool", callId: "write-1", content: '{"line":1}' },
 			{ role: "tool", callId: "b", content: "Not allowed" },
 		]);
+		assert.ok(context);
+		const visible = modelMessages(turn, context);
+		assert.doesNotMatch(JSON.stringify(visible), /internal|"reasoning"|line/);
+		assert.equal(visible.at(-3)?.content, '{"kind":"effect"}');
+		assert.equal(context.messages.at(-3)?.content, '{"line":1}');
 		yield {
 			kind: "candidate",
 			text: "Could not verify.",
@@ -798,4 +868,138 @@ test("a second value under the same JSON key cannot enter model history", async 
 	await h.submit([{ kind: "value", value: "Saved" }]);
 	assert.equal(h.state().candidate, "Checked.");
 	assert.equal(requests, 3);
+});
+
+test("closing progress cancels the model before its cleanup and never requests the next reply", async () => {
+	let cleanup = false;
+	let advanced = false;
+	const h = harness(async function* (_, signal) {
+		try {
+			yield { kind: "progress", text: "Checking" };
+			advanced = true;
+			yield { kind: "calls", calls: [write] };
+		} finally {
+			cleanup = signal.aborted;
+		}
+	});
+	const events = h.connect().run(start);
+	await events.next();
+	assert.equal((await events.next()).value?.kind, "progress");
+	await events.return();
+	assert.ok(cleanup);
+	assert.ok(!advanced);
+	assert.deepEqual(h.state().pending, []);
+});
+
+test("Stop during a summary keeps verified evidence and prevents the next request", async () => {
+	const entered = Promise.withResolvers<AbortSignal>();
+	const release = Promise.withResolvers<void>();
+	let requests = 0;
+	const h = harness(async function* (_, signal, context) {
+		if (context?.purpose === "compaction") {
+			entered.resolve(signal);
+			await release.promise;
+			yield { kind: "candidate", text: summary };
+		} else yield { kind: "calls", calls: [read(String(++requests))] };
+	}, createEngine(small));
+	await h.send(start);
+	const outcome = {
+		kind: "value",
+		value: "verified evidence ".repeat(600),
+	} as const;
+	await h.submit([outcome]);
+	const connection = h.connect();
+	const state = h.state();
+	const result = { runId: run.runId, call: state.pending[0], outcome };
+	h.authorized.push(result);
+	const work = connection.run({
+		...run,
+		kind: "results",
+		revision: state.revision,
+		results: [result],
+	});
+	assert.equal((await work.next()).value?.kind, "accepted");
+	const late = work.next();
+	const signal = await entered.promise;
+	const stop = connection.run({
+		...run,
+		kind: "cancel",
+		revision: h.state().revision,
+	});
+	for await (const event of stop) assert.equal(event.kind, "cancelled");
+	assert.ok(signal.aborted);
+	release.resolve();
+	assert.ok((await late).done);
+	assert.equal(requests, 2);
+	assert.deepEqual(h.state().results, h.authorized);
+	assert.deepEqual(h.state().pending, []);
+	assert.equal(h.state().candidate, undefined);
+});
+
+test("a saved summary cannot move a tool reply outside its batch", async () => {
+	let requests = 0;
+	const h = harness(async function* (_, __, context) {
+		if (context?.purpose === "compaction")
+			yield { kind: "candidate", text: summary };
+		else yield { kind: "calls", calls: [read(String(++requests))] };
+	}, createEngine(small));
+	await h.send(start);
+	for (let i = 0; i < 2; i++)
+		await h.submit([
+			{ kind: "value", value: "verified evidence ".repeat(600) },
+		]);
+	await h.send({ ...run, kind: "suspend", revision: h.state().revision });
+	const saved = h.state().checkpoint as {
+		events: {
+			seq: number;
+			type: string;
+			surfaceOp?: { op: string; endSeq: number };
+			sourceEventSeqs: number[];
+		}[];
+	};
+	const changed = saved.events.find(
+		(event) => event.surfaceOp?.op === "replace",
+	);
+	assert.ok(changed?.surfaceOp);
+	const assistant = saved.events.findLast(
+		(e) => e.seq < changed.seq && e.type === "assistant/message",
+	);
+	assert.ok(assistant);
+	changed.surfaceOp.endSeq = assistant.seq;
+	changed.sourceEventSeqs.push(assistant.seq);
+	await assert.rejects(
+		h.send({ ...run, kind: "resume", revision: h.state().revision }),
+		/Invalid summary replacement/,
+	);
+	assert.equal(requests, 3);
+	assert.deepEqual(h.state().results, h.authorized);
+	assert.equal(h.state().status, "suspended");
+});
+
+test("a failed model cannot expose private errors or deliver a terminal reply after cleanup fails", async () => {
+	const h = harness(async function* () {
+		try {
+			yield { kind: "calls", calls: [write] };
+		} finally {
+			await Promise.reject(new Error("private model details"));
+		}
+	});
+	await assert.rejects(h.send(start), { message: "Model turn failed" });
+	assert.equal(h.state().checkpoint, undefined);
+	assert.deepEqual(h.state().pending, []);
+});
+
+test("cloning model output cannot turn non-JSON arguments into valid calls", async () => {
+	class Input {
+		path = "fixture.txt";
+		content = "2";
+	}
+	for (const value of [new Input(), Object.create(null)]) {
+		const h = harness(async function* () {
+			yield { kind: "calls", calls: [{ ...write, arguments: value }] };
+		});
+		await assert.rejects(h.send(start), /Model turn failed/);
+		assert.deepEqual(h.state().pending, []);
+		assert.equal(h.state().checkpoint, undefined);
+	}
 });

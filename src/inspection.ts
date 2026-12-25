@@ -47,6 +47,7 @@ function reported(usage: Usage) {
 		"outputTokens",
 		"totalTokens",
 		"cachedTokens",
+		"cacheWriteTokens",
 		"reasoningTokens",
 		"cost",
 	] as const) {

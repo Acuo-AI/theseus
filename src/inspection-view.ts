@@ -144,6 +144,7 @@ function usage(requests: Pick<Request, "usage">[], partial: boolean) {
 		total("inputTokens", "input"),
 		total("outputTokens", "output"),
 		total("cachedTokens", "cached"),
+		total("cacheWriteTokens", "written to cache"),
 		total("reasoningTokens", "reasoning"),
 		total("cost", "") ?? "Cost unknown",
 	].filter(Boolean);
