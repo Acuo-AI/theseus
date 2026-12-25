@@ -69,7 +69,14 @@ export function projects({
 			throw error;
 		}
 	}
-	return { select, saved, save };
+	function useModel() {
+		try {
+			if (saved()) return;
+		} catch {
+			unlinkSync(file);
+		}
+	}
+	return { select, saved, save, useModel };
 }
 
 export const moved =

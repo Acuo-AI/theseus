@@ -14,6 +14,7 @@ import {
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { modelCheck, serverChecks } from "../src/check-connections.ts";
@@ -85,6 +86,12 @@ test("project choice belongs to the launch folder and survives a failed replacem
 		startup({}, false, () => true, settings),
 		{ problem: moved },
 	);
+	settings.useModel();
+	assert.equal(settings.saved(), undefined);
+	renameSync(join(cwd, "moved folder"), project);
+	settings.save(host);
+	settings.useModel();
+	assert.deepEqual(settings.saved(), pick);
 });
 
 test("installation checks the actual command and each startup module", (t) => {
@@ -107,12 +114,57 @@ test("installation checks the actual command and each startup module", (t) => {
 		"terminal",
 		"run",
 		"notebook-command",
+		"inspection-command",
 	]) {
 		assert.throws(() => installation(command, root), /missing/);
 		writeFileSync(join(root, ".build", `${module}.js`), "");
 	}
 	assert.equal(installation(command, root), valid.version);
 	assert.throws(() => installation(manifest, root), /doesn't match/);
+});
+
+test("a missing npm cache cannot hide a mismatched project pin", (t) => {
+	const project = temporary(t);
+	const modules = join(project, "node_modules");
+	const root = join(modules, "@acuo", "theseus");
+	const build = join(root, ".build");
+	const command = join(build, "cli.js");
+	mkdirSync(build, { recursive: true });
+	for (const module of [
+		"cli",
+		"index",
+		"terminal",
+		"run",
+		"notebook-command",
+		"inspection-command",
+	])
+		writeFileSync(join(build, module + ".js"), "");
+	const name = "@acuo/theseus";
+	const version = "1.0.0";
+	writeFileSync(
+		join(root, "package.json"),
+		JSON.stringify({
+			name,
+			bin: { theseus: ".build/cli.js" },
+			version,
+		}),
+	);
+	const pin = (value: string) =>
+		JSON.stringify({
+			packages: { [`node_modules/${name}`]: { version: value } },
+		});
+	const lock = join(project, "package-lock.json");
+	const hidden = join(modules, ".package-lock.json");
+	writeFileSync(lock, pin("2.0.0"));
+	assert.throws(() => installation(command, root), /doesn't match/);
+	assert.equal(existsSync(hidden), false);
+	assert.equal(readFileSync(lock, "utf8"), pin("2.0.0"));
+	writeFileSync(hidden, pin(version));
+	assert.throws(() => installation(command, root), /doesn't match/);
+	writeFileSync(lock, pin(version));
+	assert.equal(installation(command, root), version);
+	writeFileSync(hidden, pin("3.0.0"));
+	assert.throws(() => installation(command, root), /doesn't match/);
 });
 
 test("checking storage doesn't create, migrate or repair a session", (t) => {
@@ -134,6 +186,17 @@ test("checking storage doesn't create, migrate or repair a session", (t) => {
 	writeFileSync(file, "broken");
 	assert.throws(() => checkSessions(path));
 	assert.equal(readFileSync(file, "utf8"), "broken");
+});
+
+test("diagnostics reject an unusable existing session table without changing it", (t) => {
+	const folder = temporary(t);
+	const path = join(folder, "sessions.sqlite");
+	const db = new DatabaseSync(path);
+	db.exec("CREATE TABLE turns(uuid TEXT)");
+	db.close();
+	const before = readFileSync(path);
+	assert.throws(() => checkSessions(folder));
+	assert.deepEqual(readFileSync(path), before);
 });
 
 test("doctor only requests a model list and never leaks provider errors or credentials", async (t) => {
@@ -172,14 +235,14 @@ test("doctor only requests a model list and never leaks provider errors or crede
 	writeFileSync(file, content);
 	const result = await modelCheck(undefined, directory, {});
 	assert.equal(result.failed, true);
-	assert.match(result.message, /key environment variable/);
+	assert.match(result.message, /key environment variable MODEL_TEST_KEY/);
 	assert.deepEqual(calls, []);
 	const check = () =>
 		modelCheck(undefined, directory, { MODEL_TEST_KEY: "private" });
 	assert.match((await check()).message, /local.*available/);
 	status = 401;
 	const denied = await check();
-	assert.match(denied.message, /key environment variable/);
+	assert.match(denied.message, /key environment variable MODEL_TEST_KEY/);
 	assert.doesNotMatch(denied.message, /private|provider response/);
 	assert.deepEqual(calls, ["GET /v1/models", "GET /v1/models"]);
 	await new Promise<void>((resolve) => server.close(() => resolve()));

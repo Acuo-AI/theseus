@@ -11,6 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { join, resolve } from "node:path";
 import { interactive } from "./terminal-client.mjs";
 
@@ -85,7 +86,7 @@ const damaged = join(
 );
 const executable = join(damaged, ".build", "cli.js");
 mkdirSync(join(damaged, ".build"), { recursive: true });
-for (const name of ["cli", "commands", "doctor", "output", "first-launch"]) {
+for (const name of ["cli", "commands", "doctor", "first-launch"]) {
 	copyFileSync(
 		resolve("node_modules/@acuo/theseus/.build", `${name}.js`),
 		join(damaged, ".build", `${name}.js`),
@@ -113,14 +114,37 @@ checkDamage(/missing or incomplete.*npm ci/);
 const client = interactive(options);
 await client.see(welcome);
 await client.see("> Connect a model", down);
-await client.see("/model add", "\r");
+await client.see("OpenRouter", "\r");
 await client.see(welcome, escapeKey);
 assert.equal(existsSync(file), false);
 await client.see("> Open an existing project", down + down);
 await client.see("trusted host file", "\r");
 await client.see("couldn't open", "missing.mjs\r");
+for (const stop of ["\x03", escapeKey]) {
+	await client.see("Enter to continue. Esc to go back.");
+	const name = stop === escapeKey ? "escape" : "interrupt";
+	const marker = join(launch, name);
+	writeFileSync(
+		join(launch, name + ".mjs"),
+		`import { writeFileSync } from "node:fs";
+export function createHost() {
+  writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+  setInterval(() => {}, 1000);
+  return new Promise(() => {});
+}`,
+	);
+	await client.see("Ctrl+C to stop.", name + ".mjs\r");
+	const deadline = AbortSignal.timeout(options.timeout);
+	while (!existsSync(marker) || !readFileSync(marker, "utf8"))
+		await delay(10, undefined, { signal: deadline });
+	const worker = Number(readFileSync(marker, "utf8"));
+	await client.see("Stopped. Choose a host file", stop);
+	assert.ok(worker > 0);
+	assert.throws(() => process.kill(worker, 0), { code: "ESRCH" });
+}
 await client.see(welcome, escapeKey);
 await client.leave();
+assert.equal(existsSync(join(launch, ".theseus", "projects")), false);
 
 const chosen = join(launch, "orders project");
 mkdirSync(chosen);
@@ -128,6 +152,28 @@ const host = join(chosen, "my orders.mjs");
 copyFileSync(resolve("orders.mjs"), host);
 const prompt = "When does order 218 ship?";
 const answer = "Order 218 ships on May 12.";
+const keyboardHome = mkdtempSync(resolve("fast input "));
+const keyboard = interactive(
+	{
+		...options,
+		env: { ...env, HOME: keyboardHome, USERPROFILE: keyboardHome },
+	},
+	"--host",
+	host,
+);
+await keyboard.see(idle);
+await keyboard.see("Choose a tool to show or hide", "/tools\r");
+await keyboard.see("Tool permissions", "\x1b/permissions\r");
+await keyboard.see(idle, escapeKey);
+await keyboard.see("> Decline", "Hold order 218\r");
+await keyboard.see("Waiting for permission.", "\x1b/inspect\r");
+await keyboard.see("0 attempts");
+await keyboard.see("Enter to continue.", escapeKey);
+await keyboard.see("> Decline", "\r");
+await keyboard.see("Permission was denied.", "\r");
+await keyboard.see(idle);
+await keyboard.leave();
+
 const first = interactive(options);
 await first.see(welcome);
 await first.see("trusted host file", `${down + down}\r`);
@@ -150,6 +196,8 @@ assert.equal(invoke(["doctor"]).status, 3);
 const moved = interactive(options);
 await moved.see("saved project");
 await moved.see(welcome);
+await moved.see("OpenRouter", down + "\r");
+await moved.see(welcome, escapeKey);
 await moved.leave();
 renameSync(join(chosen, "moved.mjs"), host);
 assert.equal(invoke(["doctor"]).status, 0);
@@ -166,7 +214,7 @@ await once(server, "listening");
 try {
 	const link = interactive(standalone);
 	await link.see(welcome);
-	await link.see("/model add", `${down}\r`);
+	await link.see("OpenRouter", `${down}\r`);
 	const endpoint = `http://127.0.0.1:${server.address().port}/v1`;
 	await link.see(
 		"will use lamp",
@@ -180,6 +228,25 @@ try {
 	assert.ok(!(await configured.leave()).includes(welcome));
 	assert.deepEqual(calls, [["GET", "/v1/models"]]);
 	assert.deepEqual(readFileSync(file), saved);
+	const delegated = invoke(["doctor", "--host", host, "--model", "lamp"]);
+	assert.equal(delegated.status, 0, delegated.stderr);
+	assert.match(delegated.stdout, /host controls model/);
+	assert.deepEqual(calls, [["GET", "/v1/models"]]);
+	renameSync(host, join(chosen, "moved.mjs"));
+	const replace = interactive(options);
+	await replace.see("saved project");
+	await replace.see(welcome);
+	await replace.see("Choose a model", down + "\r");
+	await replace.see("will use lamp", "\r");
+	await replace.see(idle);
+	await replace.leave();
+	const back = interactive(options);
+	await back.see(idle);
+	assert.ok(!(await back.leave()).includes(welcome));
+	assert.deepEqual(calls, [
+		["GET", "/v1/models"],
+		["GET", "/v1/models"],
+	]);
 } finally {
 	server.close();
 }

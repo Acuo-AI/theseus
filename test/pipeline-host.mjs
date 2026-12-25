@@ -4,19 +4,17 @@ import { createHost as orders } from "./orders.mjs";
 const log = (event) =>
 	appendFileSync(process.env.TEST_LEDGER, `${JSON.stringify(event)}\n`);
 export function createHost(options) {
-	const { context, modelName, approve } = options;
+	const { context, modelName } = options;
 	const mode = process.env.TEST_ACCESS;
 	log({ type: "open", context, modelName });
 	const host = orders({
 		...options,
-		approve: (request, signal) =>
-			process.env.TEST_MIX && request.call.id === "hidden-id"
-				? false
-				: mode === "allowed"
-					? true
-					: mode === "denied"
-						? false
-						: approve(request, signal),
+		holdAccess: (request) =>
+			process.env.TEST_MIX && request?.call.id === "hidden-id"
+				? "denied"
+				: mode === "allowed" || mode === "denied"
+					? mode
+					: "ask",
 		async *model({ input, results }, signal) {
 			log({ type: "model", input });
 			if (input === "fail") throw new Error("hidden-error");

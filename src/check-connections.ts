@@ -19,6 +19,7 @@ export async function modelCheck(
 	env = process.env,
 ): Promise<Finding> {
 	let who = "The selected model";
+	let keyEnv: string | undefined;
 	try {
 		const saved = connections({ directory, env });
 		if (!name && !saved.list().length)
@@ -26,7 +27,17 @@ export async function modelCheck(
 				message: "No model selected. You can use theseus demo offline.",
 			};
 		const model = saved.resolve(name);
+		keyEnv = model.keyEnv;
 		who += label(model.name, model.keyEnv ? env[model.keyEnv] : undefined);
+		if (model.keyEnv && !env[model.keyEnv]?.trim())
+			return {
+				message:
+					who +
+					" needs the API key environment variable " +
+					model.keyEnv +
+					". Set it before starting Theseus.",
+				failed: true,
+			};
 		const confirmed = await checkConnection(
 			model,
 			AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MSEC),
@@ -39,9 +50,11 @@ export async function modelCheck(
 		};
 	} catch (error) {
 		const message =
-			error instanceof ConnectionError
-				? error.message
-				: "Check the model endpoint and settings in /model.";
+			error instanceof ConnectionError && error.code === "credentials" && keyEnv
+				? `Check the API key environment variable ${keyEnv} and account access.`
+				: error instanceof ConnectionError
+					? error.message
+					: "Check the model endpoint and settings in /model.";
 		return { message: `${who} couldn't be verified. ${message}`, failed: true };
 	}
 }
