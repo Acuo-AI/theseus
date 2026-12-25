@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { Editor, readKeys, wrap } from "../src/terminal-editor.ts";
-import { branding, logo, frame } from "../src/terminal-view.ts";
+import { branding, display, logo, frame } from "../src/terminal-view.ts";
 
 test("editing moves by grapheme and line, including wide characters", () => {
 	const editor = new Editor();
@@ -77,6 +77,40 @@ test("only a known dark truecolor terminal gets the color mark", () => {
 	assert.deepEqual(logo(51, true), ["Theseus"]);
 	assert.deepEqual(logo(52, true).map(stripVTControlCharacters), plain);
 	assert.match(logo(52, true).join("\n"), /\[38;2;255;219;34m/);
+});
+
+test("the whole dark screen stays black when resizing and closing a menu", () => {
+	for (const color of [true, false]) {
+		const output = Object.assign(new PassThrough(), { columns: 136, rows: 36 });
+		const screen = display(output as unknown as NodeJS.WriteStream, color);
+		const read = () => output.read().toString();
+		const view = { transcript: [], footer: "", scroll: 0 };
+		const start = read();
+		assert.ok(start.includes(color ? "\x1b[48;2;9;9;9m\x1b[2J" : "\x1b[2J"));
+		screen.draw({
+			...view,
+			menu: { title: "Choose", choices: Array(18).fill("Model"), index: 0 },
+		});
+		read();
+		screen.draw(view);
+		const shorter = read();
+		assert.ok(shorter.includes(color ? "\x1b[48;2;9;9;9m\x1b[2K" : "\x1b[2K"));
+		if (color)
+			assert.equal(
+				shorter.split("\x1b[48;2;9;9;9m\x1b[2K").length - 1,
+				19 - frame(view, 136, 36, true).rows.length,
+			);
+		output.rows = 45;
+		screen.draw(view, true);
+		const resized = read();
+		assert.ok(resized.includes(color ? "\x1b[48;2;9;9;9m\x1b[2J" : "\x1b[2J"));
+		if (!color) assert.doesNotMatch(start + shorter + resized, /\[48;2/);
+		screen.close();
+		assert.equal(
+			read(),
+			(color ? "\x1b[0m" : "") + "\x1b[?2004l\x1b[?25h\x1b[?1049l",
+		);
+	}
 });
 
 test("resizing keeps the focused item and editor cursor visible without color", () => {

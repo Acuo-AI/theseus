@@ -91,6 +91,8 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 | Command | Key | Action |
 | --- | --- | --- |
 | `/model` | | Choose a connection or enter `/model add` with the [connection settings](docs/models.md). |
+| `/tools` | | Show or hide tools for the next request. |
+| `/permissions` | | Check access, require approval or revoke permission. |
 | `/new` | Ctrl+N | Start another conversation and keep this one. |
 | `/sessions` | Ctrl+S | Pick a saved conversation with the arrows and Enter. |
 | `/help` | F1 | See the installed commands and controls. |
@@ -98,6 +100,16 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
 
 Run `theseus resume` to choose a conversation or `theseus resume notebook` to select one by name. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
+
+### Choose tools and approve a request
+
+In the orders example, enter `/tools`. Use the arrows to select **Hold an order** and press Enter to hide it. The next request leaves that tool out of the model's list, even when you continue a saved request. Select it again to show it. On a small screen, press Tab to read a long tool name and Esc to return to the menu. Showing a tool lets the model ask to use it. The host still decides whether each operation can run.
+
+Enter `/permissions` to check which tools can run now, need approval or have been denied by the host. Press Enter on a tool to see your choices. **Revoke access** blocks new attempts, including a pending hold that hasn't reached the service. **Ask every time** requires a separate decision for each operation. **Use the host's permission** restores the host's existing authorization when it's available. A host can also manage its own tools directly. You can't override its denial. Use Esc or Ctrl+C to leave a menu without making a change.
+
+Ask “Put order 218 on hold.” Check the action and order number. Press Enter on **Decline** to refuse it, or select **Allow once** to approve this hold only. The host must verify the actual change before Theseus counts it. If you stop after the service has acted, check the saved outcome before retrying. Revoking access doesn't undo an earlier change.
+
+Theseus saves visibility and permission choices separately for each project folder and host in `~/.theseus/permissions.sqlite`. Keep this file private. It also records which exact operations were declined so a restart can't approve one later. One-time approvals aren't saved. Scripts use the same settings. A preauthorized request can run, a missing decision returns `needs_approval` (exit 4) and a refusal returns `denied` (exit 5).
 
 ## Try the standalone preview
 
@@ -276,6 +288,8 @@ See the [calculator handler](examples/dispatch.mjs) for a complete run. Each han
 * `authorize({ runId, call }, signal)` returns `false` to deny a request, `undefined` to wait for a decision or an `AbortSignal` controlled by the caller to allow it. Abort the grant to revoke access. Keep the handler object stable while it's available. Removing or replacing it during authorization prevents execution.
 * `execute({ runId, call }, { signal, progress })` receives the same frozen request. Check the signal before acting, including after a wait. Return a single matching result. Call `progress()` to report activity. An optional `trace` callback on the dispatcher receives only a zero-based call index and an event kind.
 
+Both `createDispatcher` and `createRecoverableDispatcher` accept an optional `onDenied(request)` callback. Use it to record a denial against the exact frozen request when the dispatcher blocks a call before execution. The dispatcher waits for the record and ignores the callback's return value. A missing decision stays pending. Once `execute` starts, the host owns the evidence, including a denial from the service or a reply that never arrives.
+
 A local calculator can add the numbers directly. To delegate, have `execute` send the request to the application. The application checks its own current permissions, records any change and returns the result. Keep grants, credentials and original receipts there. Return only information the model may see. Use `verifyResult` to check the contents of each receipt, even when its call ID matches.
 
 The dispatcher checks the full ordered batch against the saved run and schemas before the first authorization. It rechecks the run, handler and grant before each operation. A `complete` report has one matched result per call. That includes explicit `denied` and `failed` outcomes. Submit only a complete batch.
@@ -335,6 +349,30 @@ If a fresh attempt leaves the same facts unverified with no change in the availa
 When using [answer checks](#check-an-answer-before-saving-it), include every requested subject. The answer policy sees only calls dispatched in this run in `turn.results`. A reused observation can share a call ID with a different operation in the current run. Bind a fresh result by its exact current call. For a reused fact, supply the verified host record as a trusted `{ document, value }` source while its grant holds. A denial or failure takes precedence over the earlier record.
 
 Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
+
+### Connect a host to the permission menus
+
+The [orders host](examples/orders.mjs) uses the CLI's optional `manageTools` callback. Keep the same `ManagedTool` objects while they're available. Return the current list each time the callback runs. Pass the resulting policy to either dispatcher and return its `inventory` on the host.
+
+```js
+const policy = manageTools(() => tools);
+const harness = createHarness({ store, model, verifyResult: policy.verifyResult });
+const dispatcher = createRecoverableDispatcher({ store, journal, ...policy });
+return { store, journal, harness, dispatcher, inventory: policy.inventory };
+```
+
+The CLI returns its original `approve` callback on the policy. The orders example uses it to recognize a host override such as `orders({ ...options, approve: checkOrder })`. The host can preauthorize a specific hold, deny it or forward the request to the CLI for one prompt. A denial from `holdAccess` or a saved revocation still blocks the hold.
+
+The CLI checks visibility before each turn and each model request, including when the host supplies the model. If you wrap `harness.run`, forward both the command and its optional visibility callback. The callback returns the set of visible tool names. The saved definitions stay available for checking earlier calls and receipts. Engines that bind a checkpoint to those definitions can use `session.originalTools ?? turn.tools`.
+
+Each entry pairs a public `title` and `handler` with the owner's checks.
+
+* `access()` reports the current rule for the menu. `access(request)` checks the exact operation. Return `"allowed"`, `"ask"` or `"denied"`. The handler's `authorize` still has to supply a live grant. The CLI asks for a decision when required.
+* `describe(request)` returns a safe action and resolved target for the approval prompt. For example, use “Put order 218 on hold?” Keep credentials and private inputs out of it. Return `undefined` when the operation can't be identified safely. A changed target or changed arguments need a new decision.
+* In `execute`, use `await context.recheck()` after any wait, immediately before acting. It reloads the saved run and checks the grant and request again. Stop if it returns false. Check `context.signal` and `context.permitted()` for synchronous permission changes. Check the service's own authorization at the resource too. Preserve a receipt even if access is withdrawn after the operation.
+* Provide `read`, optional `lookup` and `verifyResult` for the owner's evidence. Use `onDenied` to record a blocked call in the owner's ledger as well. A denial can't stand in for an unknown result.
+
+Hosts that decide access directly can keep their existing handlers and `approve` callback. Without an inventory, the menus list their public tools as managed by the host.
 
 ### Recover interrupted work
 

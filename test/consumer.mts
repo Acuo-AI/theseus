@@ -25,6 +25,7 @@ import {
 	runHost,
 	type Host,
 	type HostOptions,
+	type ManagedTool,
 } from "@acuo/theseus/host";
 const options: DshOptions = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createDshEngine(options);
@@ -46,6 +47,26 @@ const dispatcher = createDispatcher({
 	store: { load: () => saved },
 	handlers: () => [handler],
 });
+export function manage({ manageTools }: HostOptions, journal: RecoveryJournal) {
+	const tool: ManagedTool = {
+		handler,
+		title: "Add two numbers",
+		access: () => "allowed",
+		describe: ({ call }) =>
+			`Add ${call.arguments.left} and ${call.arguments.right}?`,
+		read: () => undefined,
+		verifyResult: () => false,
+	};
+	const policy = manageTools?.(() => [tool]);
+	if (!policy) return;
+	const store = { load: () => saved };
+	return {
+		inventory: policy.inventory(),
+		ordinary: createDispatcher({ store, ...policy }),
+		recovery: createRecoverableDispatcher({ store, journal, ...policy }),
+	};
+}
+
 export async function recover(journal: RecoveryJournal, event: PendingEvent) {
 	const owner = createRecoverableDispatcher({
 		store: { load: () => saved },

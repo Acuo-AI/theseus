@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Tool, ToolCall } from "../src/index.js";
 import { observe } from "../src/run.ts";
+import { protect } from "../src/provider.ts";
 import {
 	approvalLabel,
 	inputFor,
 	parseRun,
 	publicText,
+	reviewTarget,
 	resultFor,
 	type Evidence,
 } from "../src/output.ts";
@@ -170,6 +172,27 @@ test("approval targets use declared public scalar fields and suppress credential
 		],
 	};
 	assert.deepEqual(approvalLabel(tool, call), expected);
+	assert.deepEqual(reviewTarget("Hold order 219?\nExpress", call, tool), {
+		description: "Hold order 219?",
+		details: ["Express"],
+	});
+	for (const text of [
+		"privateUser",
+		"privateAuth",
+		"privateLogin",
+		"privatePhrase",
+		"privateSecret",
+		"privateKey",
+		call.arguments.url,
+		"Bearer abc",
+		"?token=abc",
+	]) {
+		assert.equal(
+			reviewTarget(`Hold order 219?\n${text}`, call, tool),
+			undefined,
+		);
+	}
+	assert.equal(reviewTarget("\x1b[2J", call, tool), undefined);
 	const view = observe({ results: [], expected: [], tools: [tool] });
 	const runId = "current";
 	view.event({ kind: "calls", version: 1, runId, revision: 2, calls: [call] });
@@ -189,6 +212,55 @@ test("approval targets use declared public scalar fields and suppress credential
 		],
 	});
 	assert.equal(view.approval({ runId, call }), undefined);
+});
+
+test("resumed approval and activity keep the order visible without exposing the configured key", () => {
+	const key = "abcdef0123456";
+	const { inspect } = protect(
+		[
+			{
+				name: "orders",
+				provider: "local",
+				model: "fixture",
+				url: "http://127.0.0.1:1/v1",
+				keyEnv: "MODEL_KEY",
+				contextTokens: 8192,
+				outputTokens: 512,
+			},
+		],
+		{ MODEL_KEY: key },
+	);
+	const runId = "saved";
+	const tool = {
+		name: "hold",
+		description: `Hold using ${key}`,
+		schema: {
+			title: "Hold abcdef\u202e0123456",
+			description: "Hold this order?",
+			properties: {
+				order: { type: "integer" },
+				customer: { type: "string", title: key },
+				method: { type: "string" },
+			},
+		},
+	};
+	const call = {
+		name: tool.name,
+		id: "first",
+		arguments: { order: 218, customer: "Taylor", method: key },
+	};
+	const view = observe({ tools: [tool], results: [], expected: [], inspect });
+	view.event({
+		kind: "resumed",
+		runId,
+		version: 1,
+		revision: 3,
+		pending: [call],
+	});
+	assert.deepEqual(view.approval({ runId, call }), {
+		description: "Hold this order?",
+		details: ["order 218"],
+	});
 });
 
 const consequent = "then";
