@@ -22,6 +22,12 @@ export function fileRecords(
 	root: string,
 	directory: string,
 	previousRuns?: (runId: string) => string[],
+	reader?: {
+		scope(
+			request: ToolRequest,
+		): { worker?: string; access: string } | undefined;
+		current(result: ToolResult): boolean;
+	},
 ) {
 	const file = join(directory, "files.sqlite");
 
@@ -80,15 +86,25 @@ export function fileRecords(
 		}
 	}
 
-	function key({ runId, call }: ToolRequest) {
+	function key(request: ToolRequest) {
+		const { runId, call } = request;
+		const scope = reader?.scope(request);
 		return [
-			digest(JSON.stringify([root, runId, call.id])),
+			digest(
+				JSON.stringify([
+					root,
+					runId,
+					call.id,
+					...(scope?.worker ? [scope.worker] : []),
+				]),
+			),
 			digest(
 				JSON.stringify([
 					call.name,
 					Object.keys(call.arguments)
 						.sort()
 						.map((key) => [key, call.arguments[key]]),
+					...(scope ? [scope.access] : []),
 				]),
 			),
 		] as const;
@@ -257,12 +273,14 @@ export function fileRecords(
 				.prepare("SELECT outcome FROM operations WHERE id=? AND request=?")
 				.get(...key(request)),
 		);
-		if (typeof saved?.outcome === "string")
-			return {
+		if (typeof saved?.outcome === "string") {
+			const result: ToolResult = {
 				runId: request.runId,
 				call: request.call,
 				outcome: JSON.parse(saved.outcome),
 			};
+			if (!reader || reader.current(result)) return result;
+		}
 	}
 
 	async function perform(

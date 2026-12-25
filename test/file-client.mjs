@@ -804,6 +804,41 @@ async function testFiles() {
 			{ content: updated, version: digest(updated) },
 		]);
 		assert.equal(preview().turn.changes.length, 0);
+		request("read_file", {
+			path: filename,
+			select: { kind: "count", contains: "Train" },
+		});
+		answer("One train.");
+		assert.equal((await headless(["How many trains?"])).answer, "One train.");
+		const lastRead = () =>
+			JSON.parse(
+				requests.at(-1).messages.findLast((message) => message.role === "tool")
+					.content,
+			);
+		const tally = lastRead();
+		assert.equal(tally.count, 1);
+		assert.deepEqual(tally.coverage, { kind: "count", lines: 2 });
+		assert.doesNotMatch(
+			JSON.stringify(requests.at(-1).messages),
+			/Platform three|09:20/,
+		);
+		request("read_file", {
+			...tally.source,
+			select: { kind: "range", from: tally.first },
+		});
+		answer("The train leaves at 09:20.");
+		assert.equal(
+			(await headless(["When is that train?"])).answer,
+			"The train leaves at 09:20.",
+		);
+		const selected = lastRead();
+		assert.equal(selected.content, "Train 09:20\r\n");
+		assert.deepEqual(selected.source, tally.source);
+		assert.doesNotMatch(
+			JSON.stringify(requests.at(-1).messages),
+			/Platform three/,
+		);
+		assert.equal(preview().turn.answer, "The train leaves at 09:20.");
 		if (process.platform !== "win32") {
 			const tickets = join(project, "tickets");
 			const alias = join(base, "current tickets");

@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHarness } from "@acuo/theseus";
+import { runHost } from "@acuo/theseus/host";
+import { createFileReader, selectTools } from "@acuo/theseus/selection";
+import { createDispatcher } from "@acuo/theseus/tools";
+
+const path = "bookings.jsonl";
+const contains = '"status":"cancelled"';
+const page = { kind: "range", from: 1, to: 5 };
+const sample = { kind: "sample", size: 4 };
+const count = { kind: "count", contains };
+const full = { kind: "full" };
+
+function open(base, worker, access = () => "allowed", approve) {
+	return createFileReader({
+		project: join(base, "schedule"),
+		directory: join(base, "records"),
+		worker,
+		access,
+		approve,
+	});
+}
+
+function value(result) {
+	assert.equal(result.outcome.kind, "value");
+	return result.outcome.value;
+}
+
+function fetch(source, select) {
+	return { ...source, select };
+}
+
+async function ask(reader, runId, plan, answer) {
+	let state;
+	const store = {
+		load: () => state,
+		commit(next, previous) {
+			assert.equal(previous, state?.revision ?? 0);
+			state = next;
+			return true;
+		},
+	};
+	const dispatcher = createDispatcher({ ...reader, store });
+	const seen = [];
+	const model = reader.model(async function* ({ results }) {
+		seen.push(structuredClone(results));
+		const args = plan(results);
+		if (args) {
+			yield {
+				kind: "calls",
+				calls: [
+					{
+						id: String(results.length + 1),
+						name: "read_file",
+						arguments: args,
+					},
+				],
+			};
+		} else {
+			yield { kind: "candidate", text: answer(results) };
+		}
+	});
+	const harness = createHarness(
+		selectTools({ store, model, verifyResult: reader.verifyResult }, () => ({
+			kind: "reads",
+			reads: dispatcher.discover(),
+			current: async (result, signal) =>
+				(await reader.verifyResult(result)) ? signal : false,
+			answer,
+		})),
+	);
+	const started = performance.now();
+	const result = await runHost(
+		{ dispatcher, harness },
+		{ kind: "start", runId, input: "Check the bookings." },
+	);
+	const elapsedMs = performance.now() - started;
+	assert.equal(result.kind, "candidate");
+	assert.deepEqual(seen.at(-1), state.results);
+	assert.equal(seen.length, state.results.length + 1);
+	return { text: result.text, results: state.results, elapsedMs };
+}
+
+function lines(text) {
+	return text
+		.trimEnd()
+		.split("\n")
+		.map((row) => JSON.parse(row));
+}
+
+function cancelCount(results) {
+	const last = value(results.at(-1));
+	if (last.coverage.kind === "count") return String(last.count);
+	const records = last.rows
+		? last.rows.map((row) => JSON.parse(row.text))
+		: lines(last.content);
+	return String(records.filter((item) => item.status === "cancelled").length);
+}
+
+async function compare(base, expected) {
+	const reader = open(base, "planner");
+	const comparison = [];
+	for (const [label, choices] of [
+		["whole file", [full]],
+		["first page and exact record", [page, count, "exact"]],
+		["local count", [count]],
+		["sample only", [sample]],
+		["sample and verification", [sample, count, "exact"]],
+	]) {
+		const report = await ask(
+			reader,
+			label,
+			(results) => {
+				const next = choices[results.length];
+				if (!next) return;
+				if (!results.length) return fetch({ path }, next);
+				const prior = value(results.at(-1));
+				if (next !== "exact") return fetch(prior.source, next);
+				assert.equal(prior.count, 1);
+				assert.ok(prior.first > page.to);
+				return fetch(prior.source, { kind: "range", from: prior.first });
+			},
+			(results) => {
+				if (choices.at(-1) !== "exact") return cancelCount(results);
+				const exact = value(results.at(-1));
+				const totals = value(results.at(-2));
+				assert.equal(exact.coverage.from, totals.first);
+				assert.deepEqual(exact.source, totals.source);
+				assert.equal(JSON.parse(exact.content).status, "cancelled");
+				return String(totals.count);
+			},
+		);
+		const values = report.results.map(value);
+		const bytes = values.map((data) => Buffer.byteLength(JSON.stringify(data)));
+		const score = Number(report.text === String(expected.length));
+		if (choices.at(-1) === "exact") {
+			assert.deepEqual(JSON.parse(values.at(-1).content), expected[0]);
+			assert.doesNotMatch(JSON.stringify(values.slice(0, -1)), /private seat/);
+		}
+		if (choices[0] === page)
+			assert.deepEqual(lines(values[0].content).slice(0, 2), [
+				{ totalCancelled: 0 },
+				{ totalCancelled: 2 },
+			]);
+		comparison.push({
+			label,
+			bytes,
+			returnedBytes: bytes.reduce((a, b) => a + b, 0),
+			uncachedInputTokens: null,
+			elapsedMs: report.elapsedMs,
+			score,
+		});
+	}
+	assert.deepEqual(
+		comparison.map((row) => row.score),
+		[1, 1, 1, 0, 1],
+	);
+	for (const row of comparison.slice(1))
+		assert.ok(row.returnedBytes < comparison[0].returnedBytes);
+	console.log("File evidence", JSON.stringify(comparison));
+}
+
+async function find(base, name) {
+	return ask(
+		open(base, "desk"),
+		name,
+		(results) => {
+			if (!results.length)
+				return fetch(
+					{ path },
+					{ kind: "count", contains: JSON.stringify({ name }).slice(1, -1) },
+				);
+			const matches = value(results[0]);
+			if (!matches.count) return;
+			if (results.length === 1)
+				return fetch(matches.source, { kind: "range", from: matches.first });
+			if (results.length === 2 && matches.last !== matches.first)
+				return fetch(matches.source, { kind: "range", from: matches.last });
+		},
+		(results) => {
+			const matches = value(results[0]);
+			if (!matches.count) return "No matching booking.";
+			if (matches.count > 1) return "Which booking number?";
+			const booking = JSON.parse(value(results[1]).content);
+			return booking.seat ?? "Seat unknown.";
+		},
+	);
+}
+
+async function receive(base) {
+	const source = JSON.parse(readFileSync(join(base, "source.json"), "utf8"));
+	assert.deepEqual(Object.keys(source).sort(), ["path", "reference"]);
+	const plan = (results) => (results.length ? undefined : fetch(source, full));
+	const answer = (results) =>
+		results[0].outcome.kind === "value"
+			? cancelCount(results)
+			: "Unable to verify.";
+	let approved = 0;
+	const peer = open(
+		base,
+		"reviewer",
+		() => "ask",
+		() => {
+			approved++;
+			return true;
+		},
+	);
+	const reply = await ask(peer, "review", plan, answer);
+	assert.equal(approved, 1);
+	assert.equal(reply.text, "1");
+	assert.equal(
+		value(reply.results[0]).content,
+		readFileSync(join(base, "schedule", path), "utf8"),
+	);
+	peer.inventory()[0].change({ mode: "revoke" });
+}
+
+async function run(base) {
+	const project = join(base, "schedule");
+	mkdirSync(project);
+	const file = join(project, path);
+	const data = [
+		{ totalCancelled: 0 },
+		{ totalCancelled: 2 },
+		...Array.from({ length: 256 }, (_, i) => ({
+			id: i + 1,
+			name: [1, 214].includes(i) ? "Moss" : i === 88 ? "Iris" : "Guest " + i,
+			status: i === 214 ? "cancelled" : "confirmed",
+			...(i === 88 ? {} : { seat: i === 214 ? "private seat" : "Window " + i }),
+		})),
+	];
+	writeFileSync(
+		file,
+		data.map((item) => JSON.stringify(item)).join("\n") + "\n",
+	);
+	const sourceText = readFileSync(file, "utf8");
+	const records = sourceText
+		.trim()
+		.split(/\r?\n/)
+		.map((text) => JSON.parse(text));
+	const expected = records.filter(
+		(row) => row.id && row.status === "cancelled",
+	);
+	assert.equal(expected.length, 1);
+	await compare(base, expected);
+	const matches = await find(base, "Moss");
+	assert.equal(matches.text, "Which booking number?");
+	assert.deepEqual(
+		matches.results.slice(1).map((result) => JSON.parse(value(result).content)),
+		records.filter((row) => row.name === "Moss"),
+	);
+	assert.equal((await find(base, "Iris")).text, "Seat unknown.");
+	assert.equal((await find(base, "Fern")).text, "No matching booking.");
+
+	const first = await ask(
+		open(base, "sender"),
+		"initial",
+		(results) => (results.length ? undefined : fetch({ path }, page)),
+		() => "Read the first page.",
+	);
+	const snapshot = value(first.results[0]);
+	writeFileSync(join(base, "source.json"), JSON.stringify(snapshot.source));
+	execFileSync(process.execPath, [process.argv[1], "receive", base], {
+		stdio: "inherit",
+	});
+	const revoked = open(
+		base,
+		"reviewer",
+		() => "ask",
+		() => assert.fail("Revoked"),
+	);
+	const plan = (results) =>
+		results.length
+			? undefined
+			: fetch(snapshot.source, {
+					kind: "range",
+					from: page.to + 1,
+					to: snapshot.coverage.lines,
+				});
+	const answer = (results) =>
+		results[0].outcome.kind === "value" ? "Retrieved." : "Unable to verify.";
+	const denial = await ask(revoked, "revoked", plan, answer);
+	assert.equal(denial.text, "Unable to verify.");
+	assert.equal(denial.results[0].outcome.kind, "denied");
+	assert.doesNotMatch(JSON.stringify(denial), /private seat/);
+	const reopened = open(base, "sender");
+	const rest = await ask(reopened, "remainder", plan, answer);
+	assert.equal(snapshot.content + value(rest.results[0]).content, sourceText);
+	writeFileSync(file, sourceText.replace("private seat", "changed seat"));
+	assert.equal(await reopened.verifyResult(first.results[0]), false);
+	const stale = await ask(reopened, "stale", plan, answer);
+	assert.equal(stale.text, "Unable to verify.");
+	assert.equal(stale.results[0].outcome.kind, "failed");
+	assert.doesNotMatch(JSON.stringify(stale), /private seat|changed seat/);
+}
+
+if (process.argv[2] === "receive") await receive(process.argv[3]);
+else {
+	const base = mkdtempSync(join(tmpdir(), "file evidence "));
+	try {
+		await run(base);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+}

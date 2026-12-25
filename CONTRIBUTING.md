@@ -78,6 +78,8 @@ Run `mise run test` for the installed checks, the real terminal on Linux and mac
 
 ### Files and attachments
 
+Run `mise run test` for the [installed file comparison](test/evidence.mjs). Verify the cancellation against the complete file, then check the exact booking outside the first page. Compare bytes at each step, elapsed milliseconds and the score separately. The sample misses the cancellation and must score zero. The scripted model reports no tokens, so uncached input stays unknown. Check a duplicate name, a missing seat, a changed file and a revoked grant. Reopen the saved source in another process with fresh approval and compare the whole file with the joined ranges.
+
 Run `mise run test` with the [file tests](test/files.test.ts) and [installed checks](test/file-client.mjs). Use temporary folders and the scripted connection. Compare what the model receives with the selected files, then check the saved conversation and actual bytes. Exercise out-of-project links and a competing save after each read, create and edit. Keep the old passage in the competing version. Fill an empty file, then try the same replacement in a nonempty file. Stop, revoke permission or change the saved request while the write is staged. Verify the original bytes and check for leftover temporary files. Check the receipts after a lost reply, an upgrade and a rollback.
 
 Open a project by its real path and through a directory link. Confirm that the files, permissions and conversations agree. On POSIX include a link followed by `..` in the project path.

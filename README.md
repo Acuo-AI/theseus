@@ -135,6 +135,8 @@ npm exec --offline -- theseus run --project ./trip --format json "Summarize the 
 
 The second command lets a saved model request project files. By default each request needs your approval. To allow unattended reads, open `npm exec --offline -- theseus --project ./trip`, enter `/permissions` and choose **Allow in this project** separately for **List a folder**, **Inspect a file or folder** and **Read a file**. These choices apply to the whole project, including hidden files. Use **Ask every time** or **Revoke access** to change them. A custom host supplies its own tools and access rules.
 
+For a long file, try “Count the lines containing cancelled in bookings.txt, then show me the first match.” Theseus can [return selected lines or a count](#select-evidence-from-a-file) while checking the whole file locally. Each follow-up read uses the same permission rules.
+
 Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
 
 Theseus checks the version of a project file you attached, read, created or edited during the request. When several changes arrive together, Theseus remembers every proposed file before the first approval, even if you close the terminal. Consecutive edits to one file can build on a verified change. If someone saves the file in the meantime, ask Theseus to read it again and propose a new edit. If a read and an edit arrive together, the model hasn't seen the new text yet. Check the new text before approving another change, even if the passage you want to replace still matches.
@@ -634,6 +636,43 @@ If a fresh attempt leaves the same facts unverified with no change in the availa
 When using [answer checks](#check-an-answer-before-saving-it), include every requested subject. The answer policy sees only calls dispatched in this run in `turn.results`. A reused observation can share a call ID with a different operation in the current run. Bind a fresh result by its exact current call. For a reused fact, supply the verified host record as a trusted `{ document, value }` source while its grant holds. A denial or failure takes precedence over the earlier record.
 
 Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
+
+### Select evidence from a file
+
+The standalone file reader accepts a `select` argument. To use the same reader in your own host, give it the project, a private storage directory outside the project and a stable worker name. The host decides who can use that name. Keep the store and journal private to that worker.
+
+```js
+import { createHarness } from "@acuo/theseus";
+import { createFileReader } from "@acuo/theseus/selection";
+import { createDispatcher } from "@acuo/theseus/tools";
+
+function fileHost({ project, directory, worker, approve, store, model }) {
+  const reader = createFileReader({
+    project, directory, worker, approve,
+    access: () => "ask",
+  });
+  const dispatcher = createDispatcher({ store, ...reader });
+  const harness = createHarness({
+    store, model: reader.model(model), verifyResult: reader.verifyResult,
+  });
+  return { harness, dispatcher, inventory: reader.inventory };
+}
+```
+
+`access()` checks the general rule. `access(target)` checks the resolved path. Return `"allowed"`, `"ask"` or `"denied"`. When a decision is needed, `approve(request, signal, description)` receives the resolved target in the description. For recovery, use `createRecoverableDispatcher({ store, journal, ...reader })`. Keep the same worker name and directory after a restart.
+
+For `read_file`, passing just `{ path }` still returns the complete `content` and its edit `version`. Add a selection to get a `source` for later verification and `coverage` with the selection kind and total line count. The version covers the original file bytes. The reader processes the file locally and returns only the requested data.
+
+| `select` | What comes back |
+| --- | --- |
+| `{ kind: "range", from: 7, to: 12 }` | Exact text with the original line endings. Lines start at one. Both endpoints count. The returned range ends at the last available line. Omit `to` for one line. |
+| `{ kind: "sample", size: 4 }` | Up to four evenly spaced rows with their line numbers and text. A sample can miss a decisive record. |
+| `{ kind: "count", contains: "cancelled" }` | The number of lines containing the case-sensitive literal, plus the first and last matching line numbers when present. A line counts once. |
+| `{ kind: "full" }` | The complete text. |
+
+To check a match, take `value` from a verified count and submit `{ ...value.source, select: { kind: "range", from: value.first } }` as a new call. Use `value.source` alone to request all the text. A source contains just the project path and a reference bound to the file and version. Pass only that source to another worker. It needs its own permission to read the file. Each call checks the resolved file again. A missing line, changed file or denied request leaves the requested evidence unavailable. Say what remains unknown. A new read without the reference starts from the current file.
+
+Use the count only for questions it answers. A text match can occur in a heading or a summary. Check the actual records when totals conflict. If two bookings have the same name, check their numbers or ask which booking the user means. The [installed comparison](test/evidence.mjs) shows these steps with `selectTools` and a second worker. When reusing observations, keep checking the live grant and calling `reader.verifyResult` for the current worker.
 
 ### Connect a host to the permission menus
 

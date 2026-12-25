@@ -238,6 +238,7 @@ function install(record, step) {
 		run("sessions.mjs");
 		run("notebook.mjs");
 		run("inspection.mjs");
+		run("evidence.mjs");
 		run("session-handoffs.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {

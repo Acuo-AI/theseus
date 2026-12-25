@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { fileEvidenceModel } from "./file-evidence.ts";
+import { fileTitle, fileTools } from "./files.ts";
+import { createToolPolicy, type ApproveTool } from "./permissions.ts";
+import { createToolSettings } from "./tool-settings.ts";
 import type {
 	Adapters,
 	Engine,
@@ -17,6 +21,43 @@ import type {
 import { validateBatch } from "./validation.ts";
 
 type Awaitable<T> = T | Promise<T>;
+
+export type FileReaderOptions = {
+	project: string;
+	directory: string;
+	worker: string;
+	access(target?: string): "allowed" | "ask" | "denied";
+	approve?: ApproveTool;
+};
+
+export function createFileReader({
+	project,
+	directory,
+	worker,
+	access,
+	approve,
+}: FileReaderOptions) {
+	if (!worker.trim()) throw new Error("Identify the worker reading this file.");
+	const settings = createToolSettings({
+		project,
+		directory,
+		host: JSON.stringify(["files", worker]),
+	});
+	const files = fileTools({
+		project,
+		directory,
+		worker,
+		settings,
+		access: (_, target) => access(target),
+	}).filter(({ handler }) => handler.tool.name === "read_file");
+	const policy = createToolPolicy({ tools: () => files, settings, approve });
+	return {
+		...policy,
+		model: (model: Model) =>
+			fileEvidenceModel(model, policy.verifyResult, true),
+	};
+}
+
 export type Observation = { tool: Tool; result: ToolResult };
 export type Selection =
 	| { kind: "background"; tool: Tool; argument: string }
@@ -38,6 +79,7 @@ type Choose = (request: Request & { runId: string }) => Selection | undefined;
 type Reads = Extract<Selection, { kind: "reads" }>;
 type Decision = Exclude<ModelReply, { kind: "progress" }>;
 type Plan = {
+	verify: Adapters["verifyResult"];
 	group: ToolCall[];
 	replacements: ToolCall[];
 	repeated: ToolCall[];
@@ -268,6 +310,7 @@ async function selectReads(
 	const seen: ToolCall[] = [];
 	const selected: { call: ToolCall; grant?: AbortSignal }[] = [];
 	const observations: ToolResult[] = [];
+	const files: ToolResult[] = [];
 	plan.replacements = [];
 	let reuse = true;
 	for (const call of [...carried, ...incoming]) {
@@ -305,6 +348,14 @@ async function selectReads(
 			continue;
 		}
 		if (result && result.outcome.kind === "value") {
+			if (tool.name === "read_file" && fileTitle(tool)) {
+				if (!(await plan.verify(structuredClone(result)))) {
+					if (turn.results.includes(result)) return unconfirmed(plan);
+					selected.push({ call });
+					continue;
+				}
+				files.push(result);
+			}
 			plan.replacements.push(call);
 			const saved = plan.grants.find((entry) =>
 				isDeepStrictEqual(entry.result, result),
@@ -376,6 +427,9 @@ async function selectReads(
 		}
 		try {
 			const text = await options.answer(structuredClone(observations), active);
+			for (const file of files)
+				if (!(await plan.verify(structuredClone(file))))
+					return unconfirmed(plan);
 			if (!active.aborted) {
 				plan.access = active;
 				plan.retry = pending;
@@ -570,6 +624,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			session?.checkpoint,
 		);
 		const plan: Plan = {
+			verify: adapters.verifyResult.bind(adapters),
 			group,
 			replacements: [],
 			repeated: [],

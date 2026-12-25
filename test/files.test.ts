@@ -35,10 +35,16 @@ import {
 	type ToolResult,
 } from "../src/index.ts";
 import { runHost } from "../src/host.ts";
+import { createFileReader, selectTools } from "../src/selection.ts";
+import { fileEvidenceModel } from "../src/file-evidence.ts";
+import { Inspection } from "../src/inspection.ts";
+import { record } from "../src/inspection-record.ts";
+import { describeRun } from "../src/inspection-view.ts";
 import { createToolAccess, type ApproveTool } from "../src/permissions.ts";
 import { createToolSettings } from "../src/tool-settings.ts";
 import {
 	createRecoverableDispatcher,
+	createDispatcher,
 	type RecoveryRecord,
 	type ToolRequest,
 } from "../src/tools.ts";
@@ -75,12 +81,15 @@ function fixture(t: TestContext) {
 	};
 	const open = (
 		decide = approve,
-		grant = (operation: FileOperation, _path?: string) =>
+		grant = (
+			operation: FileOperation,
+			_path?: string,
+		): "allowed" | "ask" | "denied" =>
 			operation === "edit_file" || operation === "create_file"
 				? ("ask" as const)
 				: ("allowed" as const),
 	) => {
-		const tools = fileTools({ ...scope, access: grant });
+		const tools = fileTools({ ...scope, access: grant, settings });
 		const access = createToolAccess({
 			store: { load: () => undefined, commit: () => false },
 			journal: { load: () => undefined, commit: () => false },
@@ -1945,4 +1954,379 @@ test("a grant can allow one script to write without opening access to another pa
 	assert.ok(result && result.outcome.kind === "effect");
 	assert.equal(readFileSync(created, "utf8"), "written");
 	assert.ok(!existsSync(join(f.project, "other.txt")));
+});
+
+function fileValue(result: ToolResult | false | undefined) {
+	assert.ok(result && result.outcome.kind === "value");
+	const { value } = result.outcome;
+	assert.ok(value && typeof value === "object" && !Array.isArray(value));
+	const { source } = value;
+	assert.ok(source && typeof source === "object" && !Array.isArray(source));
+	assert.equal(source.path, name);
+	assert.match(String(source.reference), /^[a-f0-9]{64}$/);
+	return { value, source };
+}
+
+test("ranges preserve exact lines and samples retain positions without publishing gaps", async (t) => {
+	const f = fixture(t);
+	const text = "Iris\r\n\r\nZürich\rMoss\n行程";
+	writeFileSync(f.file, Buffer.from("\ufeff" + text, "utf16le").swap16());
+	const open = f.open();
+	const path = name;
+	const select = { kind: "range", from: 1, to: 2 };
+	const first = await open.call(f.request("read_file", { path, select }));
+	const { value, source } = fileValue(first);
+	assert.equal(value.content, "Iris\r\n\r\n");
+	assert.deepEqual(value.coverage, { kind: "range", lines: 5, from: 1, to: 2 });
+	assert.doesNotMatch(JSON.stringify(value), /Moss|Zürich/);
+	assert.equal(
+		value.version,
+		createHash("sha256").update(readFileSync(f.file)).digest("hex"),
+	);
+	const next = await f.open().call(
+		f.request("read_file", {
+			...source,
+			select: { kind: "range", from: 3, to: 10 },
+		}),
+	);
+	const rest = fileValue(next).value;
+	assert.deepEqual(rest.coverage, { kind: "range", lines: 5, from: 3, to: 5 });
+	assert.equal(String(value.content) + String(rest.content), text);
+	const all = fileValue(
+		await f.open().call(f.request("read_file", source)),
+	).value;
+	assert.deepEqual(all.coverage, { kind: "full", lines: 5 });
+	assert.equal(all.content, text);
+	for (const size of [2, 6]) {
+		const sample = fileValue(
+			await f.open().call(
+				f.request("read_file", {
+					...source,
+					select: { kind: "sample", size },
+				}),
+			),
+		).value;
+		assert.deepEqual(sample.coverage, {
+			kind: "sample",
+			lines: 5,
+			size: Math.min(size, 5),
+		});
+		assert.equal(sample.content, undefined);
+		if (size === 2)
+			assert.deepEqual(sample.rows, [
+				{ line: 2, text: "\r\n" },
+				{ line: 4, text: "Moss\n" },
+			]);
+		else
+			assert.deepEqual(
+				sample.rows,
+				["Iris\r\n", "\r\n", "Zürich\r", "Moss\n", "行程"].map((text, i) => ({
+					line: i + 1,
+					text,
+				})),
+			);
+	}
+	const missing = await f.run("read_file", {
+		...source,
+		select: { kind: "range", from: 6 },
+	});
+	assert.equal(missing.kind, "failed");
+	const invalid = await f.run("read_file", {
+		...source,
+		select: { kind: "range", from: 2, to: 1 },
+	});
+	assert.equal(invalid.kind, "failed");
+	const tools = open.handlers().map((h) => h.tool);
+	const malformed: ToolCall["arguments"][] = [
+		{ kind: "range", from: 0 },
+		{ kind: "sample", size: 1.5 },
+		{ kind: "full", size: 1 },
+		{ kind: "count", contains: "" },
+		{ kind: "range", from: Number.MAX_SAFE_INTEGER + 1 },
+	];
+	for (const select of malformed) {
+		const req = f.request("read_file", { path, select });
+		assert.equal(validateBatch({ tools, results: [] }, [req.call]), false);
+	}
+	writeFileSync(f.file, "");
+	const empty = fileValue(
+		await open.call(
+			f.request("read_file", { path, select: { kind: "sample", size: 3 } }),
+		),
+	).value;
+	assert.deepEqual(empty.rows, []);
+	assert.deepEqual(empty.coverage, { kind: "sample", size: 0, lines: 0 });
+});
+
+test("the record, project and fresh grant must agree on each selected value", async (t) => {
+	const f = fixture(t);
+	const req = f.request("read_file", {
+		path: name,
+		select: { kind: "range", from: 1 },
+	});
+	const open = f.open();
+	const result = await open.call(req);
+	assert.ok(result);
+	const { source, value } = fileValue(result);
+	assert.deepEqual(await f.open().read(req, signal), result);
+	const tampered: ToolCall["arguments"][] = [
+		{ content: "false" },
+		{ coverage: { kind: "full", lines: 2 } },
+		{ source: { path: "other", reference: source.reference } },
+	];
+	for (const patch of tampered) {
+		assert.equal(
+			await open.verifyResult({
+				...result,
+				outcome: { kind: "value", value: { ...value, ...patch } },
+			}),
+			false,
+		);
+	}
+	writeFileSync(join(f.project, "copy"), checklist);
+	const wrong = await f.run("read_file", { ...source, path: "copy" });
+	assert.equal(wrong.kind, "failed");
+	const other = fixture(t);
+	const foreign = await other.run("read_file", source);
+	assert.equal(foreign.kind, "failed");
+	const blocked = f.open(undefined, (_, path) =>
+		path === f.file ? "denied" : "allowed",
+	);
+	assert.equal(await blocked.read(req, signal), undefined);
+	assert.equal(await blocked.verifyResult(result), false);
+	assert.equal(await blocked.call(f.request("read_file", source)), false);
+	f.settings.change("read_file", f.settings.read("read_file"), {
+		mode: "revoke",
+	});
+	assert.equal(await open.read(req, signal), undefined);
+	assert.equal(await open.verifyResult(result), false);
+	assert.equal(await open.call(f.request("read_file", source)), false);
+	f.settings.change("read_file", f.settings.read("read_file"), {
+		mode: "default",
+	});
+	assert.equal(await open.read(req, signal), undefined);
+	assert.deepEqual(
+		fileValue(await open.call(f.request("read_file", source))).value.content,
+		checklist,
+	);
+	const replacement = join(f.project, "next");
+	writeFileSync(replacement, checklist);
+	renameSync(replacement, f.file);
+	const stale = await f.run("read_file", source);
+	assert.equal(stale.kind, "failed");
+	unlinkSync(f.file);
+	assert.equal((await f.run("read_file", source)).kind, "failed");
+});
+
+test("a worker can share a source without passing an approval or saved rows", async (t) => {
+	const f = fixture(t);
+	const req = f.request("read_file", {
+		path: name,
+		select: { kind: "sample", size: 1 },
+	});
+	let allowed = true;
+	let approvals = 0;
+	const worker = (worker: string) =>
+		createFileReader({
+			...f.scope,
+			worker,
+			access: () => (allowed ? "ask" : "denied"),
+			approve: () => {
+				approvals++;
+				return true;
+			},
+		});
+	const owner = worker("first");
+	const handler = owner.handlers()[0];
+	const grant = await handler.authorize(req, signal);
+	assert.ok(grant instanceof AbortSignal);
+	const result = await handler.execute(req, { signal: grant, progress() {} });
+	assert.ok(result);
+	assert.equal(approvals, 1);
+	assert.ok(await worker("first").verifyResult(result));
+	const peer = worker("second");
+	assert.equal(await peer.read(req, signal), undefined);
+	assert.equal(await peer.verifyResult(result), false);
+	let seen = false;
+	const guarded = peer.model(async function* () {
+		seen = true;
+		yield { kind: "candidate", text: "private" };
+	});
+	const turn = {
+		version: 1 as const,
+		runId: req.runId,
+		input: "When?",
+		instructions: "",
+		tools: [handler.tool],
+		results: [result],
+	};
+	const hidden = [];
+	for await (const reply of guarded(turn, signal)) hidden.push(reply);
+	assert.equal(seen, false);
+	assert.match(hidden[0].text ?? "", /couldn’t verify/);
+	const readAgain = peer.handlers()[0];
+	const secondGrant = await readAgain.authorize(req, signal);
+	assert.ok(secondGrant instanceof AbortSignal);
+	const copied = await readAgain.execute(req, {
+		signal: secondGrant,
+		progress() {},
+	});
+	assert.deepEqual(copied, result);
+	assert.equal(approvals, 2);
+	const revoked = peer.model(async function* () {
+		allowed = false;
+		yield { kind: "candidate", text: "private" };
+	});
+	const stopped = [];
+	for await (const reply of revoked(turn, signal)) stopped.push(reply);
+	assert.match(stopped[0].text ?? "", /couldn’t verify/);
+	assert.equal(await peer.read(req, signal), undefined);
+	assert.equal(await owner.verifyResult(result), false);
+});
+
+test("inspection records coverage and UTF-8 response volume without file contents or references", async (t) => {
+	const f = fixture(t);
+	writeFileSync(f.file, "Moss Moss\nElsewhere\nMoss\n");
+	const run = new Inspection();
+	const choices = [
+		{ kind: "full" },
+		{ kind: "range", from: 2 },
+		{ kind: "sample", size: 2 },
+		{ kind: "count", contains: "Moss" },
+	] as const;
+	const requests = choices.map((select) =>
+		f.request("read_file", { path: name, select }),
+	);
+	const position = { version: 1 as const, runId: "trip", revision: 1 };
+	run.event({ ...position, kind: "calls", calls: requests.map((r) => r.call) });
+	const results: ToolResult[] = [];
+	const volumes = [];
+	for (const req of requests) {
+		const result = await f.open().call(req);
+		assert.ok(result);
+		const { value } = fileValue(result);
+		results.push(result);
+		volumes.push(Buffer.byteLength(JSON.stringify(value)));
+	}
+	const computation = fileValue(results[3]).value;
+	assert.equal(computation.count, 2);
+	assert.equal(computation.first, 1);
+	assert.equal(computation.last, 3);
+	assert.doesNotMatch(JSON.stringify(computation), /Moss|Elsewhere/);
+	run.event({ ...position, kind: "accepted", results });
+	const measured = record.parse(run.finish("answered"));
+	assert.deepEqual(
+		measured.tools.map((t) => t.file?.bytes),
+		volumes,
+	);
+	assert.deepEqual(
+		measured.tools.map((t) => t.file?.returned),
+		[3, 1, 2, 0],
+	);
+	const report = describeRun(measured);
+	assert.match(report, /count across 3 lines/);
+	assert.match(report, /range, 1 of 3 lines/);
+	assert.doesNotMatch(
+		JSON.stringify(measured) + report,
+		/Moss|Elsewhere|行程|[a-f0-9]{64}/,
+	);
+});
+
+test("a verified edit retires the selected text without losing the edit receipt", async (t) => {
+	const f = fixture(t);
+	const open = f.open();
+	const read = await open.call(
+		f.request("read_file", { path: name, select: { kind: "range", from: 1 } }),
+	);
+	const { value } = fileValue(read);
+	const edit = await open.call(
+		f.request("edit_file", { ...change, version: value.version }),
+	);
+	assert.ok(read && edit && edit.outcome.kind === "effect");
+	const results = [read, edit];
+	const guarded = fileEvidenceModel(async function* (turn, _signal, context) {
+		assert.deepEqual(turn.results, [edit]);
+		assert.doesNotMatch(JSON.stringify(context), /08:45/);
+		yield { kind: "candidate", text: "Edited." };
+	}, open.verifyResult);
+	const replies = [];
+	for await (const reply of guarded(
+		{
+			version: 1,
+			runId: read.runId,
+			tools: [],
+			input: "Edit",
+			instructions: "",
+			results,
+		},
+		signal,
+		{
+			messages: [
+				{ role: "tool", callId: read.call.id, content: JSON.stringify(value) },
+			],
+			contextTokens: 8192,
+			outputTokens: 256,
+			purpose: "conversation",
+			toolChoice: "auto",
+		},
+	))
+		replies.push(reply);
+	assert.deepEqual(replies, [{ kind: "candidate", text: "Edited." }]);
+	assert.equal(results.length, 2);
+	assert.equal(
+		readFileSync(f.file, "utf8"),
+		checklist.replace("08:45", "09:00"),
+	);
+});
+
+test("revocation during selection or the host answer leaves no stale claim", async (t) => {
+	for (const during of ["draft", "answer"]) {
+		const f = fixture(t);
+		let allowed = true;
+		let state: RunState | undefined;
+		const store = {
+			load: () => state,
+			commit(next: RunState) {
+				state = next;
+				return true;
+			},
+		};
+		const reader = createFileReader({
+			...f.scope,
+			worker: "reader",
+			access: () => (allowed ? "allowed" : "denied"),
+		});
+		const dispatcher = createDispatcher({ ...reader, store });
+		const req = f.request("read_file", {
+			path: name,
+			select: { kind: "range", from: 1 },
+		});
+		let answers = 0;
+		const model = reader.model(async function* (turn) {
+			if (!turn.results.length) yield { kind: "calls", calls: [req.call] };
+			else {
+				if (during === "draft") allowed = false;
+				yield { kind: "candidate", text: "08:45" };
+			}
+		});
+		const harness = createHarness(
+			selectTools({ store, model, verifyResult: reader.verifyResult }, () => ({
+				kind: "reads",
+				reads: dispatcher.discover(),
+				current: (_result, active) => active,
+				answer() {
+					answers++;
+					if (during === "answer") allowed = false;
+					return "08:45";
+				},
+			})),
+		);
+		const reply = await runHost(
+			{ harness, dispatcher },
+			{ kind: "start", runId: req.runId, input: "When?" },
+		);
+		assert.ok(reply.kind === "candidate");
+		assert.match(reply.text, /couldn’t verify/);
+		assert.equal(answers, during === "draft" ? 0 : 1);
+	}
 });
