@@ -10,10 +10,20 @@ const commands: CliCommand[] = [
 		run: async (args) => (await import("./terminal.ts")).terminal(args, false),
 	},
 	{
+		name: "demo",
+		usage: "demo [--recovery saved|lookup|missing] [--model name]",
+		summary: "Try the notebook offline or with a saved model.",
+		run: async (args) => (await import("./notebook-command.ts")).notebook(args),
+	},
+	{
 		name: "resume",
 		usage: "resume [name] [--host file] [--model name] [--project folder]",
-		summary: "Return to a saved conversation.",
-		run: async (args) => (await import("./terminal.ts")).terminal(args, true),
+		summary:
+			"Return to a conversation or use theseus resume notebook for the demo.",
+		run: async (args) =>
+			args.length === 1 && args[0] === "notebook"
+				? (await import("./notebook-command.ts")).notebook([], true)
+				: (await import("./terminal.ts")).terminal(args, true),
 	},
 	{
 		name: "run",

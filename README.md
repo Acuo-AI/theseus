@@ -7,7 +7,7 @@
 
 Theseus is a portable TypeScript interface for running an agent in a script or behind an application. You provide the model, available tools, session store and result verification. A caller can change the engine without changing how it handles tool requests or verifies outcomes.
 
-Run the examples offline or [connect a local or hosted model](docs/models.md) from the terminal. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
+Try the [offline notebook](#recover-an-interrupted-notebook-reply) or [connect a local or hosted model](docs/models.md) from the terminal. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
 
 ## Run the examples
 
@@ -40,6 +40,52 @@ npm exec --offline -- theseus --help
 The local command uses the same package as `import "@acuo/theseus"`. To run it directly, use `./node_modules/.bin/theseus --help` on Linux or macOS and `.\node_modules\.bin\theseus.cmd --help` on Windows.
 
 Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
+
+## Recover an interrupted notebook reply
+
+Start with the [installed command](#install-the-local-command). The default exercise uses a script and an empty notebook. It works offline, even if you've already selected a model.
+
+```sh
+npm exec --offline -- theseus demo
+```
+
+1. Theseus asks to add Iris. Use the arrows to select **Allow once** and press Enter.
+2. Approve Moss the same way. The notebook adds the line, but the exercise interrupts the reply. The command prints the actual notebook and exits with status 6.
+3. Open a new terminal in the same installation and run the following command.
+
+```sh
+npm exec --offline -- theseus resume notebook
+```
+
+At the interruption, `Saved receipts 2` means the notebook saved both receipts. Only the first reached Theseus. On resume, Theseus verifies Moss from the second receipt without writing again. Look for `Verified changes 2`.
+
+```text
+Notebook
+1. "Iris"
+2. "Moss"
+Attempts 2   Verified changes 2   Repeated writes 0   Lookups 0
+```
+
+Run the resume command again to check the finished notebook. Starting another demo creates a fresh notebook. The exercise keeps its own files in `~/.theseus/notebook`, separate from project conversations. The resume command opens the latest exercise.
+
+Try declining the first request or pressing Ctrl+C before approving it. The notebook stays empty. Stopping at the second request keeps Iris. Esc leaves an approval open so you can decide when you resume.
+
+### Try a missing receipt
+
+Run either command below, approve both lines, then run `npm exec --offline -- theseus resume notebook`.
+
+| Start the exercise | What happens on resume |
+| --- | --- |
+| `npm exec --offline -- theseus demo --recovery lookup` | You authorize one lookup for the interrupted write. The service supplies the missing receipt. Expect two verified changes and one lookup. |
+| `npm exec --offline -- theseus demo --recovery missing` | Only Iris has a receipt. Theseus asks whether Moss was added. Choose **Leave unresolved** if you're unsure. You can answer later. |
+
+Your answer survives another restart. If you confirm Moss, you'll still see one verified change because the count comes from receipts. Check the numbered lines for yourself. The notebook keeps every actual write, including repeated text. With redirected input, supply `yes` or `no` on its own line for each decision, or `unsure` to leave a result open.
+
+### Try your model
+
+After you [save a connection](docs/models.md), run `npm exec --offline -- theseus demo --model local` or `npm exec --offline -- theseus demo --model hosted` with the name you chose. You can combine `--model` with any recovery option. Here `--offline` applies to npm. The selected model receives the task and tool outcomes, and a hosted service can charge for requests.
+
+Review each proposed line before approving it. The model might skip a line, change it or ask to write it twice. Compare its actual reply with the notebook. The interrupted request continues with its original connection when you resume.
 
 ## Run a request from a script
 
@@ -99,7 +145,7 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 
 Ctrl+D exits when idle. If a request is unfinished, Enter continues it and Ctrl+D leaves it saved for later. Theseus keeps accepted replies with the conversation. A partial draft does not become a reply when you stop.
 
-Run `theseus resume` to choose a conversation or `theseus resume notebook` to select one by name. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
+Run `theseus resume` to choose a conversation or `theseus resume orders` to select one by name. The exact command `theseus resume notebook` opens the [notebook demo](#recover-an-interrupted-notebook-reply). To find a project conversation with that title, enter `/sessions notebook` in chat. When titles match, the list shows a message, reply or outcome that differs. Press Tab to read a conversation without opening it. Esc returns to the list. For the orders example, use `npm exec --offline -- theseus resume --host ./orders.mjs`. Choose the same host and project you used before. The project defaults to the current directory. Use `--project ./shop` to select a different folder without changing how the host path resolves.
 
 ### Choose tools and approve a request
 

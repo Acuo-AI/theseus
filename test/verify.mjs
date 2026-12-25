@@ -140,6 +140,8 @@ function checkCommand(record) {
 	assert.equal(help.stderr, "");
 	assert.ok(help.stdout.includes(`Theseus ${record.version}\n`));
 	assert.match(help.stdout, /theseus --help/);
+	assert.match(help.stdout, /theseus demo .*--recovery .*--model/);
+	assert.match(help.stdout, /theseus resume notebook/);
 	assert.ok(!help.stdout.includes("\x1b"));
 	const invalid = invoke("unknown-command", "private-argument");
 	assert.ifError(invalid.error);
@@ -209,6 +211,7 @@ function install(record, step) {
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
 		run("sessions.mjs");
+		run("notebook.mjs");
 		run("session-handoffs.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {

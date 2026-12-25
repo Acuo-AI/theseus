@@ -98,6 +98,7 @@ export function preparePreview(directory: string) {
 		"test/mcp-server.mjs",
 		"test/mcp.mjs",
 		"test/model-client.mjs",
+		"test/notebook.mjs",
 		"test/orders-host.mjs",
 		"test/permissions-client.mjs",
 		"test/permissions-host.mjs",

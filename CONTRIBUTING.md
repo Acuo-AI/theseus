@@ -25,6 +25,12 @@ Run `mise run test` to install in a path with spaces. The [consumer](test/verify
 
 The [pipeline test](test/pipeline.mjs) starts the installed command with separate input and output streams. On Linux and macOS it uses Python 3's standard `pty` module to supply a real terminal for stdin. Run `mise run check` and compare the command's exit status, parsed records and effect count with the [test host's ledger](test/pipeline-host.mjs). Keep the [script interface](README.md#run-a-request-from-a-script) compatible with the independent consumer. Include missing approval, a refusal, a preauthorized action, a lost response and a late effect after Stop. Reopen each saved conversation and check what a follow-up would see. Fail the next results commit, cancellation commit and host shutdown separately. Verify that earlier effects still count exactly once.
 
+### Notebook recovery
+
+Run `mise run test`. The [notebook tests](test/notebook.test.ts) reopen the service and the journal independently. The [installed exercise](test/notebook.mjs) uses the runtime-only install and a fresh home for each case. Compare line contents, attempts, receipts and lookups after each interruption. Check that a saved confirmation stays separate from a service receipt after the model connection drops. The loopback servers for both routes should see ordered tool outcomes without any receipt details or notebook history.
+
+Try the [walkthrough](README.md#recover-an-interrupted-notebook-reply) in the installed preview. Use Ctrl+C at the first approval, then in a fresh demo at the second. Expect zero lines, then just Iris. Reopen a completed exercise and check that the counts stay put. With a host selected, verify that a conversation named `notebook` still opens with `theseus resume notebook --host ./orders.mjs`.
+
 ### Interactive changes
 
 Add slash commands and keyboard shortcuts together in [the terminal](src/terminal.ts). Each action receives the terminal, its arguments and a signal for Ctrl+C. Use `present` for choices and `show` for a message. This keeps help, keyboard controls and plain rendering in sync.
