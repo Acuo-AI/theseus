@@ -41,6 +41,7 @@ const baseline = {
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 export function checkHistory(previous, current, second) {
 	assert.notEqual(current.version, original.version);
+	assert.notEqual(current.version, baseline.version);
 	assert.doesNotMatch(current.version, /test-upgrade/);
 	assert.notEqual(
 		current.integrity,
@@ -91,15 +92,111 @@ export function checkHistory(previous, current, second) {
 		assert.equal(pin.resolved, `file:${record.filename}`);
 	}
 }
-export function rollback(previous, current, second) {
+export function replay(cwd, route, snapshot) {
+	return JSON.parse(
+		execFileSync(
+			process.execPath,
+			["engine-parity.mjs", route, ...(snapshot ? [snapshot] : [])],
+			{ cwd, encoding: "utf8" },
+		),
+	);
+}
+
+function compare(copy, native) {
+	const snapshot = join(copy, "compacted.json");
+	for (const file of [
+		"engine-parity.mjs",
+		"selection-host.mjs",
+		"terminal-client.mjs",
+		"orders.mjs",
+		"compaction.mjs",
+		"notebook.mjs",
+	])
+		copyFileSync(file, join(copy, file));
+	const { elapsedMs: reference, ...expected } = replay(
+		copy,
+		"reference",
+		snapshot,
+	);
+	const { elapsedMs: current, ...actual } = native;
+	const { elapsedMs: resumed, ...migrated } = replay(
+		process.cwd(),
+		"resume",
+		snapshot,
+	);
+	assert.deepEqual(actual, expected);
+	assert.deepEqual(migrated, expected);
+	const fixtures = [
+		"answers.mjs",
+		"assignments.mjs",
+		"orders-host.mjs",
+		"reads.mjs",
+		"interrupt.mjs",
+		"selection.mjs",
+	];
+	const entry = 'import { createEngine } from "@acuo/theseus/engine";';
+	const legacy =
+		'import { createDshEngine as createEngine } from "@acuo/theseus/dsh";';
+	for (const file of fixtures) {
+		const source = readFileSync(file, "utf8");
+		assert.ok(source.includes(entry));
+		writeFileSync(join(copy, file), source.replace(entry, legacy));
+	}
+	for (const file of [...fixtures, "notebook.mjs", "compaction.mjs"]) {
+		execFileSync(process.execPath, [file], { cwd: copy, stdio: "inherit" });
+	}
+	const { traces, requests, writes, attempts } = actual;
+	const elapsedMs = { reference, current, resumed };
+	console.log(
+		"Scripted engine comparison",
+		traces.length,
+		"observations matched,",
+		attempts,
+		"attempt,",
+		writes,
+		"write. Elapsed ms",
+		elapsedMs,
+	);
+	return {
+		observations: traces.length,
+		requests,
+		writes,
+		attempts,
+		elapsedMs,
+		cache: "No provider cache in scripted models",
+	};
+}
+
+export function rollback(previous, current, second, native) {
 	const npm = process.env.npm_execpath;
 	assert.ok(npm);
 	checkHistory(previous, current, second);
 	const copy = mkdtempSync(join(tmpdir(), "independent consumer "));
 	let installed;
+	const cached = new Set();
 	function install(path, record, development = false) {
 		for (const file of [name, lock, record.filename])
 			copyFileSync(join(path, file), join(copy, file));
+		if (
+			record !== current &&
+			!cached.has(record) &&
+			process.env.npm_config_offline !== "true"
+		) {
+			execFileSync(
+				process.execPath,
+				[
+					npm,
+					"ci",
+					"--ignore-scripts",
+					"--prefer-offline",
+					"--omit=dev",
+					"--no-audit",
+					"--no-fund",
+				],
+				{ cwd: copy },
+			);
+			cached.add(record);
+		}
 		execFileSync(
 			process.execPath,
 			[
@@ -122,6 +219,13 @@ export function rollback(previous, current, second) {
 		const manifest = read(join(module, name));
 		assert.equal(manifest.version, record.version);
 		assert.equal(Boolean(manifest.exports["./engine"]), record === current);
+		if (record !== current) {
+			assert.equal(
+				read(join(copy, "node_modules", "@deepseek-ai", "dsh-agent-loop", name))
+					.version,
+				"0.2.2-rc.5",
+			);
+		}
 		installed = record;
 		const text = execFileSync(process.execPath, ["collect.mjs"], {
 			cwd: copy,
@@ -219,6 +323,7 @@ export function rollback(previous, current, second) {
 			assert.equal(read(join(cwd, "receipt.json")).outcome.receipt.line, 1);
 		}
 		install(second, baseline);
+		const parity = compare(copy, native);
 		worker(backup, "save", 23);
 		cpSync(backup, upgraded, { recursive: true });
 		install(process.cwd(), current, true);
@@ -250,7 +355,7 @@ export function rollback(previous, current, second) {
 			repeats,
 			"repeats",
 		);
-		return { restored: baseline, writes: lines.length, repeats };
+		return { restored: baseline, writes: lines.length, repeats, parity };
 	}
 
 	try {

@@ -33,7 +33,7 @@ The [recovery example](examples/recovery.mjs) saves two receipts, drops the seco
 Use Node.js 24.20.0 and npm 11.19.0. If you've already [verified the preview folder](#try-the-standalone-preview), the command is installed there. For a separate project, put the verified preview archive next to your package manifest and run these commands in that project.
 
 ```sh
-npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz
+npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.3.tgz
 npm exec --offline -- theseus --help
 ```
 
@@ -309,7 +309,7 @@ Theseus saves visibility and permission choices separately for each project fold
 
 ## Try the standalone preview
 
-Use a fresh copy of the private preview folder outside any checkout. It includes a small npm project with its own lockfile, two archives and the orders example. Use the full `sha512-` values from the builder for `ORIGINAL_INTEGRITY` and `UPGRADE_INTEGRITY`. Keep their order. A filename alone can't identify the second preview. The first preview used that same filename for a disposable test.
+Use a fresh copy of the private preview 3 folder outside any checkout. It includes a small npm project with its own lockfile, two archives and the orders example. Use the full `sha512-` values from the builder for `ORIGINAL_INTEGRITY` and `UPGRADE_INTEGRITY`. Keep their order. A filename alone can't identify the second preview. The first preview used that same filename for a disposable test.
 
 The project checks the library and command together. The other archive ends in `-test-upgrade` and only exercises an update. The `previous` and `second` directories hold the original first and second previews, each with its own manifests.
 
@@ -319,19 +319,21 @@ npm exec --offline -- theseus --help
 npm exec --offline -- theseus
 ```
 
-The verifier checks the archives before installing. The first install fetches the public packages pinned in the lockfile. If they're cached, add `--offline` before `run`. Linux and macOS also need Python 3 for the keyboard tests. Each install replaces the test project's `node_modules`. Verification finishes with the original build from this folder installed. Omit `./second` if you only have the first preview. Omit both directories to skip comparisons with earlier builds.
+The verifier checks the archives before installing. The first install fetches the public packages pinned in the lockfile. For comparisons, the verifier also caches earlier dependencies in a disposable project before installing each build offline. If you’ve cached all the versions, add `--offline` before `run`. Linux and macOS also need Python 3 for the keyboard tests. Each install replaces the test project's `node_modules`. Verification finishes with the original build from this folder installed. Omit `./second` if you only have the first preview. Omit both directories to skip comparisons with earlier builds.
 
 Open the folder printed at the end of verification for command output, keyboard captures and `comparison.json`. The recorded usage comes from local fixtures, including a summary and a restart. Check the version and integrity against the builder. The orders example should give May 12 for the ship date, one hold for each approval and zero for a refusal or a revoked grant. The first preview check resumes three interrupted notebooks. Expect six writes in six attempts. The second checks an outstanding approval and a lost reply. Expect one write, even after resuming twice and rolling back on a copy.
+
+The [engine comparison](test/engine-parity.mjs) runs the same scripted conversation in the second and third previews. It also continues a copy of the second preview’s compacted conversation with the third. Check the requests, approval decisions and final answer against the service record. Each run should add Iris once and leave Moss alone. Elapsed time includes the fixture checks. The scripts don’t measure a provider’s cache, latency or answer quality on live requests.
 
 Use the default **Try Theseus without a model** to see an interrupted notebook reply, then [resume it](#recover-an-interrupted-notebook-reply). To try your own model, choose **Connect a model** and follow the [connection guide](docs/models.md). To try your app's workflow before connecting anything, choose **Open an existing project**, enter `./orders.mjs` and ask “When does order 218 ship?” [Run the same question from a script](#run-a-request-from-a-script), then [import the same host](#use-the-same-host-from-a-terminal-or-an-app).
 
 ### Compatibility
 
-The preview targets Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. The Linux and macOS comparisons use a pseudoterminal. Windows checks the installed command shims and simulates interactive console input. The local and hosted model checks use loopback servers with scripted replies. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. See the [third-party notices](THIRD-PARTY-NOTICES.md) for the engine dependencies and their versions. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
+The preview targets Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. The Linux and macOS comparisons use a pseudoterminal. Windows checks the installed command shims and simulates interactive console input. The local and hosted model checks use loopback servers with scripted replies. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. Preview 3 runs the conversation engine in Theseus on Node.js. It no longer installs the earlier engine packages. The [third-party notices](THIRD-PARTY-NOTICES.md) cover the adapted summary prompt and remaining dependencies. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
 
 ### Embed or remove the package
 
-In a private test application, keep the verified archive alongside the application manifests. Install the verified build with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
+In a private test application, keep the verified archive alongside the application manifests. Install the verified build with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.3.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
 
 Start with `npm exec --offline -- theseus doctor` to [check the setup](#check-setup). For an unconfirmed operation, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
 
@@ -343,9 +345,9 @@ Stop the workers. Save the host code, `package.json`, `package-lock.json` and ma
 
 Keep the new archive in a separate folder, especially if two builds share a filename. In the copy of your app, run `npm install --ignore-scripts --save-exact` with the path to the new archive. Check the integrity for `node_modules/@acuo/theseus` in the updated lockfile against the builder's SHA-512 value. Run `npm ci --ignore-scripts` to check the new pin.
 
-For new code, import `createEngine` and the type `EngineOptions` from `@acuo/theseus/engine`. The [engine example](examples/engine.mjs) uses the same token budgets as before. The earlier `@acuo/theseus/dsh` import, `createDshEngine` and `DshOptions` remain available through preview 3. Both imports use the same engine.
+For new code, import `createEngine` and the type `EngineOptions` from `@acuo/theseus/engine`. The [engine example](examples/engine.mjs) uses the same token budgets as before. The earlier `@acuo/theseus/dsh` import, `createDshEngine` and `DshOptions` remain available through preview 3. Both imports use the native TypeScript engine. The CLI and connected model host use it too. Calling `createHarness` without an engine still selects the direct loop.
 
-Resume with the original store and result verifier. Theseus checks earlier checkpoints against the run, pending calls and accepted results. The next tool request saves the new format. An unanswered approval still needs a decision. A lost reply needs the original receipt or reconciliation with the host.
+Resume with the original store and result verifier. Theseus reads the first and second previews’ version 1 checkpoints, including summaries, and checks them against the run, pending calls and accepted results. Resuming an outstanding approval leaves the checkpoint untouched. The next tool request saves the Theseus checkpoint with the same session identity. An unanswered approval still needs a decision. A lost reply needs the original receipt or reconciliation with the host.
 
 ### Roll back a host
 
@@ -830,7 +832,9 @@ const harness = createHarness({ store, model, verifyResult, engine });
 
 The engine assembles the prompt, manages conversation history and requests summaries when context runs low. It calls your `model(turn, signal, context)`. Send `context.messages` in order. They include the instructions and any tool calls and replies still in context. Use `turn.tools` for the current definitions and `context.toolChoice` for the request. On a `compaction` request, return a summary as a candidate with no calls. The engine uses the summary internally. On a `conversation` request, return calls or a candidate answer. Mark cut-off output with `truncated: true` and throw on a provider error. Neither can finish the run successfully.
 
-If a summary fails, the engine can make a fresh conversation request with the original messages. A failed summary never becomes an answer or a tool request.
+Before continuing after a batch, Theseus estimates the space used by the instructions, tool definitions, previous messages, reasoning, calls and results. It reserves the output budget and room for the next request. A summary covers an earlier part of the conversation. Calls stay together with their replies. The engine keeps recent messages and restores the original request if it fell outside that window. `turn.results` includes only the replies still visible to the model. The host keeps all accepted results for verification.
+
+If a summary fails, is interrupted or wouldn’t save space, Theseus keeps the previous messages. Stop cancels the request. A partial summary can’t become an answer or a tool call.
 
 Pass tool arguments as JSON objects. Invalid JSON must be handled by the model adapter before a call can reach the host. Text alongside calls appears as progress. The host still handles permission, execution and verification. String results pass through to the model. Other values and receipts become JSON text. Denials and failures supply the reason.
 
@@ -848,4 +852,4 @@ Applications pin their own versions of `@acuo/theseus`. A release becomes availa
 
 [Apache License 2.0](LICENSE)
 
-See [third-party notices](THIRD-PARTY-NOTICES.md) for the adapted runtime, HTML parser and their dependencies.
+See [third-party notices](THIRD-PARTY-NOTICES.md) for the adapted prompt, original fixtures and package dependencies.

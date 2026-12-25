@@ -92,10 +92,23 @@ jobs:
         with:
           node-version: 24.20.0
           package-manager-cache: false
-      - name: Verify the pinned archives outside the checkout
+      - name: Cache locked dependencies and verify the installed previews offline
         working-directory: ${{ runner.temp }}/standalone
         shell: bash
         env:
+          npm_config_cache: ${{ runner.temp }}/theseus-preview-cache
           ORIGINAL: ${{ needs.preview.outputs.integrity }}
           UPGRADE: ${{ needs.preview.outputs.upgrade }}
-        run: npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous ./second
+        run: |
+          npm config get cache
+          npm --prefix ./previous ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
+          npm --prefix ./second ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
+          npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
+          probe=$(node -p 'require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "first preview "))')
+          cp ./previous/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.1.tgz} "$probe/"
+          (
+            cd "$probe"
+            npm config get cache
+            npm ci --offline --omit=dev --ignore-scripts --no-fund --no-audit
+          )
+          npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous ./second
