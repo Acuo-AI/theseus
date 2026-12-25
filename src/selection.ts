@@ -662,6 +662,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			subjects: (turn) =>
 				unverified.has(turn.runId) ? [] : answers.subjects(turn),
 			claims: (text, turn) => answers.claims(text, turn),
+			inspectDelivery: answers.inspectDelivery?.bind(answers),
 			correct: answers.correct?.bind(answers),
 		},
 	};

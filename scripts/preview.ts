@@ -101,6 +101,7 @@ export function preparePreview(directory: string) {
 		"examples/orders.mjs",
 		"examples/recovery.mjs",
 		"test/answers.mjs",
+		"test/deliverables.mjs",
 		"test/assignments.mjs",
 		"test/compaction.mjs",
 		"test/consumer.mts",
