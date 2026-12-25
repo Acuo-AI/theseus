@@ -11,6 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { executableArchive } from "../scripts/pack.ts";
 import { preparePreview } from "../scripts/preview.ts";
 
 function readJSON(path: string) {
@@ -40,25 +42,83 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.notEqual(original.integrity, upgrade.integrity);
 	assert.match(upgrade.version, /-test-upgrade$/);
 	const files = [
+		".build/approval.js",
+		".build/assignment-host.d.ts",
+		".build/assignment-host.js",
+		".build/assignments.d.ts",
+		".build/assignments.js",
+		".build/attachments.js",
+		".build/budget.js",
 		".build/cli.js",
+		".build/client.js",
+		".build/command-client.js",
 		".build/commands.js",
+		".build/compaction.js",
+		".build/connections.js",
 		".build/dsh.d.ts",
 		".build/dsh.js",
+		".build/file-claims.js",
+		".build/file-edits.js",
+		".build/file-paths.js",
+		".build/file-records.js",
+		".build/files.js",
 		".build/host.d.ts",
 		".build/host.js",
 		".build/index.d.ts",
 		".build/index.js",
+		".build/mcp-actions.js",
+		".build/mcp-settings.d.ts",
+		".build/mcp-settings.js",
+		".build/mcp-tools.d.ts",
+		".build/mcp-tools.js",
+		".build/mcp-transport.js",
 		".build/mcp.d.ts",
 		".build/mcp.js",
+		".build/notebook-command.js",
+		".build/notebook-service.js",
+		".build/notebook.js",
+		".build/output.js",
+		".build/permissions.d.ts",
+		".build/permissions.js",
+		".build/process-child.d.ts",
+		".build/process-child.js",
+		".build/process-command.d.ts",
+		".build/process-command.js",
+		".build/process-environment.js",
+		".build/process-records.d.ts",
+		".build/process-records.js",
+		".build/processes.d.ts",
+		".build/processes.js",
+		".build/provider.js",
+		".build/queue.d.ts",
+		".build/queue.js",
 		".build/recovery.d.ts",
 		".build/recovery.js",
+		".build/run.js",
+		".build/selection.d.ts",
+		".build/selection.js",
 		".build/sessions.d.ts",
 		".build/sessions.js",
+		".build/steering.js",
+		".build/terminal-editor.js",
+		".build/terminal-view.js",
+		".build/terminal-work.js",
+		".build/terminal.js",
+		".build/tool-actions.js",
+		".build/tool-settings.d.ts",
+		".build/tool-settings.js",
 		".build/tools.d.ts",
 		".build/tools.js",
+		".build/validation.d.ts",
+		".build/validation.js",
+		".build/web-content.js",
+		".build/web-records.js",
+		".build/web-sources.js",
+		".build/web.js",
 		"LICENSE",
 		"README.md",
 		"THIRD-PARTY-NOTICES.md",
+		"docs/models.md",
 		"package.json",
 	];
 	for (const artifact of [original, upgrade]) {
@@ -67,9 +127,15 @@ test("a clean consumer installs the licensed release by name", (t) => {
 			(file) => file.path === source.bin.theseus,
 		);
 		assert.ok(executable);
-		if (process.platform !== "win32")
-			assert.equal(executable.mode & 0o111, 0o111);
+		assert.equal(executable.mode, 0o755);
 	}
+
+	const bytes = readFileSync(join(consumer, original.filename));
+	const tar = gunzipSync(bytes);
+	const offset = tar.indexOf(`package/${source.bin.theseus}\0`);
+	assert.ok(offset >= 0);
+	tar.write("000644 \0", offset + 100);
+	assert.deepEqual(executableArchive(gzipSync(tar), source.bin.theseus), bytes);
 
 	const verify = () =>
 		execFileSync(

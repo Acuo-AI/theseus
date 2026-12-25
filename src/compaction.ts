@@ -1,4 +1,5 @@
-import type { Compaction, ModelMessage, Tool } from "./index.js";
+import { background, planHistory, size, structure, tokens } from "./budget.ts";
+import type { Compaction, Tool } from "./index.js";
 import type { openSession } from "./sessions.js";
 
 type Conversation = ReturnType<typeof openSession>;
@@ -10,20 +11,6 @@ type Upcoming = {
 	tools?: Tool[];
 };
 
-const instruction =
-	"Summarize this conversation for the next turn. Preserve the target, latest instructions and corrections, source facts, decisions, denials and unfinished work. Keep references exact. Return only the summary. Do not call tools.";
-const overhead = 8;
-const background =
-	"Earlier discussion for context only. Verify actions and permissions separately.\n";
-
-function tokens(text: string) {
-	return Math.ceil(text.length / 4) + overhead;
-}
-
-function size(messages: ModelMessage[]) {
-	return messages.reduce((n, m) => n + tokens(m.content), 0);
-}
-
 function reserve(upcoming?: Upcoming) {
 	if (!upcoming) return 0;
 	const { input, instructions, context, tools } = upcoming;
@@ -31,65 +18,15 @@ function reserve(upcoming?: Upcoming) {
 		tokens(input) +
 		(instructions ? tokens(instructions) : 0) +
 		(context ? tokens(context) : 0) +
-		(tools?.length ? tokens(JSON.stringify(tools)) : 0)
+		(tools?.length ? structure(tools) : 0)
 	);
-}
-
-async function summarize(
-	messages: ModelMessage[],
-	source: Compaction,
-	signal: AbortSignal,
-	current: () => boolean,
-) {
-	const available =
-		source.contextTokens - source.outputTokens - tokens(instruction);
-	let summary: ModelMessage | undefined;
-	let index = 0;
-	let offset = 0;
-	while (index < messages.length) {
-		signal.throwIfAborted();
-		if (!current()) return;
-		const batch: ModelMessage[] = summary ? [summary] : [];
-		let room = available - size(batch);
-		const start = index;
-		const from = offset;
-		while (index < messages.length && room > overhead) {
-			const { role, content } = messages[index];
-			let end = Math.min(content.length, offset + (room - overhead) * 4);
-			if (
-				end < content.length &&
-				/[\uD800-\uDBFF]/.test(content.charAt(end - 1))
-			)
-				end--;
-			const part = content.slice(offset, end);
-			batch.push({ role, content: part });
-			room -= tokens(part);
-			if (end < content.length) {
-				offset = end;
-				break;
-			}
-			offset = 0;
-			index++;
-		}
-		if (start === index && from === offset)
-			throw new Error("No space for conversation history");
-		const text = await source.summarize(
-			[...batch, { role: "user", content: instruction }],
-			signal,
-		);
-		signal.throwIfAborted();
-		if (typeof text !== "string" || !text.trim())
-			throw new Error("Invalid summary");
-		summary = { role: "assistant", content: background + text };
-	}
-	return summary;
 }
 
 export async function compactConversation(
 	session: Conversation,
 	source: Compaction,
 	signal: AbortSignal,
-	upcoming?: Upcoming,
+	upcoming?: Upcoming | number,
 ) {
 	try {
 		signal.throwIfAborted();
@@ -97,8 +34,9 @@ export async function compactConversation(
 		if (!messages.length) return "empty";
 		const { contextTokens, outputTokens } = source;
 		const available = contextTokens - outputTokens;
-		const reserved = reserve(upcoming);
-		const limit = available - reserved;
+		const limit =
+			typeof upcoming === "number" ? upcoming : available - reserve(upcoming);
+		const reserved = available - limit;
 		const target =
 			Math.floor(
 				Math.min(
@@ -107,22 +45,25 @@ export async function compactConversation(
 				),
 			) - reserved;
 		const before = size(messages);
-		if (upcoming && before < target) return "unchanged";
-		const latest = messages.slice(-2);
-		const retain =
-			messages.length > 2 && size(latest) + tokens(background) < target;
-		const tail = retain ? latest : [];
-		const earlier = messages.slice(0, messages.length - tail.length);
-		const requests = earlier.filter((m) => m.role === "user");
-		const latestRequest = retain ? undefined : requests.pop();
-		const protectedSize =
-			size(tail) + (latestRequest ? tokens(latestRequest.content) : 0);
-		if (before <= protectedSize + tokens(background)) return "unchanged";
-		const summary = await summarize(earlier, source, signal, current);
+		if (
+			limit <= tokens(background) ||
+			(upcoming !== undefined && before < target)
+		)
+			return "unchanged";
+		const { protectedSize, compact } = planHistory(messages, limit, source);
+		if (before <= limit && before <= protectedSize + tokens(background))
+			return "unchanged";
+		const result = await compact(signal, current);
 		signal.throwIfAborted();
-		if (!summary || !current()) return "stale";
-		const kept = [summary, ...tail];
-		if (latestRequest) kept.unshift(latestRequest);
+		if (!current()) return "stale";
+		if (!result) return "failed";
+		const { kept, requests, retain } = result;
+		const latestRequest = retain ? undefined : requests.pop();
+		if (latestRequest) {
+			if (size(kept) + tokens(latestRequest.content) <= limit)
+				kept.unshift(latestRequest);
+			else requests.length = 0;
+		}
 		const opening = requests[0];
 		const first =
 			opening && size(kept) + tokens(opening.content) <= limit

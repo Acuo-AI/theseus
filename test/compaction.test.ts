@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { background, fitHistory, size, tokens } from "../src/budget.ts";
 import { compactAction, compactConversation } from "../src/compaction.ts";
 import { createDshEngine } from "../src/dsh.ts";
 import { runHost } from "../src/host.ts";
@@ -138,6 +139,41 @@ for (const automatic of [false, true]) {
 			...compacted,
 			...restored.history().slice(-2),
 		]);
+	});
+}
+
+for (const fit of ["exact", "summary only", "too long"]) {
+	test(`a tight history budget uses the finished summary size: ${fit}`, async (t) => {
+		const { session, answer, reopen } = fixture(t);
+		await answer(assignment, "Earlier shipping records. ".repeat(50));
+		await answer(correction, details);
+		const original = session.history();
+		const latest = original.slice(-2);
+		const cost = tokens(background + summary);
+		const limit =
+			fit === "exact" ? cost + size(latest) : cost - Number(fit === "too long");
+		const service = source(async function* (_, __, context) {
+			assert.ok(
+				context?.messages.some((message) => message.content === details),
+			);
+			yield { kind: "candidate", text: summary };
+		});
+		const result = await compactConversation(session, service, signal, limit);
+		const fitted = await fitHistory(original, limit, service, signal);
+		const restored = reopen();
+		assert.deepEqual(restored.history(), original);
+		if (fit === "too long") {
+			assert.equal(result, "failed");
+			assert.equal(fitted, undefined);
+			assert.deepEqual(restored.modelHistory(), original);
+			return;
+		}
+		assert.equal(result, "compacted");
+		assert.ok(fitted);
+		assert.deepEqual(restored.modelHistory(), fitted);
+		assert.equal(size(fitted), limit);
+		assert.deepEqual(fitted.slice(1), fit === "exact" ? latest : []);
+		assert.equal(fitted[0].content, background + summary);
 	});
 }
 
@@ -607,4 +643,34 @@ test("a long source and a smaller destination window keep the correction verbati
 		JSON.stringify(session.modelHistory()).length < budget.contextTokens * 4,
 	);
 	assert.deepEqual(session.history(), prior);
+});
+
+test("a single earlier request larger than the new window can still be summarized", async (t) => {
+	const { session, answer, reopen } = fixture(t);
+	const input = "Shipping manifest. ".repeat(550) + correction;
+	await answer(input, "OK.");
+	const original = session.history();
+	const parts: string[] = [];
+	const service = source(async function* (_, __, context) {
+		assert.ok(context);
+		for (const item of context.messages.slice(0, -1))
+			if (item.role === "user") parts.push(item.content);
+		yield { kind: "candidate", text: correction };
+	});
+	assert.equal(
+		await compactConversation(session, service, signal, {
+			input: "Which order?",
+		}),
+		"compacted",
+	);
+	assert.equal(parts.join(""), input);
+	const restored = reopen();
+	assert.deepEqual(restored.history(), original);
+	assert.equal(restored.modelHistory().length, 1);
+	assert.ok(restored.modelHistory()[0].content.includes(correction));
+	await answer("Which order?", "Moss.");
+	assert.deepEqual(
+		restored.modelHistory().slice(-2),
+		restored.history().slice(-2),
+	);
 });
