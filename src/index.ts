@@ -13,6 +13,7 @@ import {
 	currentReads,
 	historyReads,
 	observedReads,
+	recordBatch,
 	type Replay,
 	readHistory,
 	restoredReads,
@@ -68,6 +69,7 @@ export type RunState = Turn &
 		status: "running" | "waiting" | "suspended" | "cancelled" | "answered";
 		pending: ToolCall[];
 		candidate?: string;
+		fileBatches?: string[][];
 		fileDependencies?: {
 			runId: string;
 			callId: string;
@@ -274,6 +276,15 @@ function checkState(state: RunState, id: string) {
 		"Invalid stored calls",
 	);
 	for (const result of state.results) checkOutcome(result, id);
+	if (state.fileBatches !== undefined)
+		requireValid(
+			Array.isArray(state.fileBatches) &&
+				state.fileBatches.every(
+					(batch) =>
+						Array.isArray(batch) && batch.length > 0 && batch.every(identifier),
+				),
+			"Invalid saved file batches",
+		);
 	if (state.fileDependencies !== undefined)
 		requireValid(
 			Array.isArray(state.fileDependencies) &&
@@ -413,6 +424,7 @@ async function transition(
 				{
 					...next,
 					status: "running",
+					...recordBatch(current, results),
 					results: [...next.results, ...results],
 					pending: [],
 				},

@@ -712,13 +712,15 @@ Use the count only for questions it answers. A text match can occur in a heading
 
 For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. Return those messages directly as `history` from the engine’s `context` callback. Theseus keeps the checks for replayed selections private. Serializing the messages alone loses those checks. Reopen the session to rebuild them after a restart.
 
-Keep `fileDependencies` when saving a run. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
+Keep `fileBatches` and `fileDependencies` when saving a run. The first records which calls were requested together. The second identifies earlier results used to request more work. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
 
 This also applies when `selectTools` supplies the route through `previous` after a summary replaced the original exchange. Reusing the count to find a platform still requires the original route and the booking records. A refreshed route needs a fresh count. An observation offered in `previous` only affects later calls once the model sees it.
 
 If your host supplies observations without a conversation history, keep the original runs in the store and check access to each source in `current`. Pass the earlier observations again when resuming work that uses them. Theseus saves references to the results and checks them against the original records when the work continues.
 
-The same check applies when the route and count come from successive tool calls in one request. On a follow-up, Theseus checks the earlier files before sharing a later call’s arguments, description or result. A shorter transcript can omit the route without losing that check. Reads requested together can still be shared independently.
+The same check applies when the route and count come from successive tool calls in one request. On a follow-up, Theseus checks the earlier files before sharing a later call’s arguments, description or result. A host can record just the final exchange or omit the transcript and still reuse the count safely. Reads requested together can still be shared independently.
+
+Keep the recovery journal with older conversations. Theseus can recover the original groups from that journal or the saved exchanges. When an older run has no record of which calls went together, a later read may need a fresh check of earlier files.
 
 With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
 

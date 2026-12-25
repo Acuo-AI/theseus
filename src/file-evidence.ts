@@ -236,13 +236,29 @@ export function earlierReads(results: ToolResult[]) {
 	);
 }
 
+export function recordBatch(state: RunState, results: ToolResult[]) {
+	if (
+		!state.fileBatches &&
+		!results.some((result) => fileValue(result, true)) &&
+		!state.results.some((result) => fileValue(result, true))
+	)
+		return;
+	return {
+		fileBatches: [
+			...(state.fileBatches ?? []),
+			results.map(({ call }) => call.id),
+		],
+	};
+}
+
 type Dependency = NonNullable<RunState["fileDependencies"]>[number];
 export type Replay = {
 	result: ToolResult;
 	allowed: Adapters["verifyResult"];
+	tool?: Tool;
 	external?: true;
 };
-type Resolve = (key: Dependency) => Replay[] | undefined;
+type Resolve = (key: Dependency) => Promise<Replay[] | undefined>;
 const sources = new WeakMap<ModelMessage[], Resolve>();
 const replay = new WeakMap<ModelMessage, Replay[]>();
 const views = new WeakMap<ModelMessage[], { reads: Replay[] }>();
@@ -251,7 +267,7 @@ const selected = new WeakMap<
 	{
 		reads: Replay[];
 		grants: Map<string, Replay>;
-		external(key: Dependency): Promise<Replay | undefined>;
+		external: Resolve;
 	}
 >();
 
@@ -268,12 +284,93 @@ export function inheritHistory(
 	return visible;
 }
 
-function referenceFor(result: ToolResult, position: number): Dependency {
+export function referenceFor(result: ToolResult, position = 0): Dependency {
 	return {
 		runId: result.runId,
 		callId: result.call.id,
 		digest: fingerprint(result),
 		position,
+	};
+}
+
+function batchStart(state: RunState, index: number) {
+	const { results, fileBatches = [] } = state;
+	const id = results[index].call.id;
+	const group = fileBatches.findIndex((batch) => batch.includes(id));
+	if (group < 0) return state.revision === 4 ? 0 : index;
+	const batch = new Set(fileBatches[group]);
+	const start = results.findIndex(({ call }) => batch.has(call.id));
+	const preceding = new Set(results.slice(0, start).map(({ call }) => call.id));
+	if (
+		fileBatches
+			.slice(0, group)
+			.some((earlier) => earlier.some((id) => !preceding.has(id)))
+	)
+		return;
+	return start;
+}
+
+function origins(state: RunState, index: number) {
+	const start = batchStart(state, index);
+	if (start === undefined) return;
+	const before = state.results.slice(0, start);
+	const retired = supersededReads(before);
+	const local = earlierReads(before);
+	const current = !retired.size
+		? local
+		: local.filter((read) => {
+				const prior = batchStart(state, before.indexOf(read));
+				return !earlierReads(before.slice(0, prior)).some((source) =>
+					retired.has(source),
+				);
+			});
+	return [
+		...current.map((result) => referenceFor(result)),
+		...(state.fileDependencies ?? []).filter((key) => key.position <= index),
+	];
+}
+
+export function resolveReads(
+	load: Store["load"],
+	read: (
+		result: ToolResult,
+		tool: Tool,
+	) => Replay | undefined | Promise<Replay | undefined>,
+	supplied?: (key: Dependency) => Replay | undefined,
+): Resolve {
+	const saved = new Map<string, RunState | undefined>();
+	const records = new Map<string, Replay[] | undefined>();
+	return async function resolve(key) {
+		const { runId, callId, digest } = key;
+		const id = JSON.stringify([runId, callId, digest]);
+		if (records.has(id)) return records.get(id);
+		records.set(id, undefined);
+		if (!saved.has(runId)) saved.set(runId, await load(runId));
+		const state = saved.get(runId);
+		if (state?.runId !== runId) {
+			const grant = supplied?.(key);
+			if (!grant) return;
+			records.set(id, [grant]);
+			return [grant];
+		}
+		if (state.status !== "answered") return;
+		const index = state.results.findIndex(({ call }) => call.id === callId);
+		const result = state.results[index];
+		if (!result || result.runId !== runId || fingerprint(result) !== digest)
+			return;
+		const tool = state.tools.find(({ name }) => name === result.call.name);
+		const record = tool && (await read(result, tool));
+		const prior = origins(state, index);
+		if (!record || !prior) return;
+		const sources = new Set<Replay>([{ ...record, tool }]);
+		for (const source of prior) {
+			const required = await resolve(source);
+			if (!required) return;
+			for (const dependency of required) sources.add(dependency);
+		}
+		const resolved = [...sources];
+		records.set(id, resolved);
+		return resolved;
 	};
 }
 
@@ -284,7 +381,7 @@ export function observedReads(session: EngineSession) {
 function granted(read: Replay, grant?: Replay): Replay {
 	if (!grant) return read;
 	return {
-		result: read.result,
+		...read,
 		allowed: async (result) =>
 			(await read.allowed(result)) && (await grant.allowed(result)),
 	};
@@ -315,45 +412,36 @@ export function trackSelections(
 		grants.set(fingerprint(result), grant);
 		return grant;
 	}
-	async function external(key: Dependency) {
-		const grant = grants.get(key.digest);
-		if (grant)
-			return grant.result.runId === key.runId &&
-				grant.result.call.id === key.callId
-				? grant
-				: undefined;
+	async function access(result: ToolResult, tool: Tool) {
+		const granted = grants.get(fingerprint(result));
+		if (granted) return granted;
 		try {
-			const state = await store.load(key.runId);
-			if (state?.runId !== key.runId || state.status !== "answered") return;
-			const result = state.results.find(({ call }) => call.id === key.callId);
-			if (!result || fingerprint(result) !== key.digest) return;
-			const tool = state.tools.find(({ name }) => name === result.call.name);
-			if (tool)
-				return register(result, await authorize(structuredClone(result), tool));
+			return register(result, await authorize(structuredClone(result), tool));
 		} catch {
 			signal.throwIfAborted();
 		}
 	}
-	async function includeStored(key: Dependency) {
+	const fromStore = resolveReads(
+		(run) => store.load(run),
+		async (result, tool) => {
+			const grant = await access(result, tool);
+			if (grant) return { ...grant, external: true };
+		},
+		(key) => {
+			const grant = grants.get(key.digest);
+			if (
+				grant &&
+				grant.result.runId === key.runId &&
+				grant.result.call.id === key.callId
+			)
+				return { ...grant, external: true };
+		},
+	);
+	async function external(key: Dependency) {
 		try {
-			const state = await store.load(key.runId);
-			if (state?.runId !== key.runId) return true;
-			const index = state.results.findIndex(
-				({ call }) => call.id === key.callId,
-			);
-			if (index < 0 || fingerprint(state.results[index]) !== key.digest)
-				return false;
-			for (const source of state.fileDependencies ?? []) {
-				if (source.position > index || seen.has(source.digest)) continue;
-				const read = await external(source);
-				if (!read) return false;
-				reads.push({ ...read, external: true });
-				seen.add(source.digest);
-			}
-			return true;
+			return await fromStore(key);
 		} catch {
 			signal.throwIfAborted();
-			return false;
 		}
 	}
 	return {
@@ -371,13 +459,20 @@ export function trackSelections(
 				const key = referenceFor(result, 0);
 				const grant = grants.get(key.digest);
 				if (!grant || seen.has(key.digest)) continue;
-				const [read, ...dependencies] = resolve?.(key) ?? [];
-				if (resolve && !read) return false;
+				const [read, ...dependencies] =
+					(await (resolve ?? external)(key)) ?? [];
+				if (!read) return false;
 				seen.add(key.digest);
-				if (read) reads.push(granted(read, grant), ...dependencies);
-				else {
-					reads.push({ ...grant, external: true });
-					if (!(await includeStored(key))) return false;
+				reads.push(granted(read, grant));
+				for (const source of dependencies) {
+					if (source.external) {
+						reads.push(source);
+						continue;
+					}
+					if (!source.tool) return false;
+					const active = await access(source.result, source.tool);
+					if (!active) return false;
+					reads.push(granted(source, active));
 				}
 			}
 			return current();
@@ -398,9 +493,8 @@ export async function restoredReads(
 	const dependencies: Dependency[] = [];
 	const carried: (Replay | undefined)[] = [];
 	for (const key of saved) {
-		const [record, ...sources] = key.external
-			? [await selection?.external(key)]
-			: (resolve?.(key) ?? []);
+		const [record, ...sources] =
+			(await (key.external ? selection?.external : resolve)?.(key)) ?? [];
 		const read =
 			record && !key.external
 				? granted(record, selection?.grants.get(key.digest))

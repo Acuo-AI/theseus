@@ -139,7 +139,10 @@ async function run({ base, selected, change, pause, id }) {
 		}),
 		model: reader.model(async function* (turn, _, context) {
 			session.recordModel(turn.runId, context);
-			assert.doesNotMatch(JSON.stringify([turn, context]), /fileDependencies/);
+			assert.doesNotMatch(
+				JSON.stringify([turn, context]),
+				/fileDependencies|fileBatches/,
+			);
 			const { input, results } = turn;
 			if (input === identify && !results.length) {
 				yield read(
@@ -277,11 +280,13 @@ function earlierFormat(directory, id) {
 				"UPDATE model_turns SET batches=? WHERE session=? AND run=?",
 			).run(JSON.stringify(batches), id, row.run);
 			const state = JSON.parse(row.state);
-			if (!state.fileDependencies) continue;
-			state.fileDependencies = state.fileDependencies.filter(
-				({ callId }) => callId === "total",
-			);
-			assert.equal(state.fileDependencies.length, 1);
+			delete state.fileBatches;
+			if (state.fileDependencies) {
+				state.fileDependencies = state.fileDependencies.filter(
+					({ callId }) => callId === "total",
+				);
+				assert.equal(state.fileDependencies.length, 1);
+			}
 			db.prepare("UPDATE turns SET state=? WHERE session=? AND run=?").run(
 				JSON.stringify(state),
 				id,

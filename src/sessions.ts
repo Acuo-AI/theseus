@@ -9,11 +9,13 @@ import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
 import {
 	earlierReads,
+	referenceFor,
 	rememberHistory,
 	rememberRead,
+	resolveReads,
 	type Replay as Read,
 } from "./file-evidence.ts";
-import { fingerprint, historyState } from "./selection-checkpoint.ts";
+import { historyState } from "./selection-checkpoint.ts";
 import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -683,6 +685,51 @@ export function openSession(options: SessionOptions = {}) {
 		return target;
 	}
 
+	function withBatches(
+		state: RunState,
+		recorded?: ReturnType<typeof savedBatches>,
+	) {
+		const { results, runId } = state;
+		if (
+			state.fileBatches ||
+			results.length < 2 ||
+			!earlierReads(results).length
+		)
+			return state;
+		const batches: string[][] = [];
+		const rows = db
+			.prepare(
+				"SELECT offset,record FROM journal WHERE session=? AND run=? ORDER BY offset",
+			)
+			.all(id, runId);
+		for (const row of rows) {
+			const batch = JSON.parse(String(row.record)) as RecoveryRecord;
+			if (
+				batch.runId !== runId ||
+				batch.offset !== row.offset ||
+				!batch.entries.length ||
+				!batch.entries.every(({ call }, i) =>
+					isDeepStrictEqual(call, results[batch.offset + i]?.call),
+				)
+			)
+				continue;
+			batches.push(batch.entries.map(({ call }) => call.id));
+		}
+		if (!batches.length) {
+			if (!recorded) {
+				const row = db
+					.prepare("SELECT batches FROM model_turns WHERE session=? AND run=?")
+					.get(id, runId);
+				if (row) recorded = JSON.parse(String(row.batches));
+			}
+			for (const { first, ids } of recorded ?? []) {
+				if (ids.length)
+					batches.push(first ? [...new Set([first, ...ids])] : ids);
+			}
+		}
+		return batches.length ? { ...state, fileBatches: batches } : state;
+	}
+
 	function load(runId: string) {
 		const saved = entry(runId);
 		if (!saved) return;
@@ -694,7 +741,7 @@ export function openSession(options: SessionOptions = {}) {
 			check(batch, missing);
 			verify(runId, offset, batch);
 		}
-		return state;
+		return withBatches(state);
 	}
 
 	function write(next: RunState, previous: number) {
@@ -716,7 +763,7 @@ export function openSession(options: SessionOptions = {}) {
 				historyState(current),
 				active.get(next.runId)?.messages,
 			);
-			if (batches.length)
+			if (batches.length || next.fileBatches?.length)
 				db.prepare(
 					"INSERT OR REPLACE INTO model_turns(session,run,destination,batches) VALUES (?,?,?,?)",
 				).run(
@@ -923,82 +970,41 @@ export function openSession(options: SessionOptions = {}) {
 			WHERE session=? AND run=? AND json_extract(state, '$.status')='answered'
 		`);
 		const target = destination(connection);
-		type Dependency = NonNullable<RunState["fileDependencies"]>[number];
-		type Stored = Read & { prior: string[]; dependencies: Dependency[] };
 		function load(run: string) {
 			const row = saved.get(id, run);
 			if (!row || typeof row.batches !== "string" || row.destination !== target)
 				return;
 			const turn = decode(row);
 			if (!turn || turn.external) return;
-			const { results, tools, fileDependencies = [] } = turn.state;
-			const savedCalls: ReturnType<typeof savedBatches> = JSON.parse(
-				row.batches,
+			const batches: ReturnType<typeof savedBatches> = JSON.parse(row.batches);
+			const state = withBatches(turn.state, batches);
+			const results = new Map(
+				state.results.map((result) => [result.call.id, result]),
 			);
-			const positions = new Map(
-				results.map(({ call }, index) => [call.id, index]),
-			);
-			const earlier = new Map<string, string[]>();
-			const batches = savedCalls.filter(({ ids, first }) => {
-				const start = positions.get(first ?? ids[0]);
-				if (start === undefined) return false;
-				const prior = earlierReads(results.slice(0, start)).map(
-					({ call }) => call.id,
-				);
-				for (const id of ids) earlier.set(id, prior);
-				return true;
-			});
-			const records = new Map<string, Stored>();
-			for (const [index, result] of results.entries()) {
-				const tool = definitions.get(result.call.name);
-				if (
-					!tool ||
-					!isDeepStrictEqual(
-						tool,
-						tools.find((t) => t.name === tool.name),
-					)
-				)
-					continue;
-				records.set(result.call.id, {
-					result,
-					prior: earlier.get(result.call.id) ?? [],
-					allowed: (record) => verifyResult(record, structuredClone(tool)),
-					dependencies: fileDependencies.filter((key) => key.position <= index),
-				});
-			}
-			return { state: turn.state, records, batches };
+			return {
+				state,
+				results,
+				batches: batches.filter(({ first, ids }) =>
+					results.has(first ?? ids[0]),
+				),
+			};
 		}
 		const cache = new Map<string, ReturnType<typeof load>>();
 		function lookup(run: string) {
 			if (!cache.has(run)) cache.set(run, load(run));
 			return cache.get(run);
 		}
-		const origins = new Map<Stored, Read[] | undefined>();
-		function dependencies(record: Stored): Read[] | undefined {
-			if (origins.has(record)) return origins.get(record);
-			origins.set(record, undefined);
-			const sources = new Set<Read>();
-			const turn = lookup(record.result.runId);
-			for (const id of record.prior) {
-				const read = turn?.records.get(id);
-				if (!read) return;
-				sources.add(read);
-			}
-			for (const key of record.dependencies) {
-				const earlier = resolve(key);
-				if (!earlier) return;
-				for (const read of earlier) sources.add(read);
-			}
-			const required = [...sources];
-			origins.set(record, required);
-			return required;
-		}
-		function resolve(key: Dependency): Read[] | undefined {
-			const record = lookup(key.runId)?.records.get(key.callId);
-			if (!record || fingerprint(record.result) !== key.digest) return;
-			const sources = dependencies(record);
-			if (sources) return [record, ...sources];
-		}
+		const resolve = resolveReads(
+			(run) => lookup(run)?.state,
+			(result, prior) => {
+				const tool = definitions.get(result.call.name);
+				if (!tool || !isDeepStrictEqual(tool, prior)) return;
+				return {
+					result,
+					allowed: (record) => verifyResult(record, structuredClone(tool)),
+				};
+			},
+		);
 		const verified = new Map<Read, boolean>();
 		async function allowed(read: Read) {
 			if (!verified.has(read)) {
@@ -1010,11 +1016,11 @@ export function openSession(options: SessionOptions = {}) {
 			}
 			return verified.get(read);
 		}
-		async function checked(record: Stored) {
-			const sources = dependencies(record);
-			if (!sources || !(await allowed(record))) return;
+		async function checked(result: ToolResult) {
+			const [record, ...sources] = (await resolve(referenceFor(result))) ?? [];
+			if (!record || !(await allowed(record))) return;
 			for (const source of sources) if (!(await allowed(source))) return;
-			return sources;
+			return { ...record, sources };
 		}
 		rememberHistory(messages, resolve);
 		for (const [i, message] of plain.entries()) {
@@ -1029,10 +1035,9 @@ export function openSession(options: SessionOptions = {}) {
 				for (const { ids, text } of turn.batches) {
 					const visible: (Read & { sources: Read[] })[] = [];
 					for (const id of ids) {
-						const record = turn.records.get(id);
-						if (!record) continue;
-						const sources = await checked(record);
-						if (sources) visible.push({ ...record, sources });
+						const result = turn.results.get(id);
+						const record = result && (await checked(result));
+						if (record) visible.push(record);
 					}
 					if (!visible.length) continue;
 					const batch = replayBatch(

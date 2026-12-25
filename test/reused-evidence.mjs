@@ -33,20 +33,26 @@ function read(id, path, select) {
 	return { id, name: "read_file", arguments: { path, select } };
 }
 
-function removeSource(directory, run) {
+function records(directory, operation) {
 	const file = readdirSync(directory)
 		.map((name) => join(directory, name, "sessions.sqlite"))
 		.find(existsSync);
 	assert.ok(file);
 	const db = new DatabaseSync(file);
 	try {
+		operation(db);
+	} finally {
+		db.close();
+	}
+}
+
+function removeSource(directory, run) {
+	records(directory, (db) => {
 		assert.equal(
 			db.prepare("DELETE FROM model_turns WHERE run=?").run(run).changes,
 			1,
 		);
-	} finally {
-		db.close();
-	}
+	});
 }
 
 async function exercise({ base, phase, mode, resume }) {
@@ -347,6 +353,246 @@ async function exercise({ base, phase, mode, resume }) {
 	assert.equal(result.candidate, expected);
 }
 
+async function grouped(style, shape, change) {
+	const base = realpathSync.native(
+		mkdtempSync(join(tmpdir(), "saved batches ")),
+	);
+	const project = join(base, "schedule");
+	const directory = join(base, "records");
+	const current = join(project, "route.txt");
+	const together = shape === "together";
+	const chained = shape === "chain";
+	const target = chained ? "gate.txt" : "platforms.txt";
+	const valid = together || change === "none";
+	const direct = style === "direct" || style === "older";
+	let id;
+	let changed = false;
+	let answers = 0;
+	function alter() {
+		changed = true;
+		if (change === "replace") writeFileSync(current, "Local");
+		if (change === "remove") unlinkSync(current);
+	}
+	async function ask(input, run) {
+		const session = openSession({ directory, id });
+		id = session.id;
+		const { store, journal } = session;
+		try {
+			const prior = run && store.load(run);
+			const previous = prior?.results.find(
+				({ call }) => call.id === (input === platform ? "total" : "seat"),
+			);
+			const reader = createFileReader({
+				directory,
+				project,
+				worker: "schedule",
+				access(path) {
+					if (changed && change === "revoke" && path === current)
+						return "denied";
+					return path === join(project, target) ? "ask" : "allowed";
+				},
+				approve() {
+					alter();
+					return true;
+				},
+			});
+			const dispatcher = createRecoverableDispatcher({
+				...reader,
+				store,
+				journal,
+			});
+			const reads = dispatcher.discover();
+			const engine = direct
+				? undefined
+				: createEngine({
+						contextTokens: 16384,
+						outputTokens: 512,
+						...(style !== "engine" && {
+							async context({ tools }, signal) {
+								return {
+									history: await session.requestHistory(
+										{ tools, connection, verifyResult: reader.canReplay },
+										signal,
+									),
+								};
+							},
+						}),
+					});
+			const options = selectTools(
+				{
+					store,
+					engine,
+					verifyResult: reader.verifyResult,
+					model: reader.model(async function* (turn, _, context) {
+						const { results } = turn;
+						assert.equal("fileBatches" in turn, false);
+						if (context) {
+							const hide =
+								input === prepare &&
+								results.length === 3 &&
+								["filtered", "empty"].includes(style);
+							const messages = hide
+								? context.messages.filter(
+										(m) =>
+											style === "filtered" &&
+											(m.callId === "notice" || m.calls?.[0].id === "notice"),
+									)
+								: context.messages;
+							session.recordModel(turn.runId, { ...context, messages });
+						}
+						if (input === prepare) {
+							const source = read("source", "route.txt", line);
+							const contains = together
+								? "Express"
+								: results[0]?.outcome.value.content;
+							const total = read("total", "bookings.txt", {
+								kind: "count",
+								contains,
+							});
+							if (!results.length)
+								yield {
+									kind: "calls",
+									calls: together ? [source, total] : [source],
+								};
+							else if (results.length === 1)
+								yield { kind: "calls", calls: [total] };
+							else if (results.length === 2)
+								yield {
+									kind: "calls",
+									calls: [read("notice", "notice.txt", line)],
+								};
+							else yield { kind: "candidate", text: ready };
+							return;
+						}
+						if (!results.length)
+							yield { kind: "calls", calls: [previous.call] };
+						else if (results.length === 1) {
+							assert.deepEqual(results[0], previous);
+							const value = results[0].outcome.value;
+							const next =
+								input === platform
+									? read("seat", "platforms.txt", {
+											kind: "range",
+											from: value.first,
+										})
+									: read("gate", "gate.txt", {
+											kind: "count",
+											contains: value.content.trim(),
+										});
+							yield { kind: "calls", calls: [next] };
+						} else yield { kind: "candidate", text: ready };
+					}),
+				},
+				({ runId }) => ({
+					kind: "reads",
+					reads,
+					previous: prior?.results.map((result) => ({
+						result,
+						tool: reads[0],
+					})),
+					async current(result, signal) {
+						if (changed && change === "grant" && result.call.id === "source")
+							return false;
+						return (await reader.verifyResult(result)) &&
+							(result.runId === runId ||
+								(await reader.canReplay(result, reads[0])))
+							? signal
+							: false;
+					},
+					answer(results) {
+						if (input === prepare || (chained && input === platform))
+							return ready;
+						answers++;
+						const value = results.at(-1).outcome.value;
+						return String(value.count ?? value.content.trim());
+					},
+				}),
+			);
+			const host = {
+				store,
+				journal,
+				dispatcher,
+				engine: options.engine,
+				harness: createHarness(options),
+			};
+			const reply = await runHost(
+				host,
+				await session.start(input, host, { connection, expected: [] }),
+			);
+			assert.equal(reply.kind, "candidate");
+			const state = store.load(reply.runId);
+			assert.equal(state.candidate, reply.text);
+			if (input === prepare || (chained && input === platform)) {
+				assert.equal(reply.text, ready);
+				if (style !== "engine")
+					assert.equal(
+						session
+							.stageContext()
+							.commit([{ role: "assistant", content: "Checked." }]),
+						true,
+					);
+			}
+			return state;
+		} finally {
+			session.close();
+		}
+	}
+	try {
+		mkdirSync(project);
+		writeFileSync(current, "Express");
+		writeFileSync(join(project, "bookings.txt"), "Express\nLocal\nLocal\n");
+		writeFileSync(join(project, "platforms.txt"), "West\nEast\nEast");
+		writeFileSync(join(project, "notice.txt"), "Show a ticket.");
+		writeFileSync(join(project, "gate.txt"), "West\nEast\nEast");
+		const first = await ask(prepare);
+		assert.deepEqual(
+			first.fileBatches,
+			together
+				? [["source", "total"], ["notice"]]
+				: [["source"], ["total"], ["notice"]],
+		);
+		if (["older", "transcript"].includes(style))
+			records(directory, (db) => {
+				delete first.fileBatches;
+				db.prepare("UPDATE turns SET state=? WHERE run=?").run(
+					JSON.stringify(first),
+					first.runId,
+				);
+				if (style === "transcript")
+					db.prepare("DELETE FROM journal WHERE run=?").run(first.runId);
+			});
+		let state = await ask(platform, first.runId);
+		if (chained) {
+			records(directory, (db) => {
+				state.fileDependencies = state.fileDependencies.filter(
+					({ callId }) => callId === "total",
+				);
+				assert.equal(state.fileDependencies.length, 1);
+				db.prepare("UPDATE turns SET state=? WHERE run=?").run(
+					JSON.stringify(state),
+					state.runId,
+				);
+			});
+			state = await ask(question, state.runId);
+		}
+		assert.equal(changed, true);
+		assert.equal(answers, Number(valid));
+		assert.deepEqual(
+			state.fileDependencies.map(({ callId }) => callId),
+			[...(chained ? ["seat"] : []), "total", ...(together ? [] : ["source"])],
+		);
+		if (valid) assert.equal(state.candidate, chained ? "1" : "West");
+		else assert.match(state.candidate, /couldn’t verify/);
+	} finally {
+		rmSync(base, {
+			recursive: true,
+			force: true,
+			maxRetries: 3,
+			retryDelay: 100,
+		});
+	}
+}
+
 if (process.argv[2]) await exercise(JSON.parse(process.argv[2]));
 else
 	for (const phase of [
@@ -390,3 +636,21 @@ else
 			}
 		}
 	}
+
+if (!process.argv[2])
+	for (const style of [
+		"direct",
+		"engine",
+		"history",
+		"filtered",
+		"empty",
+		"older",
+		"transcript",
+	])
+		for (const shape of ["ordered", "together", "chain"])
+			for (const change of ["none", "replace", "remove", "revoke", "grant"])
+				try {
+					await grouped(style, shape, change);
+				} catch (error) {
+					throw new Error([style, shape, change].join(" "), { cause: error });
+				}

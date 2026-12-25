@@ -84,6 +84,8 @@ The [follow-up checks](test/continued-evidence.mjs) use a route to find a bookin
 
 The [reuse checks](test/reused-evidence.mjs) supply the original route through `selectTools.previous` after compaction. Change the route while approving a count or preparing the answer. Check that the answer callback never receives the new route with the old count. Reuse the count to find a platform, then remove the route or withdraw access and check what the next request can see. Repeat with a host that supplies observations directly.
 
+Run the route and count together, then repeat with separate calls in one request. Retain just a later notice or omit the transcript. Reuse the count and change the route during platform approval. The independent count should still work. Check the same cases with an older run saved before `fileBatches` and a further lookup based on the platform.
+
 Run `mise run test` with the [file tests](test/files.test.ts) and [installed checks](test/file-client.mjs). Use temporary folders and the scripted connection. Compare what the model receives with the selected files, then check the saved conversation and actual bytes. Exercise out-of-project links and a competing save after each read, create and edit. Keep the old passage in the competing version. Fill an empty file, then try the same replacement in a nonempty file. Stop, revoke permission or change the saved request while the write is staged. Verify the original bytes and check for leftover temporary files. Check the receipts after a lost reply, an upgrade and a rollback.
 
 Open a project by its real path and through a directory link. Confirm that the files, permissions and conversations agree. On POSIX include a link followed by `..` in the project path.
