@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
+import { createPreferences } from "./preferences.ts";
 import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -23,6 +24,7 @@ import type {
 	Store,
 } from "./index.js";
 import type { RecoveryJournal, RecoveryRecord, Release } from "./recovery.js";
+export type { ContextSelection, Preferences } from "./preferences.js";
 
 export type SessionScope = {
 	directory?: string;
@@ -373,7 +375,9 @@ export function openSession(options: SessionOptions = {}) {
 		);
 	let lock: DatabaseSync;
 	let queue: ReturnType<typeof createQueue>;
+	let context: ReturnType<typeof createPreferences>;
 	try {
+		context = createPreferences(db, id, save);
 		queue = createQueue(db, id, save);
 		if (options.id !== undefined)
 			check(last() || queue.waiting().length, unavailable);
@@ -827,6 +831,7 @@ export function openSession(options: SessionOptions = {}) {
 	function answered(
 		after: number,
 		sources?: Map<ModelMessage, string>,
+		project?: ReturnType<typeof context.projection>,
 	): ModelMessage[] {
 		const turns = db
 			.prepare(
@@ -837,12 +842,18 @@ export function openSession(options: SessionOptions = {}) {
 		for (const row of turns) {
 			const turn = decode(row)?.state;
 			if (turn?.status === "answered" && turn.candidate !== undefined) {
+				const input = project
+					? project(turn.input, turn.runId, "input")
+					: turn.input;
 				const reply: ModelMessage = {
 					role: "assistant",
-					content: turn.candidate,
+					content: project
+						? project(turn.candidate, turn.runId, "candidate")
+						: turn.candidate,
 				};
+				if (!input && !reply.content) continue;
 				if (row.recorded) sources?.set(reply, turn.runId);
-				messages.push({ role: "user", content: turn.input }, reply);
+				messages.push({ role: "user", content: input }, reply);
 			}
 		}
 		return messages;
@@ -871,15 +882,17 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	function modelHistory() {
-		const prior = summary();
-		if (!prior) return history();
-		return [...prior.messages, ...answered(prior.position)];
+		return contextHistory().messages;
 	}
 
 	function contextHistory() {
+		const revision = context.revision();
+		const project = context.projection();
 		const prior = summary();
 		const sources = new Map<ModelMessage, string>();
 		if (prior) {
+			for (const message of prior.messages)
+				message.content = project(message.content);
 			const rows = db
 				.prepare(
 					"SELECT run,reply FROM summary_replies WHERE session=? AND revision=?",
@@ -890,10 +903,12 @@ export function openSession(options: SessionOptions = {}) {
 				if (reply?.role === "assistant") sources.set(reply, String(row.run));
 			}
 		}
-		const tail = answered(prior?.position ?? 0, sources);
+		const tail = answered(prior?.position ?? 0, sources, project);
 		return {
 			prior,
 			sources,
+			project,
+			revision,
 			messages: [...(prior?.messages ?? []), ...tail],
 			summarized: prior !== undefined && !tail.length,
 		};
@@ -902,9 +917,9 @@ export function openSession(options: SessionOptions = {}) {
 	async function requestHistory(
 		{ tools, connection, verifyResult }: Replay,
 		signal: AbortSignal,
-	) {
+	): Promise<ModelMessage[]> {
 		signal.throwIfAborted();
-		const { messages: plain, sources } = contextHistory();
+		const { messages: plain, sources, project, revision } = contextHistory();
 		const messages: ModelMessage[] = [];
 		const definitions = new Map(tools.map((tool) => [tool.name, tool]));
 		const saved = db.prepare(`
@@ -922,8 +937,11 @@ export function openSession(options: SessionOptions = {}) {
 				turn &&
 				!turn.external &&
 				plain[i - 1]?.role === "user" &&
-				turn.state.input === plain[i - 1].content &&
-				turn.state.candidate === message.content &&
+				project(turn.state.input, turn.state.runId, "input") ===
+					plain[i - 1].content &&
+				turn.state.candidate !== undefined &&
+				project(turn.state.candidate, turn.state.runId, "candidate") ===
+					message.content &&
 				typeof row.batches === "string" &&
 				row.destination === target
 			) {
@@ -934,7 +952,7 @@ export function openSession(options: SessionOptions = {}) {
 				const stored = new Map(
 					results.map((result) => [result.call.id, result]),
 				);
-				for (const { ids, text } of batches) {
+				for (const [batch, { ids, text }] of batches.entries()) {
 					const visible: ToolResult[] = [];
 					for (const id of ids) {
 						const result = stored.get(id);
@@ -961,18 +979,22 @@ export function openSession(options: SessionOptions = {}) {
 						messages.push(
 							...replayBatch(
 								visible,
-								visible.length === ids.length ? text : "",
+								visible.length === ids.length
+									? project(text, turn.state.runId, `batch:${batch}`)
+									: "",
 							),
 						);
 				}
 			}
 			messages.push(message);
 		}
+		if (context.revision() !== revision)
+			return requestHistory({ tools, connection, verifyResult }, signal);
 		return messages;
 	}
 
 	function stageContext() {
-		const { prior, sources, messages, summarized } = contextHistory();
+		const { prior, sources, messages, summarized, revision } = contextHistory();
 		const lastAnswered = db
 			.prepare(`
 			SELECT run FROM turns WHERE session=? AND json_extract(state, '$.status')='answered'
@@ -988,6 +1010,7 @@ export function openSession(options: SessionOptions = {}) {
 				turn?.runId === latest?.runId &&
 				turn?.revision === latest?.revision &&
 				turn?.status === latest?.status &&
+				revision === context.revision() &&
 				prior?.revision === summary()?.revision
 			);
 		}
@@ -1379,6 +1402,7 @@ export function openSession(options: SessionOptions = {}) {
 		replaceInput,
 		store,
 		journal,
+		preferences: context.preferences,
 		history,
 		modelHistory,
 		requestHistory,

@@ -98,6 +98,8 @@
 		".build/output.js",
 		".build/permissions.d.ts",
 		".build/permissions.js",
+		".build/preferences.d.ts",
+		".build/preferences.js",
 		".build/process-child.d.ts",
 		".build/process-child.js",
 		".build/process-command.d.ts",

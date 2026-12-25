@@ -108,6 +108,69 @@ For example, you might ask Theseus to look up a shipment date and reply only “
 
 Theseus saves the shorter context for follow-ups and keeps the full conversation available when you resume. If a summary fails, try `/compact` again or choose a model with a larger context window.
 
+## User preferences
+
+An application can use `session.preferences` on the session returned by `openSession`. Supply settings and instructions the user has given you explicitly. Theseus doesn't build a profile by reading the transcript. A host using the CLI receives the same API in `options.preferences`.
+
+| Source | Where it applies | How it reaches the model |
+| --- | --- | --- |
+| Saved identity or preference | Conversations in this project with the same host | Each request starts with the active settings after the host instructions. |
+| Conversation instruction | Only this conversation, including after a restart | A matching key overrides the saved setting. |
+| Retrieved memory | This project and host | Choose its key for each request. A setting or conversation instruction with the same key takes precedence. |
+| Reminder | This model call | A short note at the end of the request. Use a memory reference for a reminder that depends on a saved note. |
+
+For example, a user usually wants one line per field but asks once to use commas in this conversation.
+
+```ts
+const { set } = session.preferences;
+set("saved", "name", "Call me Iris.");
+set("saved", "format", "Use one line per field.");
+set("conversation", "format", "Use commas between the fields.");
+set("memory", "dispatch", "A dispatch slip is ready.");
+```
+
+Use the same key for a correction. Pass `null` to remove a value from its source. Removing a conversation override restores the saved default. Removing a memory also removes reminders that refer to its key.
+
+```ts
+set("conversation", "format", "Use pipes between the fields.");
+set("memory", "dispatch", null);
+```
+
+Read the current selection each time the engine asks for context. If the application needs verified tool results, load the history with `session.requestHistory` instead of `session.modelHistory`.
+
+```ts
+const select = () => ({
+  memories: ["delivery"],
+  reminders: [{ memory: "dispatch" }, "One print copy."]
+});
+const engine = createEngine({
+  contextTokens: 8192,
+  outputTokens: 1024,
+  context() {
+    return { history: session.modelHistory(), ...session.preferences.context(select()) };
+  }
+});
+```
+
+A CLI host can pass `select` to `options.connectModel(select)`. The built-in connection reads the current settings and conversation instructions automatically. The selection callback can run during preparation and again after a summary. Keep it free of side effects. Supply a memory by key so a deletion takes effect even if the caller still has an old selection. A literal reminder is fresh text supplied by the host.
+
+The current request takes precedence over user preferences. The model receives notes and reminders as background for this reply. It gets the current preferences separately from any summary. Theseus omits verbatim preference statements and notes from the questions and answers it replays. Editing or deleting a value leaves the original transcript available through `session.history()`. It can't retract information already sent to an endpoint or recognize every paraphrase in an answer.
+
+## Translation and usage
+
+In a model adapter, call `modelMessages(turn, context)` once. The engine supplies `context.preferences.saved`, `context.preferences.conversation`, `context.preferences.memories` and `context.temporary` when applicable. The helper places settings and conversation instructions before the reusable history. Notes and reminders follow the active request. The Chat Completions routes use text labels and message order for this distinction. They don't send the local lookup keys or a cache breakpoint.
+
+| Route | What the interface preserves |
+| --- | --- |
+| Local | The server receives the ordered messages. Its chat template and cache behavior depend on the server. |
+| [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) | Eligible models can reuse matching prefixes automatically. The adapter leaves model-specific cache options unset. |
+| [Anthropic compatibility](https://platform.claude.com/docs/en/api/openai-sdk) | The interface combines system messages at the beginning. This route doesn't support the native prompt cache controls. |
+| [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching) | Support for explicit markers and automatic caching depends on the selected model and provider. The adapter sends the same text to each route. |
+
+When a response supplies total input, cache reads and new writes, the adapter subtracts both counts from input to calculate uncached input. A missing counter or a negative difference leaves that calculation unknown. A reported zero counts. A matching prefix alone tells you nothing about actual cache use.
+
+## Troubleshooting
+
 | If this happens | What to check |
 | --- | --- |
 | The server can't be reached | Check the base URL, server process and network connection. Supply the final address directly. Theseus doesn't follow redirects. |

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { preferenceMessages } from "./preferences.ts";
 import {
 	density,
 	framing,
@@ -752,7 +753,7 @@ export function planSummary(
 	turn: Turn,
 	contextTokens: number,
 	outputTokens: number,
-	context?: Pick<ModelContext, "history" | "temporary">,
+	context?: Pick<ModelContext, "history" | "preferences" | "temporary">,
 ) {
 	const { last, nodes } = history;
 	if (!last) return;
@@ -760,10 +761,12 @@ export function planSummary(
 	const threshold = pressure(contextTokens, outputTokens, reserved);
 	const retain = Math.floor((contextTokens - reserved) * 0.16);
 	const tools = last.tools ?? [];
+	const { stable, transient } = preferenceMessages(context ?? {});
 	const overhead =
 		(turn.instructions ? framing + density(turn.instructions) : 0) +
 		size(context?.history ?? []) +
-		(context?.temporary ?? []).reduce((sum, item) => sum + tokens(item), 0) +
+		size(stable) +
+		size(transient) +
 		(tools.length ? structure(tools) : 0);
 	const total = nodes.reduce((sum, n) => sum + n.cost, 0);
 	if (total + overhead < threshold || retain >= threshold) return;

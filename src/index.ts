@@ -74,6 +74,11 @@ export type ModelMessage = {
 export type ModelContext = {
 	messages: ModelMessage[];
 	history?: ModelMessage[];
+	preferences?: {
+		saved: string[];
+		conversation: string[];
+		memories: string[];
+	};
 	temporary?: string[];
 	purpose: "conversation" | "compaction";
 	toolChoice: "auto" | "none";

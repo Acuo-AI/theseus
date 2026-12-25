@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
+import { preferenceMessages } from "./preferences.ts";
 import {
 	appendResults,
 	begin,
@@ -24,7 +25,7 @@ import type {
 } from "./index.js";
 
 type Budget = { contextTokens: number; outputTokens: number };
-type Context = Pick<ModelContext, "history" | "temporary"> & {
+type Context = Pick<ModelContext, "history" | "preferences" | "temporary"> & {
 	instructions?: string;
 };
 export type EngineOptions = Budget & {
@@ -36,9 +37,13 @@ export function modelMessages(
 	{
 		messages,
 		history,
+		preferences,
 		temporary,
 		purpose,
-	}: Pick<ModelContext, "messages" | "history" | "temporary" | "purpose">,
+	}: Pick<
+		ModelContext,
+		"messages" | "history" | "preferences" | "temporary" | "purpose"
+	>,
 ) {
 	const result = structuredClone(messages);
 	const effects = new Set(
@@ -56,10 +61,12 @@ export function modelMessages(
 			message.content = JSON.stringify({ kind: "effect" });
 	}
 	if (purpose === "compaction") return result;
+	const { stable, transient } = preferenceMessages({ preferences, temporary });
 	let start = 0;
 	while (result[start]?.role === "system") start++;
+	result.splice(start, 0, ...stable);
 	if (history?.length) {
-		result.splice(start, 0, ...structuredClone(history));
+		result.splice(start + stable.length, 0, ...structuredClone(history));
 		const used = new Set<string>();
 		const aliases = new Map<string, string>();
 		let next = 1;
@@ -74,7 +81,7 @@ export function modelMessages(
 				message.callId = aliases.get(message.callId) ?? message.callId;
 		}
 	}
-	for (const content of temporary ?? []) result.push({ role: "user", content });
+	result.push(...transient);
 	return result;
 }
 
@@ -111,6 +118,7 @@ function request(
 		...(context?.history && {
 			history: visibleMessages(context.history, turn.tools),
 		}),
+		...(context?.preferences && { preferences: context.preferences }),
 		...(context?.temporary && { temporary: context.temporary }),
 		purpose: compact ? "compaction" : "conversation",
 		toolChoice: compact ? "none" : "auto",

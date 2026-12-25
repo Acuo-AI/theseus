@@ -29,6 +29,118 @@ const details = "Moss ships June 18. The carrier is Heron.";
 const summary = "The June shipment is with Heron. Check the corrected order.";
 const signal = new AbortController().signal;
 
+test("refreshing preferences preserves other facts and invalidates a pending summary", async (t) => {
+	const { session, answer, reopen } = fixture(t);
+	const instruction = "Please call me Robin.";
+	const input = `${instruction} Read the Robin order. ${instruction}`;
+	await answer(input, "The Robin order ships in May.");
+	const { set, context } = session.preferences;
+	set("saved", "name", "Please call me Pat.");
+	set("conversation", "name", instruction);
+	set("memory", "name", "An old name.");
+	set("memory", "month", "Ma");
+	set("memory", "place", "Delivery in June.");
+	const stale = session.stageContext();
+	set("conversation", "name", "Please call me Lee.");
+	assert.equal(
+		stale.commit([{ role: "assistant", content: instruction }]),
+		false,
+	);
+	const reminder = { reminders: [{ memory: "name" }, { memory: "place" }] };
+	assert.deepEqual(context(reminder), {
+		preferences: {
+			saved: [],
+			conversation: ["Please call me Lee."],
+			memories: [],
+		},
+		temporary: ["Delivery in June."],
+	});
+	set("memory", "place", null);
+	set("memory", "month", null);
+	const next = reopen();
+	assert.deepEqual(next.preferences.context(reminder), {
+		preferences: {
+			saved: [],
+			conversation: ["Please call me Lee."],
+			memories: [],
+		},
+	});
+	assert.deepEqual(
+		next.modelHistory().map((m) => m.content.trim()),
+		["Read the Robin order.", "The Robin order ships in May."],
+	);
+	assert.equal(next.history()[0].content, input);
+	next.preferences.set("conversation", "name", null);
+	assert.deepEqual(next.preferences.context(reminder).preferences?.saved, [
+		"Please call me Pat.",
+	]);
+	next.preferences.set("saved", "name", "Please call me Devon.");
+	assert.deepEqual(next.preferences.context(reminder).preferences?.saved, [
+		"Please call me Devon.",
+	]);
+});
+
+test("deleting a note during replay keeps the verified read and drops the echoed note", async (t) => {
+	const { session, reopen } = fixture(t);
+	const text = "Use blue labels.";
+	const tools = [{ name: "read", description: "Read the order.", schema: {} }];
+	const call = { name: "read", id: "one", arguments: {} };
+	const harness = createHarness({
+		engine: createEngine(budget),
+		store: session.store,
+		verifyResult: () => true,
+		async *model(turn) {
+			if (turn.results.length) yield { kind: "candidate", text: details };
+			else
+				yield {
+					kind: "calls",
+					text: `Checking the order. ${text}`,
+					calls: [call],
+				};
+		},
+	});
+	const start = await session.start(assignment);
+	let revision = 0;
+	for await (const event of harness.run({
+		...start,
+		version: 1,
+		tools,
+		instructions: "",
+	})) {
+		if (event.kind === "calls") revision = event.revision;
+	}
+	assert.ok(revision);
+	let answered = false;
+	for await (const event of harness.run({
+		kind: "results",
+		version: 1,
+		runId: start.runId,
+		revision,
+		results: [
+			{
+				runId: start.runId,
+				call,
+				outcome: { kind: "value", value: "June 18" },
+			},
+		],
+	})) {
+		answered = event.kind === "candidate";
+	}
+	assert.ok(answered);
+	session.preferences.set("memory", "labels", text);
+	const verifyResult = () => {
+		session.preferences.set("memory", "labels", null);
+		return true;
+	};
+	const history = await session.requestHistory({ tools, verifyResult }, signal);
+	assert.equal(history[1].content.trim(), "Checking the order.");
+	assert.equal(history[2].content, "June 18");
+	assert.deepEqual(
+		await reopen().requestHistory({ tools, verifyResult: () => true }, signal),
+		history,
+	);
+});
+
 test("only verified, matching observations from the same connection return after a restart", async (t) => {
 	const { session, reopen } = fixture(t);
 	const tools = ["first", "second"].map((name) => ({

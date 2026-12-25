@@ -10,6 +10,7 @@ const usage = z.object({
 	totalTokens: tokens,
 	cachedTokens: tokens,
 	cacheWriteTokens: tokens,
+	uncachedTokens: tokens,
 	reasoningTokens: tokens,
 	cost: ms.optional(),
 });
