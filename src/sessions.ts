@@ -8,6 +8,7 @@ import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
 import {
+	earlierReads,
 	rememberHistory,
 	rememberRead,
 	type Replay as Read,
@@ -923,6 +924,7 @@ export function openSession(options: SessionOptions = {}) {
 		`);
 		const target = destination(connection);
 		type Dependency = NonNullable<RunState["fileDependencies"]>[number];
+		type Stored = Read & { prior: string[]; dependencies: Dependency[] };
 		function load(run: string) {
 			const row = saved.get(id, run);
 			if (!row || typeof row.batches !== "string" || row.destination !== target)
@@ -930,11 +932,24 @@ export function openSession(options: SessionOptions = {}) {
 			const turn = decode(row);
 			if (!turn || turn.external) return;
 			const { results, tools, fileDependencies = [] } = turn.state;
-			const batches: ReturnType<typeof savedBatches> = JSON.parse(row.batches);
-			const ids = new Set(batches.flatMap((batch) => batch.ids));
-			const records = new Map<string, Read & { dependencies: Dependency[] }>();
+			const savedCalls: ReturnType<typeof savedBatches> = JSON.parse(
+				row.batches,
+			);
+			const positions = new Map(
+				results.map(({ call }, index) => [call.id, index]),
+			);
+			const earlier = new Map<string, string[]>();
+			const batches = savedCalls.filter(({ ids, first }) => {
+				const start = positions.get(first ?? ids[0]);
+				if (start === undefined) return false;
+				const prior = earlierReads(results.slice(0, start)).map(
+					({ call }) => call.id,
+				);
+				for (const id of ids) earlier.set(id, prior);
+				return true;
+			});
+			const records = new Map<string, Stored>();
 			for (const [index, result] of results.entries()) {
-				if (!ids.has(result.call.id)) continue;
 				const tool = definitions.get(result.call.name);
 				if (
 					!tool ||
@@ -946,6 +961,7 @@ export function openSession(options: SessionOptions = {}) {
 					continue;
 				records.set(result.call.id, {
 					result,
+					prior: earlier.get(result.call.id) ?? [],
 					allowed: (record) => verifyResult(record, structuredClone(tool)),
 					dependencies: fileDependencies.filter((key) => key.position <= index),
 				});
@@ -957,9 +973,31 @@ export function openSession(options: SessionOptions = {}) {
 			if (!cache.has(run)) cache.set(run, load(run));
 			return cache.get(run);
 		}
-		function resolve(key: Dependency) {
+		const origins = new Map<Stored, Read[] | undefined>();
+		function dependencies(record: Stored): Read[] | undefined {
+			if (origins.has(record)) return origins.get(record);
+			origins.set(record, undefined);
+			const sources = new Set<Read>();
+			const turn = lookup(record.result.runId);
+			for (const id of record.prior) {
+				const read = turn?.records.get(id);
+				if (!read) return;
+				sources.add(read);
+			}
+			for (const key of record.dependencies) {
+				const earlier = resolve(key);
+				if (!earlier) return;
+				for (const read of earlier) sources.add(read);
+			}
+			const required = [...sources];
+			origins.set(record, required);
+			return required;
+		}
+		function resolve(key: Dependency): Read[] | undefined {
 			const record = lookup(key.runId)?.records.get(key.callId);
-			if (record && fingerprint(record.result) === key.digest) return record;
+			if (!record || fingerprint(record.result) !== key.digest) return;
+			const sources = dependencies(record);
+			if (sources) return [record, ...sources];
 		}
 		const verified = new Map<Read, boolean>();
 		async function allowed(read: Read) {
@@ -971,6 +1009,12 @@ export function openSession(options: SessionOptions = {}) {
 				signal.throwIfAborted();
 			}
 			return verified.get(read);
+		}
+		async function checked(record: Stored) {
+			const sources = dependencies(record);
+			if (!sources || !(await allowed(record))) return;
+			for (const source of sources) if (!(await allowed(source))) return;
+			return sources;
 		}
 		rememberHistory(messages, resolve);
 		for (const [i, message] of plain.entries()) {
@@ -986,15 +1030,9 @@ export function openSession(options: SessionOptions = {}) {
 					const visible: (Read & { sources: Read[] })[] = [];
 					for (const id of ids) {
 						const record = turn.records.get(id);
-						if (!record || !(await allowed(record))) continue;
-						const sources: Read[] = [];
-						for (const key of record.dependencies) {
-							const read = resolve(key);
-							if (!read || !(await allowed(read))) break;
-							sources.push(read);
-						}
-						if (sources.length === record.dependencies.length)
-							visible.push({ ...record, sources });
+						if (!record) continue;
+						const sources = await checked(record);
+						if (sources) visible.push({ ...record, sources });
 					}
 					if (!visible.length) continue;
 					const batch = replayBatch(

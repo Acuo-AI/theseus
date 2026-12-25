@@ -66,7 +66,14 @@ const change = { path: name, oldText: "08:45", newText: "09:00" };
 
 function fixture(t: TestContext) {
 	const base = realpathSync.native(mkdtempSync(join(tmpdir(), "file tests ")));
-	t.after(() => rmSync(base, { recursive: true, force: true }));
+	t.after(() =>
+		rmSync(base, {
+			recursive: true,
+			force: true,
+			maxRetries: 3,
+			retryDelay: 100,
+		}),
+	);
 	const project = join(base, "trip");
 	const directory = join(base, "settings");
 	mkdirSync(project);
@@ -2455,63 +2462,163 @@ test("retained selections keep their original runs when two calls share an ID", 
 test("editing the file from an earlier conversation turn allows a fresh read after the edit", async (t) => {
 	const f = fixture(t);
 	const session = openSession(f.scope);
-	t.after(() => session.close());
-	const { store, journal } = session;
-	const access = f.open();
-	const dispatcher = createRecoverableDispatcher({ ...access, store, journal });
-	const engine = createEngine({
-		contextTokens: 16384,
-		outputTokens: 512,
-		async context({ tools }, stop) {
-			return {
-				history: await session.requestHistory(
-					{ tools, verifyResult: access.canReplay },
-					stop,
-				),
-			};
-		},
-	});
-	const read = () =>
-		f.request("read_file", { path: name, select: { kind: "range", from: 1 } })
-			.call;
-	const harness = createHarness({
-		engine,
-		store,
-		verifyResult: access.verifyResult,
-		model: fileEvidenceModel(async function* (turn, _, context) {
-			assert.ok(context);
-			session.recordModel(turn.runId, context);
-			if (turn.input === "Check the time.") {
-				if (!turn.results.length) yield { kind: "calls", calls: [read()] };
-				else yield { kind: "candidate", text: "Ready." };
-				return;
-			}
-			if (!turn.results.length) {
-				assert.match(JSON.stringify(context.history), /08:45/);
-				yield {
-					kind: "calls",
-					calls: [f.request("edit_file", { ...change, path: f.file }).call],
+	try {
+		const { store, journal } = session;
+		const access = f.open();
+		const dispatcher = createRecoverableDispatcher({
+			...access,
+			store,
+			journal,
+		});
+		const engine = createEngine({
+			contextTokens: 16384,
+			outputTokens: 512,
+			async context({ tools }, stop) {
+				return {
+					history: await session.requestHistory(
+						{ tools, verifyResult: access.canReplay },
+						stop,
+					),
 				};
-				return;
-			}
-			assert.equal(turn.results[0].outcome.kind, "effect");
-			assert.doesNotMatch(JSON.stringify(context.history), /08:45/);
-			if (turn.results.length === 1) yield { kind: "calls", calls: [read()] };
-			else {
-				assert.match(JSON.stringify(turn.results[1].outcome), /09:00/);
-				yield { kind: "candidate", text: "Updated to 09:00." };
-			}
-		}, access.verifyResult),
-	});
-	const host = { store, journal, dispatcher, engine, harness };
-	const ask = async (input: string) =>
-		runHost(host, await session.start(input, host));
-	const before = await ask("Check the time.");
-	assert.ok(before.kind === "candidate");
-	const after = await ask("Move it to 09:00.");
-	assert.ok(after.kind === "candidate");
-	assert.equal(after.text, "Updated to 09:00.");
-	assert.equal(f.prompts.length, 1);
+			},
+		});
+		const read = () =>
+			f.request("read_file", { path: name, select: { kind: "range", from: 1 } })
+				.call;
+		const harness = createHarness({
+			engine,
+			store,
+			verifyResult: access.verifyResult,
+			model: fileEvidenceModel(async function* (turn, _, context) {
+				assert.ok(context);
+				session.recordModel(turn.runId, context);
+				if (turn.input === "Check the time.") {
+					if (!turn.results.length) yield { kind: "calls", calls: [read()] };
+					else yield { kind: "candidate", text: "Ready." };
+					return;
+				}
+				if (!turn.results.length) {
+					assert.match(JSON.stringify(context.history), /08:45/);
+					yield {
+						kind: "calls",
+						calls: [f.request("edit_file", { ...change, path: f.file }).call],
+					};
+					return;
+				}
+				assert.equal(turn.results[0].outcome.kind, "effect");
+				assert.doesNotMatch(JSON.stringify(context.history), /08:45/);
+				if (turn.results.length === 1) yield { kind: "calls", calls: [read()] };
+				else {
+					assert.match(JSON.stringify(turn.results[1].outcome), /09:00/);
+					yield { kind: "candidate", text: "Updated to 09:00." };
+				}
+			}, access.verifyResult),
+		});
+		const host = { store, journal, dispatcher, engine, harness };
+		const ask = async (input: string) =>
+			runHost(host, await session.start(input, host));
+		const before = await ask("Check the time.");
+		assert.ok(before.kind === "candidate");
+		const after = await ask("Move it to 09:00.");
+		assert.ok(after.kind === "candidate");
+		assert.equal(after.text, "Updated to 09:00.");
+		assert.equal(f.prompts.length, 1);
+	} finally {
+		session.close();
+	}
+});
+
+test("a follow-up after an edit keeps the new count and drops the old search arguments", async (t) => {
+	for (const selected of [false, true]) {
+		const f = fixture(t);
+		const ledger = "bookings.txt";
+		writeFileSync(join(f.project, ledger), "08:45\n09:00\n09:00\n");
+		const session = openSession(f.scope);
+		const { store, journal, id } = session;
+		const access = f.open();
+		const dispatcher = createRecoverableDispatcher({
+			...access,
+			store,
+			journal,
+		});
+		const tools = dispatcher.discover();
+		const read = () =>
+			f.request("read_file", { path: name, select: { kind: "range", from: 1 } })
+				.call;
+		const first = read();
+		const edit = f.request("edit_file", { ...change, path: f.file }).call;
+		const fresh = read();
+		const adapters: Adapters = {
+			store,
+			verifyResult: access.verifyResult,
+			engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+			model: fileEvidenceModel(async function* (turn, _, context) {
+				assert.ok(context);
+				session.recordModel(turn.runId, context);
+				const lookup = (id: string) =>
+					turn.results.find(({ call }) => call.id === id);
+				const updated = lookup(edit.id);
+				const route = updated ? fresh : first;
+				const count = updated ? "new" : "old";
+				const result = lookup(route.id);
+				if (!result) yield { kind: "calls", calls: [route] };
+				else if (!lookup(count)) {
+					const time = JSON.stringify(result.outcome).match(/\d\d:\d\d/)?.[0];
+					assert.ok(time);
+					const call = f.request("read_file", {
+						path: ledger,
+						select: { kind: "count", contains: time },
+					}).call;
+					yield {
+						kind: "calls",
+						calls: [{ ...call, id: count }],
+						text: `Count bookings for ${time}.`,
+					};
+				} else if (!updated) yield { kind: "calls", calls: [edit] };
+				else yield { kind: "candidate", text: "Ready." };
+			}, access.verifyResult),
+		};
+		const options = selected
+			? selectTools(adapters, () => ({
+					kind: "reads",
+					reads: tools.filter((tool) => tool.name === "read_file"),
+					current: (_, signal) => signal,
+					answer: () => "Ready.",
+				}))
+			: adapters;
+		const host = {
+			store,
+			journal,
+			dispatcher,
+			engine: options.engine,
+			harness: createHarness(options),
+		};
+		try {
+			const answer = await runHost(
+				host,
+				await session.start("Move the departure and check the bookings.", host),
+			);
+			assert.ok(answer.kind === "candidate");
+			assert.equal(answer.text, "Ready.");
+			assert.equal(f.prompts.length, 1);
+		} finally {
+			session.close();
+		}
+		const reopened = openSession({ ...f.scope, id });
+		try {
+			const history = await reopened.requestHistory(
+				{ tools, verifyResult: f.open().canReplay },
+				signal,
+			);
+			assert.doesNotMatch(JSON.stringify(history), /08:45/);
+			assert.match(JSON.stringify(history), /Count bookings for 09:00/);
+			const count = history.find((message) => message.callId === "new");
+			assert.ok(count);
+			assert.equal(JSON.parse(count.content).count, 2);
+		} finally {
+			reopened.close();
+		}
+	}
 });
 
 test("selected reads retire across a batch, a later approval and a restarted journal", async (t) => {

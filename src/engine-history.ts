@@ -156,8 +156,20 @@ export function savedBatches(state: RunState, visible?: ModelMessage[]) {
 		saved.engine !== "theseus"
 	)
 		return [];
+	const { history, pending } = restore(state, saved);
+	type Batch = { first: string; size: number };
+	const groups = new Map<string, Batch>();
+	let offset = 0;
+	for (const event of history.events) {
+		if (event.type === "tool/call") {
+			const first = state.results[offset].call.id;
+			const batch = groups.get(first) ?? { first, size: 0 };
+			batch.size++;
+			groups.set(String(event.data.callId), batch);
+		}
+		if (event.type === "tool/result") offset++;
+	}
 	if (!visible) {
-		const { history, pending } = restore(state, saved);
 		appendResults(history, pending, state.results);
 		visible = messages(history, state);
 	}
@@ -166,27 +178,32 @@ export function savedBatches(state: RunState, visible?: ModelMessage[]) {
 	);
 	return visible.flatMap((message, i) => {
 		if (!message.calls?.length) return [];
-		const ids = message.calls.flatMap((call, j) => {
+		const recorded = new Map<Batch, string[]>();
+		for (const [j, call] of message.calls.entries()) {
 			const result = stored.get(call.id);
 			const reply = visible[i + j + 1];
+			const batch = groups.get(call.id);
 			if (
+				!batch ||
 				!result ||
 				!isDeepStrictEqual(call, result.call) ||
 				reply?.role !== "tool" ||
 				reply.callId !== call.id ||
 				!matchesContent(reply.content, result.outcome)
 			)
-				return [];
-			return [call.id];
-		});
-		return ids.length
-			? [
-					{
-						ids,
-						text: ids.length === message.calls.length ? message.content : "",
-					},
-				]
-			: [];
+				continue;
+			const ids = recorded.get(batch) ?? [];
+			ids.push(call.id);
+			recorded.set(batch, ids);
+		}
+		return Array.from(recorded, ([{ first, size }, ids]) => ({
+			first,
+			ids,
+			text:
+				ids.length === size && ids.length === message.calls?.length
+					? message.content
+					: "",
+		}));
 	});
 }
 

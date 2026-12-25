@@ -226,9 +226,16 @@ function fileValue({ call, outcome }: ToolResult, includeOrdinary: boolean) {
 	);
 }
 
+export function earlierReads(results: ToolResult[]) {
+	const retired = supersededReads(results);
+	return results.filter(
+		(result) => fileValue(result, true) && !retired.has(result),
+	);
+}
+
 type Dependency = NonNullable<RunState["fileDependencies"]>[number];
 export type Replay = { result: ToolResult; allowed: Adapters["verifyResult"] };
-type Resolve = (key: Dependency) => Replay | undefined;
+type Resolve = (key: Dependency) => Replay[] | undefined;
 const sources = new WeakMap<ModelMessage[], Resolve>();
 const replay = new WeakMap<ModelMessage, Replay[]>();
 const views = new WeakMap<ModelMessage[], { reads: Replay[] }>();
@@ -247,7 +254,7 @@ export function restoredReads(
 	const dependencies: Dependency[] = [];
 	const carried: (Replay | undefined)[] = [];
 	for (const key of saved) {
-		const read = resolve?.(key);
+		const [read, ...sources] = resolve?.(key) ?? [];
 		if (read) {
 			const later = results.slice(key.position);
 			const { call, outcome } = read.result;
@@ -272,7 +279,7 @@ export function restoredReads(
 				continue;
 		}
 		dependencies.push(key);
-		carried.push(read);
+		carried.push(read, ...sources);
 	}
 	return { dependencies, carried };
 }

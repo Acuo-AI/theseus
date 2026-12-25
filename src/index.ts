@@ -763,7 +763,7 @@ export function createHarness({
 				let proposal = copy(output);
 				if (proposal.kind !== "candidate") {
 					const currentHistory = currentReads(
-						[],
+						results.filter((result) => !retired.has(result)),
 						verifyResult,
 						signal,
 						true,

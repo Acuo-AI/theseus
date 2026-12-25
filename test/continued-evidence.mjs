@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	realpathSync,
 	rmSync,
 	unlinkSync,
@@ -10,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createHarness } from "@acuo/theseus";
 import { createEngine } from "@acuo/theseus/engine";
 import { runHost } from "@acuo/theseus/host";
@@ -22,6 +25,15 @@ const identify = "Check the active train.";
 const count = "How many bookings are on that train?";
 const next = "What is tomorrow’s route?";
 const line = { kind: "range", from: 1 };
+
+function removeFixture(base) {
+	rmSync(base, {
+		recursive: true,
+		force: true,
+		maxRetries: 3,
+		retryDelay: 100,
+	});
+}
 
 function read(id, path, select) {
 	return {
@@ -243,8 +255,251 @@ async function run({ base, selected, change, pause, id }) {
 	}
 }
 
+function earlierFormat(directory, id) {
+	const file = readdirSync(directory)
+		.map((entry) => join(directory, entry, "sessions.sqlite"))
+		.find(existsSync);
+	assert.ok(file);
+	const db = new DatabaseSync(file);
+	try {
+		const rows = db
+			.prepare(
+				"SELECT run,state,batches FROM turns JOIN model_turns USING(session,run) WHERE session=?",
+			)
+			.all(id);
+		assert.equal(rows.length, 2);
+		for (const row of rows) {
+			const batches = JSON.parse(row.batches).map(({ ids, text }) => ({
+				ids,
+				text,
+			}));
+			db.prepare(
+				"UPDATE model_turns SET batches=? WHERE session=? AND run=?",
+			).run(JSON.stringify(batches), id, row.run);
+			const state = JSON.parse(row.state);
+			if (!state.fileDependencies) continue;
+			state.fileDependencies = state.fileDependencies.filter(
+				({ callId }) => callId === "total",
+			);
+			assert.equal(state.fileDependencies.length, 1);
+			db.prepare("UPDATE turns SET state=? WHERE session=? AND run=?").run(
+				JSON.stringify(state),
+				id,
+				row.run,
+			);
+		}
+	} finally {
+		db.close();
+	}
+}
+
+async function ordered(selected, shape, change) {
+	const base = realpathSync.native(
+		mkdtempSync(join(tmpdir(), "ordered evidence ")),
+	);
+	const project = join(base, "schedule");
+	const directory = join(base, "records");
+	const route = join(project, "current.txt");
+	const ledger = join(project, "bookings.txt");
+	const prepare = "Prepare the booking count.";
+	const detail = "Check the first matching platform.";
+	const question = "Which platform did you find?";
+	const split = shape === "carry" || shape === "older";
+	const hidden = shape === "short" || split;
+	const available = change === "none" || change === "draft";
+	let id;
+	let revoked = false;
+
+	async function ask(input, resume = false) {
+		const session = openSession({ directory, id });
+		id = session.id;
+		const { store, journal } = session;
+		const reader = createFileReader({
+			directory,
+			project,
+			worker: "schedule",
+			access: (target) => (revoked && target === route ? "denied" : "allowed"),
+		});
+		const dispatcher = createRecoverableDispatcher({
+			...reader,
+			store,
+			journal,
+		});
+		const engine = createEngine({
+			contextTokens: 16384,
+			outputTokens: 512,
+			async context({ tools }, signal) {
+				return {
+					history: await session.requestHistory(
+						{ tools, connection, verifyResult: reader.canReplay },
+						signal,
+					),
+				};
+			},
+		});
+		function observe(context) {
+			if (!hidden) return context;
+			const omitted = (id) =>
+				id === "route" || (shape === "older" && id === "notice");
+			const messages = context.messages.flatMap((message) => {
+				if (omitted(message.callId)) return [];
+				if (!message.calls) return [message];
+				const calls = message.calls.filter(({ id }) => !omitted(id));
+				return calls.length ? [{ ...message, calls }] : [];
+			});
+			return { ...context, messages };
+		}
+		const adapters = {
+			store,
+			engine,
+			verifyResult: reader.verifyResult,
+			model: reader.model(async function* (turn, _, context) {
+				if (shape !== "checkpoint")
+					session.recordModel(turn.runId, observe(context));
+				const { results } = turn;
+				const saved = (id) => context.history.find((m) => m.callId === id);
+				if (input === question) {
+					const history = JSON.stringify(context.history);
+					assert.equal(!!saved("notice"), !split);
+					assert.equal(!!saved("total"), !split && available);
+					assert.equal(!!saved("platform"), available);
+					if (!available) {
+						assert.doesNotMatch(
+							history,
+							/Counting bookings|Checking platforms|contains|West/,
+						);
+						if (change !== "ledger") assert.doesNotMatch(history, /Express/);
+					}
+					if (hidden || change === "revoke")
+						assert.doesNotMatch(history, /Checking routes/);
+					if (change === "draft") unlinkSync(route);
+					const platform = saved("platform");
+					yield {
+						kind: "candidate",
+						text: platform ? JSON.parse(platform.content).content : "Unknown.",
+					};
+				} else if (input === prepare && !results.length) {
+					const batch = read(
+						"route",
+						"current.txt",
+						shape === "observed" ? undefined : line,
+					);
+					batch.calls.push(...read("notice", "notice.txt", line).calls);
+					yield { ...batch, text: "Checking routes and notices." };
+				} else if (input === prepare && results.length === 2) {
+					const contains = results[0].outcome.value.content;
+					yield {
+						...read("total", "bookings.txt", { kind: "count", contains }),
+						text: "Counting bookings.",
+					};
+				} else if (
+					(split && input === detail && !results.length) ||
+					(!split && results.length === 3)
+				) {
+					const match = split
+						? JSON.parse(saved("total").content)
+						: results[2].outcome.value;
+					assert.equal(match.count, 1);
+					yield {
+						...read("platform", "platforms.txt", {
+							kind: "range",
+							from: match.first,
+						}),
+						text: "Checking platforms.",
+					};
+				} else yield { kind: "candidate", text: "Ready." };
+			}),
+		};
+		const options = selected
+			? selectTools(adapters, () => ({
+					kind: "reads",
+					reads: dispatcher.discover(),
+					current: (_, signal) => signal,
+					answer: () => "Ready.",
+				}))
+			: adapters;
+		const host = {
+			store,
+			journal,
+			dispatcher,
+			engine: options.engine,
+			harness: createHarness(options),
+		};
+		try {
+			const start = resume
+				? await session.resume(host)
+				: await session.start(input, host, { connection, expected: [] });
+			if (shape === "resume" && input === prepare && !resume) {
+				const pause = new Error("Interrupted before the count");
+				await assert.rejects(
+					runHost(host, start, {
+						onEvent(event) {
+							if (event.kind === "calls" && event.calls[0].id === "total")
+								throw pause;
+						},
+					}),
+					pause,
+				);
+				const { runId, revision } = store.load(start.runId);
+				const stop = await runHost(host, { kind: "suspend", runId, revision });
+				assert.equal(stop.kind, "suspended");
+				return;
+			}
+			const reply = await runHost(host, start);
+			assert.equal(reply.kind, "candidate");
+			assert.equal(store.load(reply.runId).candidate, reply.text);
+			if (input === detail) {
+				const stage = session.stageContext();
+				assert.equal(stage.commit(stage.messages.slice(-2)), true);
+			}
+			return reply.text;
+		} finally {
+			session.close();
+		}
+	}
+
+	try {
+		mkdirSync(project);
+		writeFileSync(route, "Express");
+		writeFileSync(ledger, "Express\nLocal\nLocal\n");
+		writeFileSync(join(project, "platforms.txt"), "West\nEast\nEast\n");
+		writeFileSync(join(project, "notice.txt"), "Tickets required");
+		if (shape === "resume") await ask(prepare);
+		assert.equal(await ask(prepare, shape === "resume"), "Ready.");
+		if (split) assert.equal(await ask(detail), "Ready.");
+		if (shape === "older") earlierFormat(directory, id);
+		if (change === "replace") writeFileSync(route, "Local");
+		if (change === "remove") unlinkSync(route);
+		if (change === "ledger") writeFileSync(ledger, "Local\nExpress\n");
+		revoked = change === "revoke";
+		const answer = await ask(question);
+		if (change === "draft") assert.match(answer, /couldn’t verify/);
+		else assert.equal(answer, available ? "West\n" : "Unknown.");
+	} finally {
+		removeFixture(base);
+	}
+}
+
 if (process.argv[2]) await run(JSON.parse(process.argv[2]));
 else {
+	for (const selected of [false, true])
+		for (const shape of [
+			"checkpoint",
+			"observed",
+			"short",
+			"carry",
+			"resume",
+			"older",
+		])
+			for (const change of [
+				"none",
+				"replace",
+				"remove",
+				"revoke",
+				"ledger",
+				"draft",
+			])
+				await ordered(selected, shape, change);
 	for (const selected of [false, true])
 		for (const change of [
 			"none",
@@ -271,7 +526,7 @@ else {
 							{ stdio: "inherit" },
 						);
 				} finally {
-					rmSync(base, { recursive: true, force: true });
+					removeFixture(base);
 				}
 			}
 }
