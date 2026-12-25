@@ -8,12 +8,15 @@ import { createRecoverableDispatcher } from "@acuo/theseus/tools";
 import { load } from "./recovery-host.mjs";
 import { call, handler, input } from "./session-host.mjs";
 
-const stage = process.argv[2];
+const [stage, source = "dsh"] = process.argv.slice(2);
 const saving = stage === "save";
-const createEngine =
-	saving || stage === "rollback" || stage === "incompatible"
-		? createDshEngine
-		: (await import("@acuo/theseus/engine")).createEngine;
+const legacy =
+	source === "dsh" &&
+	(saving || stage === "rollback" || stage === "incompatible");
+const createEngine = legacy
+	? createDshEngine
+	: (await import("@acuo/theseus/engine")).createEngine;
+if (!legacy) assert.equal(createDshEngine, createEngine);
 const budget = { contextTokens: 8192, outputTokens: 1024 };
 const next = { ...call, id: "b", arguments: { text: "Moss" } };
 const receipt = () => load("receipt.json");
@@ -92,7 +95,7 @@ async function exercise(directory) {
 			assert.equal(before.status, "waiting");
 			const advanced =
 				interrupted && (stage === "finish" || stage === "incompatible");
-			assert.equal(before.checkpoint.engine, advanced ? "theseus" : "dsh");
+			assert.equal(before.checkpoint.engine, advanced ? "theseus" : source);
 			assert.deepEqual(before.pending, [advanced ? next : call]);
 			assert.deepEqual(before.results, advanced ? [receipt()] : []);
 		}

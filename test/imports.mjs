@@ -14,4 +14,8 @@ for (const entry of [
 	assert.equal(process.stdin.readableDidRead, false);
 	assert.equal(process.stdin.readableFlowing, null);
 }
+assert.equal(
+	(await import("@acuo/theseus/dsh")).createDshEngine,
+	(await import("@acuo/theseus/engine")).createEngine,
+);
 assert.equal(await text(process.stdin), "untouched input");

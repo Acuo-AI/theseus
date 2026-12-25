@@ -215,7 +215,7 @@ export async function withTitle(host: Host, reports: MaintenanceReport[]) {
 		authorize: (_, signal) => signal,
 		run(_, { signal, reportUsage }) {
 			signal.throwIfAborted();
-			reportUsage({ totalTokens: 4 });
+			reportUsage({ totalTokens: 4, cacheWriteTokens: 2 });
 		},
 	};
 	return runHost(

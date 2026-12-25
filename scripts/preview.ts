@@ -149,6 +149,7 @@ export function preparePreview(directory: string) {
 		"test/session-handoffs.mjs",
 		"test/session-host.mjs",
 		"test/sessions.mjs",
+		"test/stable-history.mjs",
 		"test/steering-host.mjs",
 		"test/steering.mjs",
 		"test/terminal-client.mjs",

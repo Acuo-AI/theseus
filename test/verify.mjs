@@ -30,7 +30,8 @@ const { original, upgrade, bin, dependencies, devDependencies } =
 assert.deepEqual(bin, { theseus: ".build/cli.js" });
 const name = "@acuo/theseus";
 const installed = `node_modules/${name}`;
-const [expected, expectedUpgrade, previous, second] = process.argv.slice(2);
+const [expected, expectedUpgrade, previous, second, third] =
+	process.argv.slice(2);
 assert.equal(
 	original.integrity,
 	expected,
@@ -56,7 +57,7 @@ function checkArchive(record) {
 	);
 }
 assert.match(upgrade.version, /-test-upgrade$/);
-checkHistory(previous, original, second);
+checkHistory(previous, original, second, third);
 checkArchive(original);
 checkArchive(upgrade);
 
@@ -332,10 +333,12 @@ try {
 
 const native = replay(process.cwd(), "native");
 checks.add("engine-parity.mjs");
-const history = previous ? rollback(previous, original, second, native) : null;
+const history = previous
+	? rollback(previous, original, second, native, third)
+	: null;
 if (!history)
 	console.log(
-		"Pass the saved first preview folder after the two digests to check rollback.",
+		"Pass the saved preview folders in order after the two digests to check rollback.",
 	);
 const orders = read(join(output, "orders.json"));
 assert.equal(orders.integrity, expected);

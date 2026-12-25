@@ -267,10 +267,15 @@ for (const [index, calls] of batches.entries()) {
 		assert.ok(
 			saved.checkpoint.events.some((e) => e.surfaceOp?.op === "replace"),
 		);
-		if (reference) writeFileSync(snapshot, JSON.stringify(saved));
-		else {
+		if (reference || route === "save-native") {
+			assert.equal(saved.checkpoint.engine, reference ? "dsh" : "theseus");
+			writeFileSync(snapshot, JSON.stringify(saved));
+		} else {
 			const prior = JSON.parse(readFileSync(snapshot, "utf8"));
-			assert.equal(prior.checkpoint.engine, "dsh");
+			assert.equal(
+				prior.checkpoint.engine,
+				route === "resume-native" ? "theseus" : "dsh",
+			);
 			assert.deepEqual(prior.pending, saved.pending);
 			assert.deepEqual(prior.results, saved.results);
 			assert.equal(store.commit(prior, saved.revision), true);

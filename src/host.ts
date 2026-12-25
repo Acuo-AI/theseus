@@ -92,6 +92,7 @@ export interface MaintenanceUsage {
 	outputTokens?: number;
 	totalTokens?: number;
 	cachedTokens?: number;
+	cacheWriteTokens?: number;
 	reasoningTokens?: number;
 	cost?: number;
 }
