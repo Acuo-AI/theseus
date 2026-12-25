@@ -1,14 +1,15 @@
 import {
-	clientHost,
 	perform,
+	type Decision,
 	type ClientOptions,
 	type Conversation,
 } from "./client.ts";
-import type { HostOptions } from "./host.js";
-import type { Tool } from "./index.js";
-import { messages, publicText, type Evidence } from "./output.ts";
+import { appendAttachments, type Attachment } from "./attachments.ts";
+import type { HostResult } from "./host.js";
+import { publicText, reviewTarget, type Evidence } from "./output.ts";
 import type { QueuedRequest } from "./queue.js";
 import { observe } from "./run.ts";
+import type { ApprovalLabel } from "./sessions.js";
 import { steer } from "./steering.ts";
 
 export const queueAction = {
@@ -21,128 +22,135 @@ type Options = {
 	session: Conversation;
 	options: ClientOptions;
 	signal: AbortSignal;
+	replacePrompt: boolean;
+	context?: string;
+	attachments?: readonly Attachment[];
+	finished(evidence: Evidence): void;
 	current(prompt: string): void;
+	answered(): void;
 	restore(input: string): void;
 	progress(text: string): void;
 	approve(
-		tool: Tool | undefined,
-		...args: Parameters<HostOptions["approve"]>
-	): ReturnType<HostOptions["approve"]>;
+		label: ApprovalLabel,
+		signal: AbortSignal,
+	): Promise<boolean | undefined>;
 };
 
 export function foreground({
 	session,
 	options,
 	signal,
+	replacePrompt,
+	context,
+	attachments,
+	finished,
 	current,
+	answered,
 	restore,
 	progress,
 	approve,
 }: Options) {
+	const evidence: Evidence = { results: [], expected: [] };
+	const view = observe(evidence);
 	let active: ReturnType<typeof steer> | undefined;
 	let loaded = false;
 	const corrections: string[] = [];
+	const additions: Attachment[] = [];
+	let attached: string | undefined;
 
-	const permission: HostOptions["approve"] = async (request, access) => {
+	const permission: Decision = async (request, access, target) => {
 		if (
 			signal.aborted ||
 			access.aborted ||
 			(active && !(await active.mayAsk(request)))
 		)
 			return;
-		const tool = discover().find((tool) => tool.name === request.call.name);
-		if (signal.aborted || access.aborted) return;
-		return approve(tool, request, AbortSignal.any([signal, access]));
+		const label = active ? active.approval(request) : view.approval(request);
+		if (!label || signal.aborted || access.aborted) return;
+		const tool = options.host
+			? active
+				? active.tool(request.call.name)
+				: evidence.tools?.find(({ name }) => name === request.call.name)
+			: undefined;
+		const review =
+			target === undefined ? label : reviewTarget(target, request.call, tool);
+		if (review) return approve(review, AbortSignal.any([signal, access]));
 	};
-	let discover: () => Tool[] = () => [];
 
 	async function run(input?: string, queued?: QueuedRequest) {
-		const host = await clientHost(options, session, permission).catch(
-			(error) => {
-				if (corrections.length) restore(corrections.join("\n"));
-				throw error;
-			},
-		);
-		loaded = true;
-		let release = true;
+		let completed: HostResult | undefined;
+		let summary: ReturnType<typeof view.finish> | undefined;
 		try {
-			signal.throwIfAborted();
-			discover = () => host.dispatcher.discover();
-			const queue = session.requests;
-			if (host.assignment && (input !== undefined || queue.current())) {
-				active = steer({
-					host,
-					factory: host.assignment,
-					signal,
-					queue,
-					current,
-					progress,
-				});
-				const result = active.start(input, queued, session.lastTurn()?.input);
-				if (corrections.length && active.correct(corrections.join("\n")))
-					corrections.length = 0;
-				return await result;
-			}
-			if (input === undefined && queue.current())
-				throw new Error("Resume with the original host.");
-			const evidence: Evidence = { results: [], expected: [] };
-			const view = observe(evidence);
-			release = false;
-			const result = await perform({
+			completed = await perform({
 				options,
 				session,
 				input,
 				signal,
 				evidence,
-				prepared: host,
+				context,
+				attachments,
+				onOutput({ text }) {
+					if (!signal.aborted) progress(text);
+				},
+				replacePrompt,
 				queued: queued?.id,
 				approve: permission,
 				onDispatch: view.dispatch,
 				onEvent(event) {
+					loaded = true;
 					view.event(event);
+					if (event.kind === "candidate" && !signal.aborted) answered();
 					if (event.kind === "progress" && !signal.aborted)
 						progress(publicText(event.text));
 				},
+				async runAssignment(binding) {
+					loaded = true;
+					const job = steer({
+						host: binding.host,
+						factory: binding.factory,
+						session,
+						binding,
+						queue: session.requests,
+						signal,
+						current,
+						progress,
+					});
+					active = job;
+					try {
+						const result = job.start(input, queued, session.lastTurn()?.input);
+						if (
+							corrections.length &&
+							job.correct(corrections.join("\n"), attached, additions)
+						)
+							corrections.length = 0;
+						const response = await result;
+						summary = response;
+						return response.completed;
+					} finally {
+						await job.settle();
+					}
+				},
 			});
-			return view.finish(result, signal.aborted);
 		} finally {
 			if (corrections.length) restore(corrections.join("\n"));
-			if (release) {
-				await active?.settle();
-				await host.close?.();
-			}
+			if (!active) summary = view.finish(completed, signal.aborted, session);
+			finished(active?.evidence() ?? evidence);
 		}
+		return { outcome: summary?.outcome, completed };
 	}
 
-	function correct(input: string) {
-		if (active) return active.correct(input);
-		if (!loaded) corrections.push(input);
-		else return false;
+	function correct(
+		input: string,
+		context?: string,
+		files: readonly Attachment[] = [],
+	) {
+		if (active) return active.correct(input, context, files);
+		if (loaded) return false;
+		if (context) attached = appendAttachments(attached, context);
+		additions.push(...files);
+		corrections.push(input);
 		return true;
 	}
 
 	return { run, correct, editable: () => !!active || !loaded };
-}
-
-export function notice({
-	outcome,
-	effects,
-}: {
-	outcome: string;
-	effects: number;
-}) {
-	const issue =
-		outcome === "needs_approval"
-			? "Approval is still needed."
-			: outcome === "unresolved"
-				? messages.unresolved
-				: outcome === "failed"
-					? messages.failed
-					: "";
-	if (!effects || outcome === "answered") return issue;
-	const changes =
-		effects === 1
-			? "One change was confirmed."
-			: `${effects} changes were confirmed.`;
-	return [issue, changes].filter(Boolean).join(" ");
 }

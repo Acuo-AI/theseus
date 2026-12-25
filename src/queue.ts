@@ -1,17 +1,24 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { AssignmentState } from "./assignments.js";
+import type { RequestSettings } from "./sessions.js";
 import type { Host } from "./host.js";
 import type { RunState } from "./index.js";
 
 export interface ConversationQueue
 	extends Pick<Queue, "add" | "waiting" | "load"> {
 	current(): AssignmentState | undefined;
-	bind(host: Host, runId: string, prior?: AssignmentState): Promise<void>;
+	bind(
+		host: Host,
+		runId: string,
+		prior?: AssignmentState,
+		settings?: RequestSettings,
+	): Promise<void>;
 	commit(next: AssignmentState, previous: number, visible: RunState): boolean;
+	deliver(position: Pick<RunState, "runId" | "revision">): void;
 }
 
-export type QueuedRequest = { id: string; input: string };
+export type QueuedRequest = { id: string; input: string; context?: string };
 export type Queue = ReturnType<typeof createQueue>;
 
 export function createQueue(
@@ -25,6 +32,7 @@ export function createQueue(
 			session TEXT NOT NULL,
 			id TEXT NOT NULL,
 			input TEXT NOT NULL,
+			context TEXT,
 			UNIQUE (session,id)
 		);
 		CREATE TABLE IF NOT EXISTS assignments (
@@ -37,21 +45,42 @@ export function createQueue(
 		);
 	`);
 
-	function add(input: string): QueuedRequest {
+	if (
+		!db
+			.prepare(
+				"SELECT 1 FROM pragma_table_info('waiting') WHERE name='context'",
+			)
+			.get()
+	)
+		db.exec("ALTER TABLE waiting ADD COLUMN context TEXT");
+	function add(
+		input: string,
+		context?: string,
+		prepare?: (runId: string) => void,
+	): QueuedRequest {
 		const id = randomUUID();
+		prepare?.(id);
 		save(() =>
 			db
-				.prepare("INSERT INTO waiting(session,id,input) VALUES (?,?,?)")
-				.run(session, id, input),
+				.prepare(
+					"INSERT INTO waiting(session,id,input,context) VALUES (?,?,?,?)",
+				)
+				.run(session, id, input, context ?? null),
 		);
-		return { id, input };
+		return context === undefined ? { id, input } : { id, input, context };
 	}
 
 	function waiting(): QueuedRequest[] {
 		return db
-			.prepare("SELECT id,input FROM waiting WHERE session=? ORDER BY position")
+			.prepare(
+				"SELECT id,input,context FROM waiting WHERE session=? ORDER BY position",
+			)
 			.all(session)
-			.map(({ id, input }) => ({ id: String(id), input: String(input) }));
+			.map(({ id, input, context }) => ({
+				id: String(id),
+				input: String(input),
+				...(typeof context === "string" ? { context } : {}),
+			}));
 	}
 
 	function take(id: string) {

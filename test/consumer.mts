@@ -1,6 +1,7 @@
 import {
 	createHarness,
 	protocolVersion,
+	type Adapters,
 	type Command,
 	type Event,
 	type RunState,
@@ -14,6 +15,7 @@ import {
 	type DispatchReport,
 	type ToolHandler,
 } from "@acuo/theseus/tools";
+import { selectTools, type Selection } from "@acuo/theseus/selection";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
 import { openSession, listSessions } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -23,7 +25,31 @@ import {
 	runHost,
 	type Host,
 	type HostOptions,
+	type ManagedTool,
 } from "@acuo/theseus/host";
+import {
+	createAssignment,
+	type AssignmentOptions,
+	type AssignmentCommand,
+	type AssignmentEvent,
+	type Delivery,
+} from "@acuo/theseus/assignments";
+
+export async function correct(
+	options: AssignmentOptions,
+	command: AssignmentCommand,
+) {
+	const assignment = createAssignment(options);
+	const events: AssignmentEvent[] = [];
+	for await (const event of assignment.run(command)) {
+		if (await assignment.isCurrent(event)) events.push(event);
+	}
+	const saved: Delivery | undefined = await assignment.retryDelivery(
+		command.kind === "correct" ? command.nextRunId : command.runId,
+	);
+	return { events, saved };
+}
+
 const options: DshOptions = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createDshEngine(options);
 let saved: RunState | undefined;
@@ -44,6 +70,26 @@ const dispatcher = createDispatcher({
 	store: { load: () => saved },
 	handlers: () => [handler],
 });
+export function manage({ manageTools }: HostOptions, journal: RecoveryJournal) {
+	const tool: ManagedTool = {
+		handler,
+		title: "Add two numbers",
+		access: () => "allowed",
+		describe: ({ call }) =>
+			`Add ${call.arguments.left} and ${call.arguments.right}?`,
+		read: () => undefined,
+		verifyResult: () => false,
+	};
+	const policy = manageTools?.(() => [tool]);
+	if (!policy) return;
+	const store = { load: () => saved };
+	return {
+		inventory: policy.inventory(),
+		ordinary: createDispatcher({ store, ...policy }),
+		recovery: createRecoverableDispatcher({ store, journal, ...policy }),
+	};
+}
+
 export async function recover(journal: RecoveryJournal, event: PendingEvent) {
 	const owner = createRecoverableDispatcher({
 		store: { load: () => saved },
@@ -57,6 +103,17 @@ export async function recover(journal: RecoveryJournal, event: PendingEvent) {
 		await owner.confirm(event, { ...report.unresolved, occurred: true });
 	return owner.retryDelivery(event);
 }
+export function mcp({ mcpTools }: HostOptions) {
+	return mcpTools?.({
+		access: ({ label, operation }, request) =>
+			label === "art" &&
+			operation === "stamp" &&
+			(!request || request.call.arguments.color === "teal")
+				? "ask"
+				: "denied",
+	});
+}
+
 export async function connect() {
 	const transport: McpToolOptions["transport"] = new StdioClientTransport({
 		command: "node",
@@ -72,6 +129,9 @@ export async function connect() {
 	const remote: ToolHandler = connection.handler;
 	await connection.close();
 	return remote.tool;
+}
+export function configured(adapters: Adapters, options: Selection) {
+	return createHarness(selectTools(adapters, () => options));
 }
 const harness = createHarness({
 	engine,

@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AssignmentFactory } from "./assignment-host.js";
 import type { AssignmentCommand, AssignmentState } from "./assignments.js";
-import { runHost, type Host, type HostRequest } from "./host.ts";
+import type { Attachment } from "./attachments.js";
+import {
+	runHost,
+	type Host,
+	type HostRequest,
+	type HostResult,
+} from "./host.ts";
 import {
 	protocolVersion as version,
 	type Command,
@@ -15,6 +21,8 @@ import type { ConversationQueue, QueuedRequest } from "./queue.js";
 import { observe } from "./run.ts";
 import type { ToolRequest } from "./tools.js";
 
+import type { Conversation, AssignmentBinding } from "./client.js";
+
 type View = ReturnType<typeof observe>;
 type Summary = ReturnType<View["finish"]>;
 type Worker = {
@@ -23,6 +31,7 @@ type Worker = {
 	evidence: Evidence;
 	prior: ToolResult[];
 	pending?: Event;
+	view: View;
 	access: AbortController;
 	asked: Set<string>;
 };
@@ -31,6 +40,8 @@ type Options = {
 	host: Host;
 	factory: AssignmentFactory;
 	queue: ConversationQueue;
+	session?: Conversation;
+	binding?: AssignmentBinding;
 	signal: AbortSignal;
 	progress(text: string): void;
 	current(prompt: string): void;
@@ -40,11 +51,13 @@ export function steer({
 	host,
 	factory,
 	queue,
+	session,
+	binding,
 	signal,
 	progress,
 	current,
 }: Options) {
-	const done = Promise.withResolvers<Summary>();
+	const done = Promise.withResolvers<Summary & { completed: HostResult }>();
 	const pending = new Set<Promise<unknown>>();
 	let worker: Worker;
 	let assignment: ReturnType<AssignmentFactory>;
@@ -55,11 +68,17 @@ export function steer({
 	function visible(next: RunState) {
 		const state = { ...next, input: worker.prompt };
 		if (state.status === "answered") {
+			const results = [...worker.prior, ...state.results];
+			if (binding) {
+				state.candidate = binding.checked(
+					state.candidate ?? "",
+					results,
+					worker.evidence,
+				);
+				return state;
+			}
 			const answer = resultFor(
-				{
-					expected: worker.evidence.expected,
-					results: [...worker.prior, ...state.results],
-				},
+				{ ...worker.evidence, results },
 				state.candidate,
 			);
 			state.candidate =
@@ -113,14 +132,25 @@ export function steer({
 		override?: AssignmentCommand,
 		prior?: AssignmentState,
 	) {
-		await queue.bind(host, active.runId, prior);
+		binding?.remember(active.runId);
+		await queue.bind(
+			host,
+			active.runId,
+			prior,
+			binding && {
+				...binding.settings,
+				expected: active.evidence.expected,
+			},
+		);
 		if (active !== worker) return;
-		const view = observe(active.evidence);
+		const view = active.view;
+		const verified = (results: ToolResult[]) => evidence(active.runId, results);
 		const connected = assignment.dispatcher;
 		if (!connected)
 			throw new Error("Connect the assignment to the host's recovery journal.");
 		const dispatcher = {
 			...connected,
+			discover: () => structuredClone(active.evidence.tools ?? []),
 			async dispatch(event: Parameters<typeof connected.dispatch>[0]) {
 				const result = connected.dispatch(
 					event,
@@ -134,6 +164,31 @@ export function steer({
 				}
 			},
 		};
+		async function publish() {
+			const saved = await assignment.retryDelivery(active.runId);
+			if (
+				saved?.kind !== "saved" ||
+				!(await assignment.isCurrent(saved, verified)) ||
+				active !== worker
+			)
+				return;
+			queue.deliver(saved);
+			return { ...saved, kind: "candidate" as const };
+		}
+		if (request.kind === "resume" && prior?.current.status === "answered") {
+			const saved = await publish();
+			if (active !== worker) return;
+			if (saved) {
+				view.event(saved);
+				finished = true;
+				active.evidence.results.push(...active.prior);
+				done.resolve({
+					...view.finish(saved, false, session, active.prior),
+					completed: saved,
+				});
+				return;
+			}
+		}
 		if (request.kind === "resume" && prior?.current.status !== "suspended") {
 			for await (const event of assignment.run({
 				...request,
@@ -155,7 +210,7 @@ export function steer({
 			for await (const event of assignment.run(input)) {
 				if (
 					event.kind === "superseded" ||
-					!(await assignment.isCurrent(event)) ||
+					!(await assignment.isCurrent(event, verified)) ||
 					active !== worker
 				)
 					return;
@@ -171,15 +226,7 @@ export function steer({
 				}
 				if (event.kind === "calls" || event.kind === "resumed")
 					active.pending = event;
-				if (event.kind === "candidate") {
-					const saved = await assignment.retryDelivery(event.runId);
-					if (
-						saved?.kind !== "saved" ||
-						!(await assignment.isCurrent(saved)) ||
-						active !== worker
-					)
-						return;
-				}
+				if (event.kind === "candidate" && !(await publish())) return;
 				yield event;
 			}
 		}
@@ -190,18 +237,30 @@ export function steer({
 			onEvent(event) {
 				if (active !== worker) return;
 				view.event(event);
+				if (event.kind === "calls" || event.kind === "resumed")
+					binding?.propose(event);
 				if (event.kind === "accepted") {
 					active.pending = undefined;
 					active.evidence.results.push(...event.results);
 				}
-				if (event.kind === "progress" && !signal.aborted)
-					progress(publicText(event.text));
+				if (
+					event.kind === "progress" &&
+					!signal.aborted &&
+					resultFor(active.evidence, "").outcome === "answered"
+				) {
+					const text = publicText(event.text);
+					const message = binding?.files?.progress(text) ?? text;
+					if (message) progress(message);
+				}
 			},
 		});
 		if (active !== worker) return;
 		finished = true;
 		active.evidence.results.push(...active.prior);
-		done.resolve(view.finish(result, signal.aborted));
+		done.resolve({
+			...view.finish(result, signal.aborted, session, active.prior),
+			completed: result,
+		});
 	}
 
 	function launch(
@@ -210,16 +269,31 @@ export function steer({
 		override?: AssignmentCommand,
 		prior?: AssignmentState,
 	) {
+		binding?.files?.reset();
+		const evidence: Evidence = {
+			inspect: binding?.evidence.inspect,
+			command: binding?.evidence.command,
+			web: binding?.evidence.web,
+			tools: structuredClone(
+				prior?.current.tools ?? binding?.tools ?? host.dispatcher.discover(),
+			),
+			results:
+				request.kind === "resume"
+					? structuredClone(prior?.current.results ?? [])
+					: [],
+			expected: structuredClone(
+				override?.kind === "correct"
+					? (host.expectedEffects?.(override.input) ?? [])
+					: (binding?.settings.expected ??
+							host.expectedEffects?.(prompt) ??
+							[]),
+			),
+		};
 		const active: Worker = {
 			runId: request.runId,
 			prompt,
-			evidence: {
-				results:
-					request.kind === "resume"
-						? structuredClone(prior?.current.results ?? [])
-						: [],
-				expected: structuredClone(host.expectedEffects?.(prompt) ?? []),
-			},
+			evidence,
+			view: observe(evidence),
 			prior: [],
 			access: new AbortController(),
 			asked: new Set(),
@@ -229,13 +303,23 @@ export function steer({
 		execute(active, request, override, prior).catch((error) => {
 			if (active === worker) {
 				finished = true;
-				done.reject(error);
+				try {
+					active.view.finish(undefined, signal.aborted, session);
+				} finally {
+					done.reject(error);
+				}
 			}
 		});
 	}
 
-	function correct(input: string) {
+	function correct(
+		input: string,
+		context?: string,
+		files: readonly Attachment[] = [],
+	) {
 		if (finished || signal.aborted || !input.trim()) return false;
+		binding?.inspect(input);
+		if (context && !binding?.attach(context, files)) return false;
 		const saved = assignmentId && queue.load(assignmentId);
 		if (!saved || saved.current.runId !== worker.runId) {
 			changes.push(input);
@@ -256,7 +340,12 @@ export function steer({
 	function start(input?: string, queued?: QueuedRequest, prompt?: string) {
 		const prior = input === undefined ? queue.current() : undefined;
 		assignmentId = prior?.assignmentId ?? queued?.id ?? randomUUID();
-		assignment = factory({ assignmentId, store, evidence });
+		assignment = factory({
+			assignmentId,
+			store,
+			evidence,
+			resuming: prior?.current,
+		});
 		if (prior) {
 			const { runId, revision } = prior.current;
 			if (prompt === undefined) throw new Error("Restore the saved request.");
@@ -275,10 +364,22 @@ export function steer({
 				prior,
 			);
 		} else if (input !== undefined) {
-			launch({ kind: "start", runId: randomUUID(), input }, input);
+			launch(
+				{ kind: "start", runId: queued?.id ?? randomUUID(), input },
+				input,
+			);
 		} else throw new Error("Choose a conversation with unfinished work.");
 		return done.promise;
 	}
 
-	return { start, correct, mayAsk, settle: () => Promise.allSettled(pending) };
+	return {
+		start,
+		correct,
+		mayAsk,
+		evidence: () => worker?.evidence,
+		approval: (request: ToolRequest) => worker.view.approval(request),
+		tool: (name: string) =>
+			worker.evidence.tools?.find((item) => item.name === name),
+		settle: () => Promise.allSettled(pending),
+	};
 }

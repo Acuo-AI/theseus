@@ -140,6 +140,8 @@ function checkCommand(record) {
 	assert.equal(help.stderr, "");
 	assert.ok(help.stdout.includes(`Theseus ${record.version}\n`));
 	assert.match(help.stdout, /theseus --help/);
+	assert.match(help.stdout, /theseus demo .*--recovery .*--model/);
+	assert.match(help.stdout, /theseus resume notebook/);
 	assert.ok(!help.stdout.includes("\x1b"));
 	const invalid = invoke("unknown-command", "private-argument");
 	assert.ifError(invalid.error);
@@ -209,6 +211,7 @@ function install(record, step) {
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
 		run("sessions.mjs");
+		run("notebook.mjs");
 		run("session-handoffs.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {
@@ -217,8 +220,13 @@ function install(record, step) {
 				JSON.stringify({ private: true }),
 			);
 			cpSync(installed, join(project, installed), { recursive: true });
-			for (const file of ["session-host.mjs", "recovery-host.mjs"])
+			for (const file of [
+				"session-host.mjs",
+				"steering-host.mjs",
+				"recovery-host.mjs",
+			])
 				copyFileSync(file, join(project, file));
+			run("steering.mjs", join(project, "steering-host.mjs"));
 			run(
 				"session-handoffs.mjs",
 				"installed",
@@ -256,21 +264,37 @@ run(
 for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
+run("assignments.mjs");
 example("orders.mjs", "Order 218 ships on May 12.");
 run("orders-host.mjs");
 run("pipeline.mjs");
+run("permissions-client.mjs");
+run("process-client.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
+run("terminal.mjs");
+run("model-client.mjs");
+run("web-client.mjs");
 run("reads.mjs");
+run("selection.mjs");
 run("mcp.mjs", resolve("mcp-server.mjs"));
+run("mcp-client.mjs");
 
 for (const [file, bytes] of manifests)
 	assert.deepEqual(readFileSync(file), bytes);
 install(original, "pinned");
+const files = mkdtempSync(resolve("file workspace "));
 try {
-	runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
-	install(upgrade, "updated");
+	run("file-client.mjs", files);
+	try {
+		runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
+		install(upgrade, "updated");
+		run("file-client.mjs", files, "updated");
+	} finally {
+		for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+	}
+	install(original, "restored");
+	run("file-client.mjs", files, "restored");
 } finally {
-	for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+	rmSync(files, { recursive: true, force: true });
 }
-install(original, "restored");

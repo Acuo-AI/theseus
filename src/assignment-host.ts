@@ -1,18 +1,19 @@
 import { isDeepStrictEqual } from "node:util";
 import { createAssignment, type AssignmentOptions } from "./assignments.ts";
-import type { Store, ToolResult } from "./index.js";
+import type { RunState, Store, ToolResult } from "./index.js";
 
 type Options = Omit<AssignmentOptions, "assignmentId" | "store" | "applies"> &
 	Partial<Pick<AssignmentOptions, "applies">> & { store?: Store };
 
 type Binding = Pick<AssignmentOptions, "assignmentId" | "store"> & {
 	evidence(runId: string, results: ToolResult[]): void;
+	resuming?: Pick<RunState, "runId" | "results" | "pending">;
 };
 
 export type AssignmentFactory = ReturnType<typeof assignmentFactory>;
 
 export function assignmentFactory({ store: owner, ...options }: Options) {
-	return ({ assignmentId, store, evidence }: Binding) =>
+	return ({ assignmentId, store, evidence, resuming }: Binding) =>
 		createAssignment({
 			...options,
 			assignmentId,
@@ -52,6 +53,25 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 				const changes = prior.filter(
 					(result) => result.outcome.kind === "effect",
 				);
+				if (resuming?.runId === turn.runId) {
+					const earlier = [
+						...resuming.results.map(({ call }) => call),
+						...resuming.pending,
+					];
+					for (const result of turn.results) {
+						const { runId, call, outcome } = result;
+						if (
+							outcome.kind === "effect" &&
+							earlier.some((item) => isDeepStrictEqual(item, call)) &&
+							(!options.applies ||
+								(await options.applies(
+									structuredClone({ runId, call }),
+									turn.input,
+								)) === true)
+						)
+							changes.push(structuredClone(result));
+					}
+				}
 				for await (const proposal of options.model(turn, signal, context)) {
 					if (!changes.length || proposal.kind !== "calls") {
 						yield proposal;

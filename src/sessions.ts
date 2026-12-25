@@ -1,21 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-	closeSync,
-	existsSync,
-	mkdirSync,
-	openSync,
-	realpathSync,
-} from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { projectRoot } from "./file-paths.ts";
+import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
 	Command,
 	Engine,
 	Event,
+	Json,
+	ToolCall,
+	ToolResult,
 	ModelMessage,
 	RunState,
 	Store,
@@ -28,7 +27,12 @@ export type SessionScope = {
 	host?: string;
 };
 export type SessionOptions = SessionScope & { id?: string; title?: string };
-export type SessionSummary = { id: string; title: string; lastInput: string };
+export type SessionSummary = {
+	id: string;
+	title: string;
+	lastInput: string;
+	lastAnswer?: string;
+};
 type Harness = { run(command: Command): AsyncIterable<Event> };
 type Owner = {
 	store?: Store;
@@ -36,6 +40,20 @@ type Owner = {
 	engine?: Engine;
 	harness?: Harness;
 };
+export type ApprovalLabel = { description: string; details: string[] };
+type Activity = {
+	approval?: ApprovalLabel;
+	changes: (ApprovalLabel | null)[];
+	unconfirmed?: ApprovalLabel[];
+};
+export type RequestSettings = {
+	model?: string;
+	connection?: Json;
+	deferred?: string;
+	context?: string;
+	expected: Pick<ToolCall, "name" | "arguments">[];
+};
+type Review = (text: string, results: ToolResult[]) => string;
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
 type Turn = Pick<
@@ -54,9 +72,7 @@ function check(value: unknown, message: string): asserts value {
 function folder({ directory, project, host }: SessionScope) {
 	const home = directory ?? join(homedir(), ".theseus", "sessions");
 	const key = createHash("sha256")
-		.update(
-			JSON.stringify([realpathSync(project ?? process.cwd()), host ?? null]),
-		)
+		.update(JSON.stringify([projectRoot(project), host ?? null]))
 		.digest("hex");
 	return join(home, key);
 }
@@ -69,6 +85,7 @@ function database(path: string) {
 	try {
 		db.exec(`
 			PRAGMA synchronous = FULL;
+			BEGIN IMMEDIATE;
 			CREATE TABLE IF NOT EXISTS turns (
 				position INTEGER PRIMARY KEY,
 				session TEXT NOT NULL,
@@ -77,6 +94,22 @@ function database(path: string) {
 				external INTEGER NOT NULL,
 				state TEXT NOT NULL CHECK(json_valid(state)),
 				UNIQUE (session, run)
+			);
+			CREATE TABLE IF NOT EXISTS activity (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				approval TEXT CHECK(approval IS NULL OR json_valid(approval)),
+				changes TEXT NOT NULL CHECK(json_valid(changes)),
+				unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS requests (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				settings TEXT NOT NULL CHECK(json_valid(settings)),
+				PRIMARY KEY (session, run),
+				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 			CREATE TABLE IF NOT EXISTS journal (
 				session TEXT NOT NULL,
@@ -97,8 +130,20 @@ function database(path: string) {
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
 			);
 		`);
+		if (
+			!db
+				.prepare(
+					"SELECT 1 FROM pragma_table_info('activity') WHERE name='unconfirmed'",
+				)
+				.get()
+		)
+			db.exec(
+				"ALTER TABLE activity ADD COLUMN unconfirmed TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(unconfirmed))",
+			);
+		db.exec("COMMIT");
 		return db;
 	} catch (error) {
+		if (db.isTransaction) db.exec("ROLLBACK");
 		db.close();
 		throw error;
 	}
@@ -111,18 +156,107 @@ export function listSessions(options: SessionScope = {}): SessionSummary[] {
 	try {
 		const rows = db
 			.prepare(`
-			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput
+			SELECT first.session AS id, first.title, json_extract(last.state, '$.input') AS lastInput,
+				CASE WHEN json_extract(last.state, '$.status') = 'answered'
+					THEN json_extract(last.state, '$.candidate') END AS lastAnswer
 			FROM (SELECT min(position) AS start, max(position) AS end FROM turns GROUP BY session) AS bounds
 			JOIN turns AS first ON first.position = bounds.start
 			JOIN turns AS last ON last.position = bounds.end
 			ORDER BY bounds.end DESC
 		`)
 			.all();
-		return rows.map(({ id, title, lastInput }) => ({
+		if (
+			db
+				.prepare(
+					"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='waiting'",
+				)
+				.get()
+		) {
+			const saved = db
+				.prepare(`
+				SELECT w.session AS id,w.input AS title,w.input AS lastInput
+				FROM waiting AS w
+				WHERE w.position=(SELECT min(position) FROM waiting WHERE session=w.session)
+				AND NOT EXISTS (SELECT 1 FROM turns WHERE session=w.session)
+				ORDER BY w.position DESC
+			`)
+				.all();
+			rows.unshift(...saved);
+		}
+		return rows.map(({ id, title, lastInput, lastAnswer }) => ({
 			id: String(id),
 			title: String(title),
 			lastInput: String(lastInput),
+			...(typeof lastAnswer === "string" ? { lastAnswer } : {}),
 		}));
+	} finally {
+		db.close();
+	}
+}
+
+function transcript(db: DatabaseSync, id: string) {
+	const notes = new Map<string, Activity>();
+	if (
+		db
+			.prepare(
+				"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='activity'",
+			)
+			.get()
+	) {
+		for (const { run, approval, changes, unconfirmed } of db
+			.prepare("SELECT * FROM activity WHERE session=?")
+			.all(id)) {
+			const request =
+				typeof approval === "string" ? JSON.parse(approval) : undefined;
+			const effects: (ApprovalLabel | string | null)[] = JSON.parse(
+				String(changes),
+			);
+			notes.set(String(run), {
+				unconfirmed:
+					typeof unconfirmed === "string" ? JSON.parse(unconfirmed) : [],
+				approval:
+					request?.label ??
+					(request
+						? { description: request.description, details: [] }
+						: undefined),
+				changes: effects.map((effect) =>
+					typeof effect === "string" ? null : effect,
+				),
+			});
+		}
+	}
+	return db
+		.prepare(`
+		SELECT run, json_extract(state, '$.input') AS input,
+			json_extract(state, '$.status') AS status,
+			CASE WHEN json_extract(state, '$.status') = 'answered'
+				THEN json_extract(state, '$.candidate') END AS answer
+		FROM turns WHERE session=? AND json_extract(state,'$.superseded') IS NULL ORDER BY position
+	`)
+		.all(id)
+		.map(({ run, input, status, answer }) => {
+			const activity = notes.get(String(run));
+			return {
+				input: String(input),
+				stopped: status === "cancelled",
+				answer: typeof answer === "string" ? answer : undefined,
+				approval:
+					status === "waiting" || status === "suspended"
+						? activity?.approval
+						: undefined,
+				changes: activity?.changes ?? [],
+				unconfirmed: activity?.unconfirmed ?? [],
+			};
+		});
+}
+
+export function previewSession(options: SessionScope, id: string) {
+	const db = new DatabaseSync(join(folder(options), "sessions.sqlite"), {
+		readOnly: true,
+		timeout: 5000,
+	});
+	try {
+		return transcript(db, id);
 	} finally {
 		db.close();
 	}
@@ -190,8 +324,11 @@ export function openSession(options: SessionOptions = {}) {
 				.get(id),
 		);
 	let lock: DatabaseSync;
+	let queue: ReturnType<typeof createQueue>;
 	try {
-		if (options.id !== undefined) check(last(), unavailable);
+		queue = createQueue(db, id, save);
+		if (options.id !== undefined)
+			check(last() || queue.waiting().length, unavailable);
 		lock = acquire(path, id);
 	} catch (error) {
 		db.close();
@@ -200,13 +337,39 @@ export function openSession(options: SessionOptions = {}) {
 
 	const active = new Map<
 		string,
-		{ source: Source; input?: string; release(): void }
+		{
+			source: Source;
+			input?: string;
+			release(): void;
+			settings?: RequestSettings;
+			review?: Review;
+		}
 	>();
 
 	function lastTurn() {
 		const state = last()?.state;
 		if (state)
 			return Object.freeze({ input: state.input, status: state.status });
+	}
+
+	function pendingSettings(): RequestSettings | undefined {
+		const current = last()?.state;
+		if (!current || finished(current)) return;
+		const row = db
+			.prepare("SELECT settings FROM requests WHERE session=? AND run=?")
+			.get(id, current.runId);
+		if (!row) return;
+		const settings = JSON.parse(String(row.settings));
+		check(
+			Array.isArray(settings?.expected) &&
+				(settings.model === undefined || typeof settings.model === "string") &&
+				(settings.deferred === undefined ||
+					typeof settings.deferred === "string") &&
+				(settings.context === undefined ||
+					typeof settings.context === "string"),
+			"Restore the original model settings before continuing.",
+		);
+		return settings;
 	}
 
 	function release(runId: string) {
@@ -237,6 +400,7 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	function add(state: Turn, external: boolean) {
+		queue.take(state.runId);
 		const prior = last();
 		check(
 			!prior || finished(prior.state),
@@ -246,6 +410,11 @@ export function openSession(options: SessionOptions = {}) {
 		db.prepare(
 			"INSERT INTO turns(session,run,title,external,state) VALUES (?,?,?,?,?)",
 		).run(id, state.runId, title, Number(external), JSON.stringify(state));
+		const settings = active.get(state.runId)?.settings;
+		if (settings && !finished(state))
+			db.prepare(
+				"INSERT INTO requests(session,run,settings) VALUES(?,?,?)",
+			).run(id, state.runId, JSON.stringify(settings));
 		db.prepare("INSERT INTO handoffs(session,run,source) VALUES (?,?,?)").run(
 			id,
 			state.runId,
@@ -254,6 +423,11 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	function replace(state: Turn) {
+		if (finished(state))
+			db.prepare("DELETE FROM requests WHERE session=? AND run=?").run(
+				id,
+				state.runId,
+			);
 		db.prepare("UPDATE turns SET state=? WHERE session=? AND run=?").run(
 			JSON.stringify(state),
 			id,
@@ -368,6 +542,8 @@ export function openSession(options: SessionOptions = {}) {
 		owner?: Owner,
 		pending = false,
 		input?: string,
+		review?: Review,
+		settings?: RequestSettings,
 	) {
 		const target = selected(owner);
 		const source = sourceOf(target);
@@ -376,7 +552,7 @@ export function openSession(options: SessionOptions = {}) {
 			owner?.store ?? store,
 			target,
 			runId,
-			(actual, offset, batch, releasing) => {
+			(actual, offset, batch, releasing, reconciling) => {
 				if (!actual && !owner?.journal && !pending) {
 					const prior = handoff(runId);
 					check(
@@ -395,7 +571,27 @@ export function openSession(options: SessionOptions = {}) {
 				}
 				check(target === actual, mismatch);
 				const prior = verify(runId, offset, batch);
-				check(prior.source === source && prior.offset <= offset, mismatch);
+				check(prior.source === source, mismatch);
+				if (prior.offset > offset) {
+					const saved = entry(runId);
+					check(
+						reconciling &&
+							batch &&
+							saved &&
+							!saved.external &&
+							offset + batch.entries.length <= prior.offset &&
+							batch.entries.every(
+								(item, i) =>
+									(item.kind === "stored" || item.kind === "confirmed") &&
+									isDeepStrictEqual(
+										item.call,
+										saved.state.results[offset + i]?.call,
+									),
+							),
+						mismatch,
+					);
+					return;
+				}
 				if (!batch) return;
 				if (releasing)
 					check(batch.entries[releasing.index]?.kind === "started", mismatch);
@@ -408,7 +604,7 @@ export function openSession(options: SessionOptions = {}) {
 				else return prior.progress.release;
 			},
 		);
-		active.set(runId, { source, input, release: detach });
+		active.set(runId, { source, input, release: detach, review, settings });
 	}
 
 	function original(runId: string, owner: Owner) {
@@ -433,41 +629,49 @@ export function openSession(options: SessionOptions = {}) {
 		return state;
 	}
 
+	function write(next: RunState, previous: number) {
+		const prior = load(next.runId);
+		if (
+			(prior?.revision ?? 0) !== previous ||
+			next.revision !== previous + 1 ||
+			(prior && finished(prior))
+		)
+			return false;
+		const review = active.get(next.runId)?.review;
+		if (review && next.status === "answered" && next.candidate !== undefined)
+			next = {
+				...next,
+				candidate: review(next.candidate, structuredClone(next.results)),
+			};
+		if (prior) replace(next);
+		else add(next, false);
+		if (
+			next.pending.length &&
+			!prior?.pending.length &&
+			handoff(next.runId).source === "session"
+		) {
+			const batch: RecoveryRecord = {
+				version: next.version,
+				runId: next.runId,
+				offset: next.results.length,
+				revision: 1,
+				tools: next.tools,
+				entries: next.pending.map((call) => ({ kind: "ready", call })),
+				failures: [],
+				userRetries: 0,
+			};
+			db.prepare(
+				"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
+			).run(id, next.runId, batch.offset, JSON.stringify(batch));
+			remember(batch);
+		}
+		return true;
+	}
+
 	const store: Store = {
 		load,
 		commit(next, previous) {
-			const committed = save(() => {
-				const prior = load(next.runId);
-				if (
-					(prior?.revision ?? 0) !== previous ||
-					next.revision !== previous + 1 ||
-					(prior && finished(prior))
-				)
-					return false;
-				if (prior) replace(next);
-				else add(next, false);
-				if (
-					next.pending.length &&
-					!prior?.pending.length &&
-					handoff(next.runId).source === "session"
-				) {
-					const batch: RecoveryRecord = {
-						version: next.version,
-						runId: next.runId,
-						offset: next.results.length,
-						revision: 1,
-						tools: next.tools,
-						entries: next.pending.map((call) => ({ kind: "ready", call })),
-						failures: [],
-						userRetries: 0,
-					};
-					db.prepare(
-						"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
-					).run(id, next.runId, batch.offset, JSON.stringify(batch));
-					remember(batch);
-				}
-				return true;
-			});
+			const committed = save(() => write(next, previous));
 			if (committed && finished(next)) release(next.runId);
 			return committed;
 		},
@@ -508,6 +712,37 @@ export function openSession(options: SessionOptions = {}) {
 			});
 		},
 	};
+
+	function recordActivity(
+		runId: string,
+		revision: number,
+		{ approval, changes, unconfirmed = [] }: Activity,
+	) {
+		save(() => {
+			const turn = last()?.state;
+			if (turn?.runId !== runId || turn.revision !== revision) return;
+			const revised =
+				turn.status !== "running" && !!queue.forRun(runId)?.previous.length;
+			db.prepare(`
+				INSERT INTO activity(session,run,approval,changes,unconfirmed) VALUES (?,?,?,?,?)
+				ON CONFLICT(session,run) DO UPDATE SET
+					approval=excluded.approval,
+					unconfirmed=excluded.unconfirmed,
+					changes=CASE WHEN ? OR json_array_length(excluded.changes) > json_array_length(activity.changes)
+						OR (json_type(activity.changes,'$[0]')='text' AND json_array_length(excluded.changes)=json_array_length(activity.changes))
+						THEN excluded.changes ELSE activity.changes END
+			`).run(
+				id,
+				runId,
+				!approval || finished(turn)
+					? null
+					: JSON.stringify({ label: approval }),
+				JSON.stringify(changes),
+				JSON.stringify(unconfirmed),
+				Number(revised),
+			);
+		});
+	}
 
 	function history(): ModelMessage[] {
 		const turns = db
@@ -677,21 +912,77 @@ export function openSession(options: SessionOptions = {}) {
 		return read(owner);
 	}
 
-	async function start(input: string, owner?: Owner) {
+	function canReplacePrompt() {
+		const prior = last();
+		if (!prior || prior.external || !pendingSettings()?.connection)
+			return false;
+		const { runId, status, pending, results, checkpoint } = prior.state;
+		const binding = handoff(runId);
+		return (
+			status === "running" &&
+			prior.state.candidate === undefined &&
+			!pending.length &&
+			!results.length &&
+			checkpoint === undefined &&
+			binding.source === "session" &&
+			binding.offset === -1 &&
+			!record(runId, 0)
+		);
+	}
+
+	async function replaceInput(owner?: Owner) {
 		const previous = last();
-		if (previous && !finished(previous.state)) {
+		const message = "Resume or cancel the unfinished request first.";
+		check(
+			previous &&
+				!previous.external &&
+				owner?.store === store &&
+				canReplacePrompt(),
+			message,
+		);
+		const { state } = previous;
+		check(
+			await store.commit(
+				{ ...state, status: "cancelled", revision: state.revision + 1 },
+				state.revision,
+			),
+			message,
+		);
+	}
+
+	async function start(
+		input: string,
+		owner?: Owner,
+		settings?: RequestSettings,
+		review?: Review,
+		replacePrompt = false,
+		queued?: string,
+	) {
+		const previous = last();
+		if (replacePrompt) await replaceInput(owner);
+		else if (previous && !finished(previous.state)) {
 			const state = await current(owner);
 			check(
 				state && finished(state),
 				"Resume or cancel the unfinished request first.",
 			);
 		}
-		const request = { kind: "start" as const, runId: randomUUID(), input };
+		if (queued) {
+			const first = queue.waiting()[0];
+			check(first?.id === queued && first.input === input, unavailable);
+		}
+		const request = {
+			kind: "start" as const,
+			runId: queued ?? randomUUID(),
+			input,
+		};
 		watch(
 			request.runId,
 			owner,
 			false,
 			owner && !owner.store ? input : undefined,
+			review,
+			structuredClone(settings),
 		);
 		try {
 			if (owner?.store && owner.store !== store)
@@ -708,12 +999,12 @@ export function openSession(options: SessionOptions = {}) {
 		}
 	}
 
-	async function resume(owner: Owner & { harness: Harness }) {
+	async function resume(owner: Owner & { harness: Harness }, review?: Review) {
 		const prior = last();
 		const saved = await read(owner, true);
 		if (!saved && prior?.external && prior.state.revision === 0) {
 			const { runId, input } = prior.state;
-			watch(runId, owner);
+			watch(runId, owner, false, undefined, review);
 			return { kind: "start" as const, runId, input };
 		}
 		check(saved, "Choose a conversation with unfinished work.");
@@ -724,7 +1015,7 @@ export function openSession(options: SessionOptions = {}) {
 		);
 		const { runId, version } = saved;
 
-		watch(runId, owner, saved.pending.length > 0);
+		watch(runId, owner, saved.pending.length > 0, undefined, review);
 		let revision = saved.revision;
 		if (saved.status !== "suspended") {
 			let event: Event | undefined;
@@ -745,12 +1036,84 @@ export function openSession(options: SessionOptions = {}) {
 		return { kind: "resume" as const, runId, revision };
 	}
 
+	const requests: ConversationQueue = {
+		add: queue.add,
+		waiting: queue.waiting,
+		load: queue.load,
+		current() {
+			const state = last()?.state;
+			if (state) return queue.forRun(state.runId);
+		},
+		async bind(host, runId, prior, settings) {
+			const owner = { journal: host.journal, engine: host.engine };
+			if (prior) {
+				for (const attempt of [...prior.previous, prior.current]) {
+					if (attempt.pending.length || attempt.runId === runId)
+						await validate(attempt, owner);
+				}
+			}
+			watch(
+				runId,
+				owner,
+				!!prior?.current.pending.length && prior.current.runId === runId,
+				undefined,
+				undefined,
+				settings,
+			);
+		},
+		commit(state, previous, visible) {
+			const committed = queue.commit(state, previous, (prior) => {
+				if (prior && prior.current.runId !== visible.runId) {
+					const current = last()?.state;
+					check(current?.runId === prior.current.runId, mismatch);
+					const superseded = {
+						...current,
+						status: "cancelled" as const,
+						candidate: undefined,
+						superseded: true,
+					};
+					replace(superseded);
+				}
+				const turn: RunState =
+					visible.status === "answered"
+						? { ...visible, status: "running" }
+						: visible;
+				check(write(turn, turn.revision - 1), mismatch);
+			});
+			if (committed && visible.status === "cancelled") release(visible.runId);
+			return committed;
+		},
+		deliver({ runId, revision }) {
+			save(() => {
+				const turn = last()?.state;
+				const current = queue.forRun(runId)?.current;
+				check(
+					turn?.runId === runId &&
+						turn.revision === revision &&
+						turn.status === "running" &&
+						typeof turn.candidate === "string" &&
+						current?.status === "answered" &&
+						current.revision === revision,
+					mismatch,
+				);
+				replace({ ...turn, status: "answered" });
+			});
+			release(runId);
+		},
+	};
+
 	return {
 		id,
+		requests,
+		replaceInput,
 		store,
 		journal,
 		history,
+		transcript: () => transcript(db, id),
+		recordActivity,
 		lastTurn,
+		pendingSettings,
+		canReplacePrompt,
 		current,
 		start,
 		resume,

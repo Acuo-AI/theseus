@@ -21,6 +21,7 @@ const change = "Write it for experienced hikers instead.";
 const second = "Write a separate guide for families.";
 const corrected = "Experienced hikers can follow the seven-mile ridge trail.";
 const obsolete = "Beginner draft.";
+const iris = { description: "Add a note?", details: ["target Iris"] };
 const tool = {
 	name: "notebook",
 	description: "Add a note?",
@@ -98,6 +99,7 @@ function setup(t: TestContext) {
 			host,
 			factory: assignmentFactory({ model, verifyResult, recovery, applies }),
 			queue: requests,
+			session,
 			signal: controller.signal,
 			current() {},
 			progress: (text) => progress.push(text),
@@ -232,6 +234,7 @@ test("a late receipt is reconciled once after restart and can't authorize a seco
 	await ready.promise;
 	active.correct("Explain this for experienced hikers.");
 	assert.equal((await result).outcome, "unresolved");
+	assert.deepEqual(env.session.transcript()[0].changes, []);
 	let settled = false;
 	const closing = active.settle().then(() => {
 		settled = true;
@@ -250,6 +253,7 @@ test("a late receipt is reconciled once after restart and can't authorize a seco
 	env.reopen();
 	assert.equal(env.history().length, 2);
 	assert.equal(env.ledger.length, 1);
+	assert.deepEqual(env.session.transcript()[0].changes, [iris]);
 	const explicit = env.run(async function* ({ results, evidence }) {
 		assert.deepEqual(evidence, []);
 		if (!results.length) yield { kind: "calls", calls: [action("Iris")] };
@@ -257,6 +261,131 @@ test("a late receipt is reconciled once after restart and can't authorize a seco
 	});
 	await explicit.start("Add Iris again.");
 	assert.equal(env.ledger.length, 2);
+	assert.deepEqual(env.session.transcript()[1].changes, [iris]);
+});
+
+for (const when of [
+	"immediately",
+	"during generation",
+	"after expiry",
+	"after a new target",
+]) {
+	test(`Stop ${when} reports only applicable verified changes on reopen`, async (t) => {
+		const env = setup(t);
+		const first = Promise.withResolvers<void>();
+		const revised = Promise.withResolvers<void>();
+		const moved = when === "after a new target";
+		const active = env.run(
+			async function* ({ input, results }, signal) {
+				if (input.includes("instead")) revised.resolve();
+				else if (!results.length) {
+					yield { kind: "calls", calls: [action("Iris")] };
+					return;
+				} else first.resolve();
+				await new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+			},
+			(_, input) => !input.includes("Moss"),
+		);
+		const result = active.start("Add Iris.");
+		await first.promise;
+		const queued = env.session.requests.add(second);
+		active.correct(moved ? "Add Moss instead." : change);
+		if (when !== "immediately") await revised.promise;
+		if (when === "after expiry") env.ledger.length = 0;
+		active.stop();
+		assert.equal((await result).outcome, "cancelled");
+		env.reopen();
+		const [turn] = env.session.transcript();
+		assert.equal(turn.stopped, true);
+		assert.equal(turn.approval, undefined);
+		assert.deepEqual(
+			turn.changes,
+			moved || when === "after expiry" ? [] : [iris],
+		);
+		assert.deepEqual(env.session.requests.waiting(), [queued]);
+		await env
+			.run(async function* () {
+				yield { kind: "candidate", text: "Family guide." };
+			})
+			.next();
+		env.reopen();
+		assert.deepEqual(env.session.transcript()[1].changes, []);
+		assert.deepEqual(env.history(), [second, "Family guide."]);
+	});
+}
+
+test("a saved approval no longer shows an earlier change if the receipt expires before resume", async (t) => {
+	const env = setup(t);
+	const ready = Promise.withResolvers<void>();
+	env.handler.authorize = (request, signal) =>
+		request.call.arguments.target === "Moss" ? undefined : signal;
+	const model: AssignmentOptions["model"] = async function* (
+		{ input, results },
+		signal,
+	) {
+		if (input.includes(change))
+			yield { kind: "calls", calls: [action("Moss", "second")] };
+		else if (!results.length) yield { kind: "calls", calls: [action("Iris")] };
+		else {
+			ready.resolve();
+			await new Promise<void>((resolve) =>
+				signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+		}
+	};
+	const work = env.run(model);
+	const result = work.start(guide);
+	await ready.promise;
+	work.correct(change);
+	assert.equal((await result).outcome, "needs_approval");
+	env.reopen();
+	const [pending] = env.session.transcript();
+	assert.deepEqual(pending.changes, [iris]);
+	assert.deepEqual(pending.approval?.details, ["target Moss"]);
+	env.ledger.length = 0;
+	assert.equal((await env.run(model).resume()).outcome, "unresolved");
+	env.reopen();
+	const [suspended] = env.session.transcript();
+	assert.deepEqual(suspended.changes, []);
+	assert.equal(suspended.approval, undefined);
+	assert.deepEqual(env.ledger, []);
+});
+
+test("a corrected answer restores its earlier receipt before delivery without another write", async (t) => {
+	const env = setup(t);
+	const first = Promise.withResolvers<void>();
+	const model: AssignmentOptions["model"] = async function* (
+		{ input, results },
+		signal,
+	) {
+		if (input.includes(change)) yield { kind: "candidate", text: corrected };
+		else if (!results.length) yield { kind: "calls", calls: [action("Iris")] };
+		else {
+			first.resolve();
+			await new Promise<void>((resolve) =>
+				signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+		}
+	};
+	const work = env.run(model);
+	env.session.requests.deliver = () => {
+		throw new Error("Interrupted before delivery.");
+	};
+	const result = work.start(guide);
+	await first.promise;
+	work.correct(change);
+	await assert.rejects(result, /Interrupted before delivery/);
+	env.reopen();
+	assert.deepEqual(env.history(), []);
+	const restored = await env.run(model).resume();
+	assert.equal(restored.outcome, "answered");
+	assert.equal(restored.effects, 1);
+	env.reopen();
+	assert.deepEqual(env.session.transcript()[0].changes, [iris]);
+	assert.deepEqual(env.history(), [[guide, change].join("\n"), corrected]);
+	assert.equal(env.ledger.length, 1);
 });
 
 test("Stop during generation keeps unrelated waiting work on reopen", async (t) => {
@@ -311,4 +440,126 @@ test("a new operation identified by the host needs a fresh grant even with ident
 	assert.equal(new Set(grants).size, 2);
 	assert.equal(env.ledger.length, 2);
 	assert.equal(env.history().at(-1), "Two lines.");
+});
+
+for (const repeat of [false, true]) {
+	test(`a resumed correction checks a second operation ${repeat ? "with a new grant" : "without repeating a write"}`, async (t) => {
+		const env = setup(t);
+		const ready = Promise.withResolvers<void>();
+		const grants: string[] = [];
+		env.handler.authorize = (request, signal) => {
+			grants.push(request.call.id);
+			return signal;
+		};
+		const active = env.run(async function* ({ input, results }, signal) {
+			if (!input.includes(change)) {
+				ready.resolve();
+				await new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+			} else if (!results.length) {
+				yield { kind: "calls", calls: [action("Iris")] };
+			} else throw new Error("Interrupted after writing.");
+		});
+		const result = active.start(guide);
+		await ready.promise;
+		active.correct(change);
+		await assert.rejects(result, /Interrupted after writing/);
+		env.reopen();
+		assert.deepEqual(grants, ["a"]);
+		const next = env.run(
+			async function* ({ results }) {
+				if (results.length === 1)
+					yield {
+						kind: "calls",
+						calls: [action("Iris", "again"), action("map", "check")],
+					};
+				else yield { kind: "candidate", text: corrected };
+			},
+			() => !repeat,
+		);
+		assert.equal((await next.resume()).outcome, "answered");
+		env.reopen();
+		assert.deepEqual(grants, repeat ? ["a", "again", "check"] : ["a", "check"]);
+		assert.deepEqual(
+			env.ledger.map(({ call }) => call.id),
+			grants,
+		);
+		assert.deepEqual(
+			env.session.transcript()[0].changes,
+			repeat ? [iris, iris] : [iris],
+		);
+		assert.deepEqual(env.history(), [[guide, change].join("\n"), corrected]);
+	});
+}
+
+test("a corrected answer is never published if its trail fact expires during save", async (t) => {
+	const env = setup(t);
+	const ready = Promise.withResolvers<void>();
+	let expired = false;
+	const queue = env.session.requests;
+	const commit = queue.commit;
+	queue.commit = (state, previous, visible) => {
+		const saved = commit(state, previous, visible);
+		if (saved && !expired && state.current.status === "answered") {
+			expired = true;
+			env.ledger.length = 0;
+		}
+		return saved;
+	};
+	const work = env.run(async function* ({ input, results, evidence }, signal) {
+		if (input.includes(change)) {
+			yield {
+				kind: "candidate",
+				text: evidence.length
+					? "Expired distance."
+					: "Check the trail distance.",
+			};
+		} else if (!results.length) {
+			yield { kind: "calls", calls: [action("map")] };
+		} else {
+			ready.resolve();
+			await new Promise<void>((resolve) =>
+				signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+		}
+	});
+	const result = work.start(guide);
+	await ready.promise;
+	work.correct(change);
+	try {
+		await result;
+	} finally {
+		env.reopen();
+		assert.ok(!env.history().includes("Expired distance."));
+	}
+	assert.deepEqual(env.history(), [
+		[guide, change].join("\n"),
+		"Check the trail distance.",
+	]);
+});
+
+test("a saved answer can be delivered after interruption without another call", async (t) => {
+	const env = setup(t);
+	let generations = 0;
+	const model: AssignmentOptions["model"] = async function* ({ results }) {
+		generations++;
+		if (!results.length) yield { kind: "calls", calls: [action("Iris")] };
+		else yield { kind: "candidate", text: "Added Iris." };
+	};
+	env.session.requests.deliver = () => {
+		throw new Error("Interrupted before delivery.");
+	};
+	await assert.rejects(
+		env.run(model).start("Add Iris."),
+		/Interrupted before delivery/,
+	);
+	assert.deepEqual(env.history(), []);
+	assert.equal(env.ledger.length, 1);
+	env.reopen();
+	assert.equal((await env.run(model).resume()).outcome, "answered");
+	env.reopen();
+	assert.equal(generations, 2);
+	assert.equal(env.ledger.length, 1);
+	assert.deepEqual(env.history(), ["Add Iris.", "Added Iris."]);
 });
