@@ -574,6 +574,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			let saved: Json | undefined;
 			const inner: EngineSession = {
 				checkpoint: structuredClone(checkpoint),
+				checkHistory: session?.checkHistory,
 				save(value) {
 					saved = structuredClone(value);
 				},

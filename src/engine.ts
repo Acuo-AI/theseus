@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
-import { copyContext } from "./file-evidence.ts";
+import { copyContext, unavailableFile } from "./file-evidence.ts";
 import {
 	appendResults,
 	begin,
@@ -264,11 +264,14 @@ export function createEngine({
 			appendResults(history, pending, turn.results);
 			const original = turn;
 			let supplied: Context | undefined;
+			let valid = !session.checkHistory;
 			async function refresh() {
 				if (!context) return;
 				supplied = copyContext(
 					await context(structuredClone(original), active),
 				);
+				if (session?.checkHistory)
+					valid = await session.checkHistory(supplied.history);
 				active.throwIfAborted();
 				turn = {
 					...original,
@@ -276,7 +279,7 @@ export function createEngine({
 				};
 			}
 			if (context) await refresh();
-			for (let pass = 0; pass < 2; pass++) {
+			for (let pass = 0; valid && pass < 2; pass++) {
 				const plan = planSummary(
 					history,
 					turn,
@@ -306,6 +309,10 @@ export function createEngine({
 				}
 				if (context) await refresh();
 				if (before !== turn.instructions || !plan.replace(summary)) break;
+			}
+			if (!valid) {
+				yield { kind: "candidate", text: unavailableFile };
+				return;
 			}
 			begin(history, turn, outputTokens);
 			const reply = yield* conversation(

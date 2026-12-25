@@ -2452,6 +2452,68 @@ test("retained selections keep their original runs when two calls share an ID", 
 	assert.equal(await current(), true);
 });
 
+test("editing the file from an earlier conversation turn allows a fresh read after the edit", async (t) => {
+	const f = fixture(t);
+	const session = openSession(f.scope);
+	t.after(() => session.close());
+	const { store, journal } = session;
+	const access = f.open();
+	const dispatcher = createRecoverableDispatcher({ ...access, store, journal });
+	const engine = createEngine({
+		contextTokens: 16384,
+		outputTokens: 512,
+		async context({ tools }, stop) {
+			return {
+				history: await session.requestHistory(
+					{ tools, verifyResult: access.canReplay },
+					stop,
+				),
+			};
+		},
+	});
+	const read = () =>
+		f.request("read_file", { path: name, select: { kind: "range", from: 1 } })
+			.call;
+	const harness = createHarness({
+		engine,
+		store,
+		verifyResult: access.verifyResult,
+		model: fileEvidenceModel(async function* (turn, _, context) {
+			assert.ok(context);
+			session.recordModel(turn.runId, context);
+			if (turn.input === "Check the time.") {
+				if (!turn.results.length) yield { kind: "calls", calls: [read()] };
+				else yield { kind: "candidate", text: "Ready." };
+				return;
+			}
+			if (!turn.results.length) {
+				assert.match(JSON.stringify(context.history), /08:45/);
+				yield {
+					kind: "calls",
+					calls: [f.request("edit_file", { ...change, path: f.file }).call],
+				};
+				return;
+			}
+			assert.equal(turn.results[0].outcome.kind, "effect");
+			assert.doesNotMatch(JSON.stringify(context.history), /08:45/);
+			if (turn.results.length === 1) yield { kind: "calls", calls: [read()] };
+			else {
+				assert.match(JSON.stringify(turn.results[1].outcome), /09:00/);
+				yield { kind: "candidate", text: "Updated to 09:00." };
+			}
+		}, access.verifyResult),
+	});
+	const host = { store, journal, dispatcher, engine, harness };
+	const ask = async (input: string) =>
+		runHost(host, await session.start(input, host));
+	const before = await ask("Check the time.");
+	assert.ok(before.kind === "candidate");
+	const after = await ask("Move it to 09:00.");
+	assert.ok(after.kind === "candidate");
+	assert.equal(after.text, "Updated to 09:00.");
+	assert.equal(f.prompts.length, 1);
+});
+
 test("selected reads retire across a batch, a later approval and a restarted journal", async (t) => {
 	for (const selected of [false, true]) {
 		for (const mode of [

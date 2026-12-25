@@ -712,6 +712,8 @@ Use the count only for questions it answers. A text match can occur in a heading
 
 For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. Return those messages directly as `history` from the engine’s `context` callback. Theseus keeps the checks for replayed selections private. Serializing the messages alone loses those checks. Reopen the session to rebuild them after a restart.
 
+Keep `fileDependencies` when saving a run. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
+
 With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
 
 Theseus rechecks selected reads before answer correction and before saving an answer. An edit to the same file retires the earlier selection. The run keeps both records, including after a restart. Read the file again to answer from its new contents.

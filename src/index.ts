@@ -13,6 +13,8 @@ import {
 	currentReads,
 	historyReads,
 	readHistory,
+	restoredReads,
+	saveReads,
 	supersededReads,
 	unavailableFile,
 } from "./file-evidence.ts";
@@ -64,6 +66,12 @@ export type RunState = Turn &
 		status: "running" | "waiting" | "suspended" | "cancelled" | "answered";
 		pending: ToolCall[];
 		candidate?: string;
+		fileDependencies?: {
+			runId: string;
+			callId: string;
+			digest: string;
+			position: number;
+		}[];
 		deliveries?: DeliveryCheck[];
 		checkpoint?: Json;
 	};
@@ -106,6 +114,7 @@ export interface Compaction {
 export interface EngineSession {
 	candidateAccess?: AbortSignal;
 	candidateEvidence?: ToolResult[];
+	checkHistory?(messages?: ModelMessage[]): Promise<boolean>;
 	checkpoint?: Json;
 	originalTools?: Tool[];
 	save(checkpoint: Json): void;
@@ -262,6 +271,22 @@ function checkState(state: RunState, id: string) {
 		"Invalid stored calls",
 	);
 	for (const result of state.results) checkOutcome(result, id);
+	if (state.fileDependencies !== undefined)
+		requireValid(
+			Array.isArray(state.fileDependencies) &&
+				state.fileDependencies.every(
+					(key) =>
+						key &&
+						identifier(key.runId) &&
+						identifier(key.callId) &&
+						typeof key.digest === "string" &&
+						/^[0-9a-f]{64}$/.test(key.digest) &&
+						Number.isSafeInteger(key.position) &&
+						key.position >= 0 &&
+						key.position < state.results.length + state.pending.length,
+				),
+			"Invalid saved file records",
+		);
 	checkCalls(state.tools, [
 		...state.results.map((r) => r.call),
 		...state.pending,
@@ -692,11 +717,40 @@ export function createHarness({
 			}
 			if (visible) session.originalTools = copy(turn.tools);
 			const retired = supersededReads(state.results);
+			let { dependencies, carried } = restoredReads(
+				state.fileDependencies ?? [],
+				undefined,
+				results,
+				retired,
+			);
+			if (dependencies.length)
+				session.checkHistory = async (messages) => {
+					({ dependencies, carried } = restoredReads(
+						dependencies,
+						messages,
+						results,
+						retired,
+					));
+					const check = currentReads(
+						[],
+						verifyResult,
+						signal,
+						true,
+						undefined,
+						carried,
+					);
+					return !check || check();
+				};
 			let history: ReturnType<typeof historyReads>;
 			const source: Model = (request, step, context) => {
 				const view = afterEdits(currentTurn(request), context, retired);
-				if (context?.purpose === "conversation")
+				if (context?.purpose === "conversation") {
+					if (history?.reads.length) {
+						saveReads(dependencies, results.length, history);
+						carried.push(...history.reads);
+					}
 					history = historyReads(context.history);
+				}
 				return model(view.turn, step, view.context);
 			};
 			for await (const output of engine(
@@ -706,7 +760,20 @@ export function createHarness({
 				session,
 			)) {
 				if (!(await current(state)) || signal.aborted) return;
-				const proposal = copy(output);
+				let proposal = copy(output);
+				if (proposal.kind !== "candidate") {
+					const currentHistory = currentReads(
+						[],
+						verifyResult,
+						signal,
+						true,
+						history,
+						carried,
+					);
+					if (currentHistory && !(await currentHistory()))
+						proposal = { kind: "candidate", text: unavailableFile };
+					if (signal.aborted) return;
+				}
 				if (proposal.kind === "progress") {
 					requireValid(
 						typeof proposal.text === "string",
@@ -748,6 +815,7 @@ export function createHarness({
 						signal,
 						true,
 						history,
+						carried,
 					);
 					if (policy) {
 						const answer = await reconcile(
@@ -771,6 +839,11 @@ export function createHarness({
 				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
 					continue;
 				const [next, update] = finish(state, proposal);
+				if (next.status === "waiting") {
+					saveReads(dependencies, results.length, history);
+					if (dependencies.length) next.fileDependencies = dependencies;
+					else delete next.fileDependencies;
+				}
 				if (deliveries.length) next.deliveries = deliveries;
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;

@@ -7,8 +7,12 @@ import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
-import { rememberRead } from "./file-evidence.ts";
-import { historyState } from "./selection-checkpoint.ts";
+import {
+	rememberHistory,
+	rememberRead,
+	type Replay as Read,
+} from "./file-evidence.ts";
+import { fingerprint, historyState } from "./selection-checkpoint.ts";
 import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -918,62 +922,92 @@ export function openSession(options: SessionOptions = {}) {
 			WHERE session=? AND run=? AND json_extract(state, '$.status')='answered'
 		`);
 		const target = destination(connection);
+		type Dependency = NonNullable<RunState["fileDependencies"]>[number];
+		function load(run: string) {
+			const row = saved.get(id, run);
+			if (!row || typeof row.batches !== "string" || row.destination !== target)
+				return;
+			const turn = decode(row);
+			if (!turn || turn.external) return;
+			const { results, tools, fileDependencies = [] } = turn.state;
+			const batches: ReturnType<typeof savedBatches> = JSON.parse(row.batches);
+			const ids = new Set(batches.flatMap((batch) => batch.ids));
+			const records = new Map<string, Read & { dependencies: Dependency[] }>();
+			for (const [index, result] of results.entries()) {
+				if (!ids.has(result.call.id)) continue;
+				const tool = definitions.get(result.call.name);
+				if (
+					!tool ||
+					!isDeepStrictEqual(
+						tool,
+						tools.find((t) => t.name === tool.name),
+					)
+				)
+					continue;
+				records.set(result.call.id, {
+					result,
+					allowed: (record) => verifyResult(record, structuredClone(tool)),
+					dependencies: fileDependencies.filter((key) => key.position <= index),
+				});
+			}
+			return { state: turn.state, records, batches };
+		}
+		const cache = new Map<string, ReturnType<typeof load>>();
+		function lookup(run: string) {
+			if (!cache.has(run)) cache.set(run, load(run));
+			return cache.get(run);
+		}
+		function resolve(key: Dependency) {
+			const record = lookup(key.runId)?.records.get(key.callId);
+			if (record && fingerprint(record.result) === key.digest) return record;
+		}
+		const verified = new Map<Read, boolean>();
+		async function allowed(read: Read) {
+			if (!verified.has(read)) {
+				verified.set(
+					read,
+					(await read.allowed(structuredClone(read.result))) === true,
+				);
+				signal.throwIfAborted();
+			}
+			return verified.get(read);
+		}
+		rememberHistory(messages, resolve);
 		for (const [i, message] of plain.entries()) {
 			const run = sources.get(message);
-			const row = run && saved.get(id, run);
-			const turn = row && decode(row);
+			const turn = run && lookup(run);
 			if (
-				row &&
 				turn &&
-				!turn.external &&
 				plain[i - 1]?.role === "user" &&
 				turn.state.input === plain[i - 1].content &&
-				turn.state.candidate === message.content &&
-				typeof row.batches === "string" &&
-				row.destination === target
+				turn.state.candidate === message.content
 			) {
-				const { results, tools } = turn.state;
-				const batches: ReturnType<typeof savedBatches> = JSON.parse(
-					row.batches,
-				);
-				const stored = new Map(
-					results.map((result) => [result.call.id, result]),
-				);
-				for (const { ids, text } of batches) {
-					const visible: ToolResult[] = [];
+				for (const { ids, text } of turn.batches) {
+					const visible: (Read & { sources: Read[] })[] = [];
 					for (const id of ids) {
-						const result = stored.get(id);
-						if (!result) continue;
-						const tool = definitions.get(result.call.name);
-						if (
-							!tool ||
-							!isDeepStrictEqual(
-								tool,
-								tools.find((t) => t.name === tool.name),
-							)
-						)
-							continue;
-						if (
-							(await verifyResult(
-								structuredClone(result),
-								structuredClone(tool),
-							)) === true
-						)
-							visible.push(result);
-						signal.throwIfAborted();
+						const record = turn.records.get(id);
+						if (!record || !(await allowed(record))) continue;
+						const sources: Read[] = [];
+						for (const key of record.dependencies) {
+							const read = resolve(key);
+							if (!read || !(await allowed(read))) break;
+							sources.push(read);
+						}
+						if (sources.length === record.dependencies.length)
+							visible.push({ ...record, sources });
 					}
 					if (!visible.length) continue;
 					const batch = replayBatch(
-						visible,
+						visible.map(({ result }) => result),
 						visible.length === ids.length ? text : "",
 					);
-					for (const [index, result] of visible.entries()) {
-						const tool = definitions.get(result.call.name);
-						if (tool)
-							rememberRead(batch[index + 1], result, (record) =>
-								verifyResult(record, structuredClone(tool)),
-							);
-					}
+					for (const [index, record] of visible.entries())
+						rememberRead(
+							batch[index + 1],
+							record.result,
+							record.allowed,
+							record.sources,
+						);
 					messages.push(...batch);
 				}
 			}

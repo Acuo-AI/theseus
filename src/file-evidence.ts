@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fingerprint } from "./selection-checkpoint.ts";
 import {
 	digest,
 	errors,
@@ -12,6 +13,7 @@ import type {
 	Model,
 	ModelContext,
 	ModelMessage,
+	RunState,
 	ToolCall,
 	ToolResult,
 	Turn,
@@ -224,17 +226,86 @@ function fileValue({ call, outcome }: ToolResult, includeOrdinary: boolean) {
 	);
 }
 
-type Replay = { result: ToolResult; allowed: Adapters["verifyResult"] };
-const replay = new WeakMap<ModelMessage, Replay>();
+type Dependency = NonNullable<RunState["fileDependencies"]>[number];
+export type Replay = { result: ToolResult; allowed: Adapters["verifyResult"] };
+type Resolve = (key: Dependency) => Replay | undefined;
+const sources = new WeakMap<ModelMessage[], Resolve>();
+const replay = new WeakMap<ModelMessage, Replay[]>();
 const views = new WeakMap<ModelMessage[], { reads: Replay[] }>();
+
+export function rememberHistory(messages: ModelMessage[], resolve: Resolve) {
+	sources.set(messages, resolve);
+}
+
+export function restoredReads(
+	saved: Dependency[],
+	messages: ModelMessage[] | undefined,
+	results: ToolResult[],
+	retired: ReadonlySet<ToolResult>,
+) {
+	const resolve = messages && sources.get(messages);
+	const dependencies: Dependency[] = [];
+	const carried: (Replay | undefined)[] = [];
+	for (const key of saved) {
+		const read = resolve?.(key);
+		if (read) {
+			const later = results.slice(key.position);
+			const { call, outcome } = read.result;
+			const value = outcome.kind === "value" ? outcome.value : null;
+			const path =
+				fields(value) && fields(value.source)
+					? value.source.path
+					: call.arguments.path;
+			const replaced = later.some(
+				({ call, outcome }) =>
+					call.name === "edit_file" &&
+					outcome.kind === "effect" &&
+					typeof path === "string" &&
+					outcome.receipt.path === path,
+			);
+			if (
+				replaced &&
+				!later.some(
+					(entry) => entry.outcome.kind === "value" && !retired.has(entry),
+				)
+			)
+				continue;
+		}
+		dependencies.push(key);
+		carried.push(read);
+	}
+	return { dependencies, carried };
+}
+
+export function saveReads(
+	dependencies: Dependency[],
+	position: number,
+	history?: ReturnType<typeof historyReads>,
+) {
+	const known = new Set(dependencies.map((key) => key.digest));
+	for (const { result } of history?.reads ?? []) {
+		const digest = fingerprint(result);
+		if (known.has(digest)) continue;
+		known.add(digest);
+		dependencies.push({
+			runId: result.runId,
+			callId: result.call.id,
+			digest,
+			position,
+		});
+	}
+}
 
 export function rememberRead(
 	message: ModelMessage,
 	result: ToolResult,
 	allowed: Adapters["verifyResult"],
+	dependencies: Replay[] = [],
 ) {
+	const reads = [...dependencies];
 	if (fileValue(result, true))
-		replay.set(message, { result: structuredClone(result), allowed });
+		reads.push({ result: structuredClone(result), allowed });
+	if (reads.length) replay.set(message, reads);
 }
 
 export function copyContext<T extends { history?: ModelMessage[] } | undefined>(
@@ -242,6 +313,8 @@ export function copyContext<T extends { history?: ModelMessage[] } | undefined>(
 ): T {
 	const copy = structuredClone(context);
 	if (context?.history && copy?.history) {
+		const resolve = sources.get(context.history);
+		if (resolve) rememberHistory(copy.history, resolve);
 		for (const [index, message] of context.history.entries()) {
 			const saved = replay.get(message);
 			if (saved) replay.set(copy.history[index], saved);
@@ -251,7 +324,7 @@ export function copyContext<T extends { history?: ModelMessage[] } | undefined>(
 }
 
 function replayed(messages: ModelMessage[]) {
-	return messages.flatMap((message) => replay.get(message) ?? []);
+	return [...new Set(messages.flatMap((message) => replay.get(message) ?? []))];
 }
 
 export function historyReads(messages?: ModelMessage[]) {
@@ -278,16 +351,19 @@ export function currentReads(
 	signal: AbortSignal,
 	includeOrdinary = false,
 	history?: ReturnType<typeof historyReads>,
+	carried: (Replay | undefined)[] = [],
 ) {
 	const reads = results.filter((result) => fileValue(result, includeOrdinary));
-	if (!reads.length && !history?.reads.length) return;
+	if (!reads.length && !history?.reads.length && !carried.length) return;
 	return async () => {
 		try {
 			for (const read of reads) {
 				signal.throwIfAborted();
 				if ((await verify(structuredClone(read))) !== true) return false;
 			}
-			for (const { result, allowed } of history?.reads ?? []) {
+			for (const read of new Set([...carried, ...(history?.reads ?? [])])) {
+				if (!read) return false;
+				const { result, allowed } = read;
 				signal.throwIfAborted();
 				if (
 					(await allowed(structuredClone(result))) !== true ||
