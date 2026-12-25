@@ -12,16 +12,21 @@ If you change a request while it’s running, the report keeps both the interrup
 
 Automatic summaries appear with the request that needed them. Summaries you start with `/compact` count toward `/usage` and leave `/inspect` on the last request.
 
+An optional title, presentation summary or other maintenance stays with the request that started it. The report distinguishes work for that reply from a separate request. Stop and corrections cancel work for the affected reply. Separate work keeps its own cancellation signal. Reopening the conversation won’t run either job again.
+
 A tool proposal explains what the model asked for. Permission can still be denied or withdrawn. An attempt starts when the dispatcher invokes the handler. A read needs a verified value. A verified write needs a matching receipt. A successful local command counts as a completed command. It counts as a write only when the host verifies a change. A user’s confirmation stays separate.
 
 For example, the notebook can contain two lines after the second reply is lost. The report shows two attempts and one verified write. Recovering the second receipt brings the verified count to two while the attempts stay at two. Check the line and repeated write counts against the notebook itself.
 
 ## Where the time went
 
-Time starts when the driver begins the request and includes any automatic summary work. Total time ends when the driver receives the final answer or work stops. Resuming adds the next measured interval and excludes the gap between sessions.
+Time starts when the driver begins the request and includes any automatic summary needed for the model. Total time ends at stable delivery or when work stops. Resuming adds the next measured interval and excludes the gap between sessions.
 
 * **Last tool reply** measures time from the start until the last response arrives, before verification.
 * **Results accepted** includes the checks and save that let the conversation continue.
+* **First useful answer** marks the first supported candidate handed to the caller. Progress, an unsupported draft and a superseded reply don’t count.
+* **Stable answer** includes the required delivery checks. A request waiting for permission or proof has no stable answer time.
+* **Maintenance finished** marks the end of the last optional operation, measured from the same start. It can precede or follow delivery. If the process exits before a completion is saved, that operation has no recorded end time.
 * **After the last reply** runs from that reply to the end. This includes verification and any further model work.
 * **Model wait** counts time waiting for the adapter, excluding pauses while the caller handles streamed output. **Tool wait** measures handler execution. **Verification** measures the host’s result checks. **Host time** covers the remaining work, including permission prompts, storage and pauses in consumption.
 
@@ -30,6 +35,8 @@ A direct answer has no tool reply time. With an older conversation or an interru
 ## Read the totals
 
 Theseus uses the reported token total, or adds input and output when both are available. Cached and reasoning tokens are shown separately and aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
+
+The report includes optional model calls in the totals and lists their usage with each operation. Their waits stay out of the answer’s model wait. The host can call `reportUsage` with a cumulative usage report for an external model request. Sending the report again updates the same charge. A price reported later preserves the token counts. Calls through the measured connection already include their own usage. A late report updates its original request even if you’ve since opened a different conversation. It won’t change which request `inspect --last` shows.
 
 Each partial figure shows how many requests supplied it. Older conversations can also have gaps. A reported zero counts. A missing price stays unknown. Cost uses the amount supplied by the connection, without applying a price list or converting currencies. Treat a provider’s estimate as an estimate. Check the provider’s bill for the final charge.
 

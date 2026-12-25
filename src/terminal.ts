@@ -224,6 +224,7 @@ export class Terminal {
 	private pending = false;
 	private replaceable = false;
 	private active?: AbortController;
+	private readonly finishing = new Map<string, AbortController>();
 	demo = false;
 	private setup?: "project" | "model";
 	private form?: ModelForm & { editor: Editor };
@@ -751,13 +752,14 @@ export class Terminal {
 	private async send(input?: string, queued?: QueuedRequest, change?: string) {
 		const session = this.session;
 		if (!session) return;
-		const controller = new AbortController();
-		this.active = controller;
-		const { signal } = controller;
+		let controller = new AbortController();
 		const attachments = queued ? [] : this.attachments;
 		if (!queued) this.attachments = [];
 		try {
-			do {
+			for (;;) {
+				this.active = controller;
+				const { signal } = controller;
+				const pendingMaintenance: Promise<unknown>[] = [];
 				this.notice = "";
 				this.scroll = 0;
 				if (this.pending) this.restore(session, true);
@@ -773,6 +775,7 @@ export class Terminal {
 					: attachmentContext(attachments, undefined, signal);
 				const operation = foreground({
 					options: this.options,
+					pendingMaintenance,
 					context: change ? undefined : context,
 					attachments: change || queued ? undefined : attachments,
 					finished: (evidence) => {
@@ -818,6 +821,7 @@ export class Terminal {
 				const result = operation.run(input, queued);
 				if (change) operation.correct(change, context, attachments);
 				const response = await result;
+				this.trackMaintenance(session.id, controller, pendingMaintenance);
 				if (
 					response.outcome === "unresolved" &&
 					response.completed?.kind === "pending"
@@ -845,8 +849,10 @@ export class Terminal {
 				queued = this.waiting[0];
 				input = queued.input;
 				change = undefined;
-			} while (!signal.aborted);
+				controller = new AbortController();
+			}
 		} catch (error) {
+			const { signal } = controller;
 			if (error instanceof FileError && input && !queued)
 				this.editor.insert(input, true);
 			if (
@@ -881,6 +887,20 @@ export class Terminal {
 			this.draw();
 		}
 		return this.resumeInput();
+	}
+
+	private trackMaintenance(
+		session: string,
+		controller: AbortController,
+		work: Promise<unknown>[],
+	) {
+		this.finishing.delete(session);
+		if (!work.length) return;
+		this.finishing.set(session, controller);
+		void Promise.allSettled(work).then(() => {
+			if (this.finishing.get(session) === controller)
+				this.finishing.delete(session);
+		});
 	}
 
 	private enqueue(input: string) {
@@ -1130,6 +1150,8 @@ export class Terminal {
 				if (action)
 					return this.invoke((signal) => action.run(this, "", signal));
 				if (key === "Ctrl+C") {
+					if (this.session && !this.editor.text && !this.attachments.length)
+						this.finishing.get(this.session.id)?.abort();
 					this.editor.take();
 					this.attachments = [];
 					this.pastedPath = undefined;
@@ -1144,6 +1166,7 @@ export class Terminal {
 		this.closed = true;
 		this.endPicker();
 		this.active?.abort();
+		for (const controller of this.finishing.values()) controller.abort();
 		this.screen.close();
 		this.session?.close();
 		this.options.selection?.discard?.();

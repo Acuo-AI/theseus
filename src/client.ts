@@ -241,6 +241,7 @@ export async function clientHost(
 		const visible = () => new Set(handlers().map(({ tool }) => tool.name));
 		return {
 			store: host.store,
+			maintenance: host.maintenance,
 			assignment: host.assignment?.bind(host),
 			journal: host.journal,
 			engine: host.engine,
@@ -393,6 +394,7 @@ function observedHost(host: Host, evidence: Evidence): Host {
 	let tools: Evidence["tools"];
 	return {
 		harness,
+		maintenance: host.maintenance,
 		dispatcher: {
 			discover() {
 				tools ??= immutable(structuredClone(dispatcher.discover()));
@@ -508,6 +510,8 @@ export async function perform({
 	approve,
 	signal,
 	onEvent,
+	onMaintenance,
+	pendingMaintenance,
 	onDispatch,
 	onUsage,
 	onOutput,
@@ -517,6 +521,7 @@ export async function perform({
 	CommandClient & {
 		options: ClientOptions;
 		session: Conversation;
+		pendingMaintenance?: Promise<unknown>[];
 		onUsage?: (usage: Usage) => void;
 		onCompaction?: (message: string) => void;
 		input?: string;
@@ -728,6 +733,8 @@ export async function perform({
 		const result = await recordRun(report, observed, request, {
 			evidence,
 			signal,
+			onMaintenance,
+			pendingMaintenance,
 			onDispatch,
 			async onEvent(event) {
 				if (event.kind === "candidate") event.text = checked(event.text);

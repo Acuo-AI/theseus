@@ -19,7 +19,15 @@ import {
 	reportUsage,
 } from "../src/inspection.ts";
 import { describeRun, describeUsage } from "../src/inspection-view.ts";
-import type { Host, HostRequest } from "../src/host.ts";
+import {
+	runHost,
+	type Host,
+	type HostRequest,
+	type MaintenanceReport,
+} from "../src/host.ts";
+import { createHarness } from "../src/index.ts";
+import { createDispatcher } from "../src/tools.ts";
+import type { RunState } from "../src/index.ts";
 import type { Event, ToolResult, Turn } from "../src/index.ts";
 
 const privateWord = "private-service-message";
@@ -291,4 +299,373 @@ test("the first measured request in an older conversation does not imply complet
 	const total = describeUsage(measurements(scope));
 	assert.match(total, /8 tokens .*partial/);
 	assert.match(total, /Cost 0\.07 .*partial/);
+});
+
+test("permission, evidence and delivery hold the answer while later work keeps its own clock and bill", async (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const scope = { ...directory(t), session: "current" };
+	const gate = () => ({
+		started: Promise.withResolvers<void>(),
+		permit: Promise.withResolvers<void>(),
+		async wait() {
+			this.started.resolve();
+			await this.permit.promise;
+		},
+	});
+	const permission = gate();
+	const verify = gate();
+	const deliver = gate();
+	const title = gate();
+	const summary = gate();
+	const reports: MaintenanceReport[] = [];
+	const completed = Promise.withResolvers<void>();
+	const ledger: number[] = [];
+	let saved: RunState | undefined;
+	const store = {
+		load: () => saved,
+		commit(next: RunState) {
+			saved = next;
+			return true;
+		},
+	};
+	const tool = {
+		tool: {
+			name: call.name,
+			description: "Save this line.",
+			schema: { type: "object" },
+		},
+		async authorize(_request: unknown, access: AbortSignal) {
+			await permission.wait();
+			return access;
+		},
+		execute() {
+			now += 11;
+			ledger.push(now);
+			return result;
+		},
+	};
+	const adapter = measuredModel(async function* () {
+		reportUsage({ totalTokens: 7 });
+		yield { kind: "candidate", text: privateWord };
+	});
+	const owner: Host = {
+		harness: createHarness({
+			store,
+			async *model({ results }) {
+				now += 7;
+				reportUsage({ totalTokens: 10, cost: 0.05 });
+				yield { kind: "progress", text: privateWord };
+				if (!results.length) yield { kind: "calls", calls: [call] };
+				else yield { kind: "candidate", text: "Saved." };
+			},
+			async verifyResult(receipt) {
+				assert.deepEqual(receipt, result);
+				await verify.wait();
+				now += 2;
+				return true;
+			},
+		}),
+		dispatcher: createDispatcher({ store, handlers: () => [tool] }),
+		maintenance: [
+			{
+				after: "start",
+				owner: "reply",
+				purpose: "title",
+				authorize: (_, signal) => signal,
+				async run(_, { reportUsage }) {
+					await title.wait();
+					now += 40;
+					ledger.push(now);
+					reportUsage({ totalTokens: 4 });
+					reportUsage({ cost: 0.02 });
+					reportUsage({ cost: 0.02 });
+					throw new Error(privateWord);
+				},
+			},
+			{
+				after: "answer",
+				owner: "independent",
+				signal,
+				purpose: "summary",
+				authorize: (_, signal) => signal,
+				async run(request, { signal, reportUsage }) {
+					await summary.wait();
+					if (request.kind === "candidate") request.text = privateWord;
+					now += 20;
+					ledger.push(now);
+					for await (const reply of adapter(turn, signal)) {
+						assert.equal(reply.kind, "candidate");
+					}
+					reportUsage({ cost: 0.03 });
+				},
+			},
+		],
+	};
+	let answered = false;
+	const response = recordRun(scope, owner, start, {
+		async onEvent(event) {
+			if (event.kind !== "candidate") return;
+			ledger.push(now);
+			await deliver.wait();
+			now += 17;
+			ledger.push(now);
+		},
+		onMaintenance(report) {
+			reports.push(report);
+			if (reports.length === 2) completed.resolve();
+			throw new Error(privateWord);
+		},
+	}).then((result) => {
+		answered = true;
+		return result;
+	});
+	await Promise.all([permission.started.promise, title.started.promise]);
+	assert.equal(ledger.length, 0);
+	for (const check of [permission, verify, deliver]) {
+		await check.started.promise;
+		assert.equal(answered, false);
+		assert.equal(lastRequest(scope)?.stableAnswer, undefined);
+		check.permit.resolve();
+	}
+	const reply = await response;
+	assert.equal(reply.kind, "candidate");
+	assert.equal(reply.text, "Saved.");
+	await summary.started.promise;
+	const first = lastRequest(scope);
+	assert.equal(first?.reply, 18);
+	assert.equal(first?.accepted, 20);
+	assert.equal(first?.firstAnswer, 27);
+	assert.equal(first?.stableAnswer, 44);
+	assert.equal(first?.elapsed, 44);
+	assert.equal(first?.maintenance?.length, 2);
+	assert.deepEqual(ledger, [18, 27, 44]);
+	assert.match(describeUsage(measurements(scope)), /20 tokens/);
+	assert.doesNotMatch(describeRun(first), /Maintenance finished/);
+	const next = host(async function* () {
+		yield { ...answer, runId: "next" };
+	});
+	await recordRun(scope, next, { ...start, runId: "next" });
+	const recent = lastRequest(scope);
+	title.permit.resolve();
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	summary.permit.resolve();
+	await completed.promise;
+	assert.deepEqual(ledger, [18, 27, 44, 84, 104]);
+	assert.equal(reply.text, "Saved.");
+	assert.deepEqual(
+		reports.map(({ result, elapsed, usage }) => [
+			result,
+			elapsed,
+			usage.length,
+		]),
+		[
+			["failed", 84, 1],
+			["completed", 104, 1],
+		],
+	);
+	const records = measurements(scope);
+	assert.equal(records.length, 2);
+	assert.deepEqual(lastRequest(scope), recent);
+	assert.equal(records[0].elapsed, 44);
+	assert.equal(records[0].outcome, "answered");
+	assert.match(describeRun(records[0]), /Maintenance finished 104 ms/);
+	assert.match(describeRun(records[0]), /Model wait 14 ms/);
+	const usage = describeUsage(records);
+	assert.match(usage, /4 model requests/);
+	assert.match(usage, /31 tokens/);
+	assert.match(usage, /Cost 0\.15/);
+	assert.doesNotMatch(JSON.stringify(records), /private-service-message/);
+});
+
+test("a missing confirmation or rejected delivery never starts work for an answer", async (t) => {
+	const scope = { ...directory(t), session: "noanswer" };
+	const owner = host(async function* ({ runId }) {
+		yield { ...answer, runId };
+	});
+	let starts = 0;
+	owner.maintenance = [
+		{
+			owner: "reply",
+			purpose: "summary",
+			after: "answer",
+			authorize: (_, signal) => signal,
+			run() {
+				starts++;
+			},
+		},
+	];
+	await recordRun(scope, owner, start, {
+		evidence: { expected: [call], results: [] },
+	});
+	assert.equal(lastRequest(scope)?.outcome, "unresolved");
+	assert.equal(lastRequest(scope)?.firstAnswer, undefined);
+	await assert.rejects(
+		recordRun(
+			scope,
+			owner,
+			{ ...start, runId: "other" },
+			{
+				onEvent() {
+					throw new Error("delivery failed");
+				},
+			},
+		),
+		/delivery failed/,
+	);
+	assert.equal(lastRequest(scope)?.stableAnswer, undefined);
+	owner.expectedEffects = () => [call];
+	await runHost(owner, start);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(starts, 0);
+});
+
+test("obsolete candidates and progress cannot deliver or start an old summary", async () => {
+	const owner = host(async function* () {
+		yield { ...position, kind: "started", revision: 3 };
+		yield { ...answer, revision: 4, runId: "old" };
+		yield { ...position, revision: 2, kind: "progress", text: privateWord };
+		yield { ...answer, revision: 2 };
+		yield { ...answer, revision: 4, text: "Current" };
+	});
+	const delivered: string[] = [];
+	const summaries: string[] = [];
+	owner.maintenance = [
+		{
+			owner: "reply",
+			after: "answer",
+			purpose: "summary",
+			authorize: (_, signal) => signal,
+			run(request) {
+				if (request.kind === "candidate") summaries.push(request.text);
+			},
+		},
+	];
+	const result = await runHost(owner, start, {
+		onEvent(event) {
+			if (event.kind === "candidate" || event.kind === "progress")
+				delivered.push(event.text);
+		},
+	});
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(result.kind, "candidate");
+	assert.equal(result.text, "Current");
+	assert.deepEqual(delivered, ["Current"]);
+	assert.deepEqual(summaries, ["Current"]);
+});
+
+test("Stop affects only the reply and an expired grant cannot start the next operation", async () => {
+	const stop = new AbortController();
+	const separate = new AbortController();
+	const revoke = new AbortController();
+	const wait = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	const finished = Promise.withResolvers<void>();
+	const owner = host(async function* () {
+		yield answer;
+	});
+	const signals: AbortSignal[] = [];
+	const reports: MaintenanceReport[] = [];
+	const work = async (_: unknown, { signal }: { signal: AbortSignal }) => {
+		signals.push(signal);
+		if (signals.length === 2) started.resolve();
+		await wait.promise;
+	};
+	owner.maintenance = [
+		{
+			after: "answer",
+			owner: "reply",
+			purpose: "title",
+			authorize: (_, signal) => signal,
+			run: work,
+		},
+		{
+			after: "answer",
+			owner: "independent",
+			signal: separate.signal,
+			purpose: "maintenance",
+			authorize: (_, signal) => signal,
+			run: work,
+		},
+		{
+			after: "answer",
+			owner: "independent",
+			signal,
+			purpose: "summary",
+			async authorize() {
+				await wait.promise;
+				return revoke.signal;
+			},
+			run: work,
+		},
+	];
+	const reply = await runHost(owner, start, {
+		signal: stop.signal,
+		onMaintenance(report) {
+			reports.push(report);
+			if (reports.length === 3) finished.resolve();
+		},
+	});
+	assert.equal(reply.kind, "candidate");
+	await started.promise;
+	stop.abort();
+	assert.deepEqual(
+		signals.map((access) => access.aborted),
+		[true, false],
+	);
+	separate.abort();
+	revoke.abort();
+	wait.resolve();
+	await finished.promise;
+	assert.deepEqual(
+		signals.map((access) => access.aborted),
+		[true, true],
+	);
+	assert.deepEqual(reports.map(({ result }) => result).sort(), [
+		"cancelled",
+		"cancelled",
+		"denied",
+	]);
+	assert.equal(reply.text, privateWord);
+});
+
+test("a delayed provider receipt updates the closed request once and keeps the newer answer current", async (t) => {
+	const scope = { ...directory(t), session: "late" };
+	const receipt = Promise.withResolvers<void>();
+	const reported = Promise.withResolvers<void>();
+	const model = measuredModel(async function* () {
+		reportUsage({ totalTokens: 6 });
+		receipt.promise.then(() => {
+			reportUsage({ cost: 0.07 });
+			reportUsage({ cost: 0.07 });
+			reported.resolve();
+		});
+		yield { kind: "candidate", text: privateWord };
+	});
+	await recordRun(
+		scope,
+		host(async function* () {
+			for await (const reply of model(turn, signal))
+				yield { ...position, ...reply };
+		}),
+		start,
+	);
+	const first = lastRequest(scope);
+	assert.deepEqual(first?.requests[0].usage, { totalTokens: 6 });
+	await recordRun(
+		scope,
+		host(async function* () {
+			yield { ...answer, runId: "new" };
+		}),
+		{ ...start, runId: "new" },
+	);
+	const second = lastRequest(scope);
+	receipt.resolve();
+	await reported.promise;
+	const records = measurements(scope);
+	assert.deepEqual(lastRequest(scope), second);
+	assert.equal(records[0].stableAnswer, first?.stableAnswer);
+	assert.equal(records[0].outcome, "answered");
+	assert.equal(records[0].requests.length, 1);
+	assert.match(describeUsage(records), /6 tokens\nCost 0\.07/);
 });

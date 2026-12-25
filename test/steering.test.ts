@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assignmentFactory } from "../src/assignment-host.ts";
 import type { AssignmentOptions } from "../src/assignments.js";
 import { createHarness, type ToolResult } from "../src/index.ts";
+import type { Maintenance } from "../src/host.ts";
 import { openSession } from "../src/sessions.ts";
 import { steer } from "../src/steering.ts";
 import {
@@ -78,10 +79,12 @@ function setup(t: TestContext) {
 	function run(
 		model: AssignmentOptions["model"],
 		applies?: AssignmentOptions["applies"],
+		maintenance?: readonly Maintenance[],
 	) {
 		const { journal, store, requests } = session;
 		const recovery = { journal, read: did, handlers: () => [handler] };
 		const host = {
+			maintenance,
 			harness: createHarness({
 				store,
 				model: async function* () {},
@@ -126,6 +129,86 @@ function setup(t: TestContext) {
 		},
 	};
 }
+
+test("correcting a request replaces its title work without restarting a separate assignment", async (t) => {
+	const env = setup(t);
+	const original = Promise.withResolvers<AbortSignal>();
+	const independent = Promise.withResolvers<AbortSignal>();
+	const release = Promise.withResolvers<void>();
+	const stop = new AbortController();
+	const labels: string[] = [];
+	const answers: string[] = [];
+	let separate = 0;
+	const active = env.run(
+		async function* ({ input }) {
+			if (!input.includes(change)) {
+				await release.promise;
+				yield { kind: "progress", text: obsolete };
+				yield { kind: "candidate", text: obsolete };
+				return;
+			}
+			yield { kind: "candidate", text: corrected };
+		},
+		undefined,
+		[
+			{
+				after: "start",
+				owner: "reply",
+				purpose: "title",
+				async authorize(request, signal) {
+					if (request.kind === "start" && request.input === guide) {
+						original.resolve(signal);
+						await release.promise;
+					}
+					return signal;
+				},
+				run(request) {
+					if (request.kind === "start") labels.push(request.input);
+				},
+			},
+			{
+				after: "start",
+				owner: "independent",
+				signal: stop.signal,
+				purpose: "maintenance",
+				authorize: (_, signal) => signal,
+				async run(_, { signal }) {
+					separate++;
+					independent.resolve(signal);
+					await release.promise;
+				},
+			},
+			{
+				after: "answer",
+				owner: "reply",
+				purpose: "summary",
+				authorize: (_, signal) => signal,
+				run(request) {
+					if (request.kind === "candidate") answers.push(request.text);
+					throw new Error("Optional summary failed");
+				},
+			},
+		],
+	);
+	const result = active.start(guide);
+	const [before, other] = await Promise.all([
+		original.promise,
+		independent.promise,
+	]);
+	assert.equal(active.correct(change), true);
+	assert.equal(before.aborted, true);
+	assert.equal(other.aborted, false);
+	assert.equal((await result).answer, corrected);
+	release.resolve();
+	await setImmediate();
+	assert.deepEqual(labels, [[guide, change].join("\n")]);
+	assert.deepEqual(answers, [corrected]);
+	assert.equal(separate, 1);
+	assert.equal(other.aborted, false);
+	assert.deepEqual(env.progress, []);
+	env.reopen();
+	assert.deepEqual(env.history(), [labels[0], corrected]);
+});
 
 for (const order of ["old first", "old last"]) {
 	test(`only the corrected guide finishes with verified facts, ${order}`, async (t) => {

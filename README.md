@@ -559,6 +559,33 @@ Export `createHost({ approve })` and return `{ harness, dispatcher, close }`, di
 
 To support corrections, return `assignment: assignmentFactory({ model, verifyResult, recovery, applies })` alongside the harness and dispatcher. Import `assignmentFactory` from `@acuo/theseus/host`. Use the same engine, result verifier, journal and handlers as the host. Supply `store` if the host keeps a separate copy of each run. The session owns the assignment and queue. `applies(request, input)` decides which earlier results still matter. An applicable, verified change keeps its original receipt even if the model requests the same operation again. The terminal can also queue requests for hosts that only expose a harness and dispatcher.
 
+### Keep optional work separate
+
+Keep permission, evidence checks, summaries needed to fit the next model request and confirmation of delivery in the request. The driver waits for `onEvent` and `close`. Use `close` to release the host's resources. A title or presentation summary can use the optional `maintenance` list instead. The terminal, script and app can all use the same list.
+
+```js
+host.maintenance = [{
+  after: "answer",
+  owner: "reply",
+  purpose: "summary",
+  authorize: (request, signal) => accessFor(request.runId, signal),
+  async run(request, { signal, reportUsage }) {
+    const result = await summarizeForDisplay(request.text, signal);
+    reportUsage(result.usage);
+    signal.throwIfAborted();
+    await saveForDisplay(request.runId, result.text, signal);
+  }
+}];
+```
+
+Supply your own access check, summary and save functions. Return a live `AbortSignal` from `authorize` to allow the operation. Return `false` or `undefined` to skip it. Revoke the grant when access changes. Each operation gets a copy of the request with `after: "start"` or the delivered candidate with `after: "answer"`. Its return value can’t replace the answer or send progress. Use `purpose: "title"`, `"summary"` or `"maintenance"` to identify its charges.
+
+Stop cancels work owned by the reply. In the terminal, Ctrl+C at an empty prompt also stops work still running for the last reply. A correction cancels the old reply's work before the replacement starts. For work requested separately, use `owner: "independent"` and supply its own `signal`. A correction won’t start that work twice. A separately queued request keeps its own place in the conversation.
+
+Optional work can outlive `close()` and the conversation. Give it its own resources. The script writes the result as soon as it’s ready. Open connections or timers can keep the process alive afterward. If work needs to survive the process itself, keep it with a durable host. Theseus keeps the saved answer and [recorded usage](docs/inspection.md) when you reopen the conversation. It won’t replay unfinished maintenance on its own.
+
+Pass `onMaintenance(report)` to `runHost` to receive the outcome, time from the start of the request and reported usage for each operation. The driver doesn’t wait for this callback. A failed title, summary or reporting callback leaves the delivered answer intact.
+
 ### Dispatch a tool
 
 Import `createDispatcher` from `@acuo/theseus/tools`. Give it the same store as the harness and a function that returns the currently available handlers. Pass `dispatcher.discover()` to the start command as `tools`. The model sees only the name, description and JSON Schema. Use schemas from a trusted source. The default is draft 7. Use `$schema` to select 2019-09 or 2020-12.

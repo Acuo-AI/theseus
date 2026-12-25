@@ -33,6 +33,10 @@ The [pipeline test](test/pipeline.mjs) starts the installed command with separat
 
 Run `mise run test`. The [timing tests](test/inspection.test.ts) vary each wait separately. Compare the [installed CLI](test/inspection.mjs) with the [host ledger](test/inspection-host.mjs) and the actual notebook. Check that the two inspection paths agree, the conversation counts summaries and failed attempts once, and private inputs and receipts stay out of both the saved measurements and their display.
 
+The [delivery exercise](test/delivery.mjs) holds a title and presentation summary open while an app, script and terminal check the same order. Reopen the script’s conversation in another process before releasing the work. The title fails after reporting usage twice. Check for one answer, one read and eleven additional tokens across both operations. Compare the latest request with the conversation total after the original client closes.
+
+To compare with a retained install, copy `delivery.mjs`, `terminal-client.mjs` and `orders.mjs` into a disposable copy of that consumer. Run `node delivery.mjs --previous` there and `node delivery.mjs` in the current installed preview. The earlier host waits for the same callbacks in `close`. This checks delivery order with controlled waits. The [storage tests](test/inspection-store.test.ts) also hold permission, verification and acknowledgement separately and check the recorded times against a simulated clock.
+
 ### Notebook recovery
 
 Run `mise run test`. The [notebook tests](test/notebook.test.ts) reopen the service and the journal independently. The [installed exercise](test/notebook.mjs) uses the runtime-only install and a fresh home for each case. Compare line contents, attempts, receipts and lookups after each interruption. Check that a saved confirmation stays separate from a service receipt after the model connection drops. The loopback servers for both routes should see ordered tool outcomes without any receipt details or notebook history.

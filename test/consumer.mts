@@ -26,6 +26,8 @@ import {
 	runHost,
 	type Host,
 	type HostOptions,
+	type Maintenance,
+	type MaintenanceReport,
 	type ManagedTool,
 } from "@acuo/theseus/host";
 import {
@@ -203,4 +205,26 @@ export async function reopen(project: string) {
 	} finally {
 		session.close();
 	}
+}
+
+export async function withTitle(host: Host, reports: MaintenanceReport[]) {
+	const title: Maintenance = {
+		owner: "reply",
+		after: "start",
+		purpose: "title",
+		authorize: (_, signal) => signal,
+		run(_, { signal, reportUsage }) {
+			signal.throwIfAborted();
+			reportUsage({ totalTokens: 4 });
+		},
+	};
+	return runHost(
+		{ ...host, maintenance: [title] },
+		{ kind: "start", runId: "title", input: "Read the order." },
+		{
+			onMaintenance(report) {
+				reports.push(report);
+			},
+		},
+	);
 }

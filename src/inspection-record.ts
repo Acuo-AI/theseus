@@ -22,6 +22,15 @@ const request = z.object({
 	usage: usage.optional(),
 });
 
+export const maintenanceRecord = z.object({
+	owner: z.enum(["reply", "independent"]),
+	purpose: z.enum(["title", "summary", "maintenance"]),
+	result: z.enum(["completed", "failed", "cancelled", "denied"]).optional(),
+	end: ms.optional(),
+	requests: z.array(request),
+	usage: usage.optional(),
+});
+
 const operation = z.object({
 	permission: z.enum(["needed", "allowed", "denied", "revoked"]).optional(),
 	attempts: count,
@@ -61,6 +70,9 @@ export const record = z.object({
 	verification: ms,
 	reply: ms.optional(),
 	accepted: ms.optional(),
+	firstAnswer: ms.optional(),
+	stableAnswer: ms.optional(),
+	maintenance: z.array(maintenanceRecord).optional(),
 	evidence: z
 		.enum([
 			"supported",
@@ -80,4 +92,5 @@ export const record = z.object({
 export type Usage = z.infer<typeof usage>;
 export type Measurement = z.infer<typeof record>;
 export type Request = z.infer<typeof request>;
+export type MaintenanceRecord = z.infer<typeof maintenanceRecord>;
 export type Operation = z.infer<typeof operation>;

@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { protocolVersion } from "./index.ts";
+import { maintenance } from "./maintenance.ts";
+import { checkCompletion } from "./validation.ts";
 import type {
 	Command,
 	createHarness,
@@ -12,6 +14,7 @@ import type {
 	ModelMessage,
 	Store,
 	ToolCall,
+	ToolResult,
 } from "./index.js";
 import type {
 	createDispatcher,
@@ -59,6 +62,7 @@ export interface HostOptions {
 }
 
 export interface Host {
+	maintenance?: readonly Maintenance[];
 	assignment?: AssignmentFactory;
 	inventory?(): ToolChoice[];
 	modelName?: string;
@@ -79,8 +83,49 @@ export type HostRequest = { runId: string } & (
 	| { kind: "resume" | "suspend" | "cancel"; revision: number }
 );
 
+export type MaintenanceInput =
+	| Extract<HostRequest, { kind: "start" }>
+	| Extract<Event, { kind: "candidate" }>;
+
+export interface MaintenanceUsage {
+	inputTokens?: number;
+	outputTokens?: number;
+	totalTokens?: number;
+	cachedTokens?: number;
+	reasoningTokens?: number;
+	cost?: number;
+}
+
+export type Maintenance = (
+	| { owner: "reply" }
+	| { owner: "independent"; signal: AbortSignal }
+) & {
+	after: "start" | "answer";
+	purpose: "title" | "summary" | "maintenance";
+	authorize(
+		request: MaintenanceInput,
+		signal: AbortSignal,
+	): AbortSignal | false | undefined | Promise<AbortSignal | false | undefined>;
+	run(
+		request: MaintenanceInput,
+		context: {
+			signal: AbortSignal;
+			reportUsage(usage: MaintenanceUsage): void;
+		},
+	): void | Promise<void>;
+};
+
+export interface MaintenanceReport {
+	owner: Maintenance["owner"];
+	purpose: Maintenance["purpose"];
+	result: "completed" | "failed" | "cancelled" | "denied";
+	elapsed: number;
+	usage: MaintenanceUsage[];
+}
+
 export interface RunOptions {
 	signal?: AbortSignal;
+	onMaintenance?(report: MaintenanceReport): void | Promise<void>;
 	onEvent?(event: Event): void | Promise<void>;
 	onDispatch?(report: Report): void;
 }
@@ -173,6 +218,7 @@ async function advance(
 	{ signal, onEvent }: RunOptions,
 ): Promise<Finished | PendingEvent> {
 	let active: Event | undefined;
+	let revision = command.kind === "start" ? 0 : command.revision;
 	let stopping:
 		| {
 				revision: number;
@@ -192,6 +238,8 @@ async function advance(
 	signal?.addEventListener("abort", stop, { once: true });
 	try {
 		for await (const event of events(harness, command)) {
+			if (event.runId !== command.runId || event.revision < revision) continue;
+			revision = event.revision;
 			active = undefined;
 			if (stopping?.revision === event.revision) return await stopping.result;
 			await onEvent?.(structuredClone(event));
@@ -218,6 +266,44 @@ export async function runHost(
 	host: Host,
 	request: HostRequest,
 	options: RunOptions = {},
+): Promise<HostResult> {
+	const work = maintenance(host, options);
+	if (!work) return drive(host, request, options);
+	const results: ToolResult[] = [];
+	let expected: Pick<ToolCall, "name" | "arguments">[] | undefined;
+	let answer: Extract<MaintenanceInput, { kind: "candidate" }> | undefined;
+	try {
+		const completed = await drive(host, request, {
+			...options,
+			async onEvent(event) {
+				if (request.kind === "start" && !expected)
+					expected = structuredClone(
+						host.expectedEffects?.(request.input) ?? [],
+					);
+				if (event.kind === "started" && request.kind === "start")
+					work.start(request);
+				if (event.kind === "accepted")
+					results.push(...structuredClone(event.results));
+				await options.onEvent?.(event);
+			},
+		});
+		if (completed.kind === "candidate") {
+			const { missing, denied, failed } = checkCompletion(
+				results,
+				expected ?? [],
+			);
+			if (!missing && !denied && !failed) answer = completed;
+		}
+		return completed;
+	} finally {
+		work.finish(answer);
+	}
+}
+
+async function drive(
+	host: Host,
+	request: HostRequest,
+	options: RunOptions,
 ): Promise<HostResult> {
 	try {
 		validate(host);

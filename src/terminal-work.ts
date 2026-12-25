@@ -22,6 +22,7 @@ type Options = {
 	session: Conversation;
 	options: ClientOptions;
 	signal: AbortSignal;
+	pendingMaintenance?: Promise<unknown>[];
 	replacePrompt: boolean;
 	context?: string;
 	attachments?: readonly Attachment[];
@@ -41,6 +42,7 @@ export function foreground({
 	session,
 	options,
 	signal,
+	pendingMaintenance,
 	replacePrompt,
 	context,
 	attachments,
@@ -88,6 +90,7 @@ export function foreground({
 				session,
 				input,
 				signal,
+				pendingMaintenance,
 				evidence,
 				context,
 				attachments,
@@ -115,6 +118,7 @@ export function foreground({
 						binding,
 						queue: session.requests,
 						signal,
+						pendingMaintenance,
 						current,
 						progress,
 					});

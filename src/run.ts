@@ -46,6 +46,7 @@ export function observe(evidence: Evidence, format?: Format) {
 			evidence.inspect,
 		);
 	let sawCandidate = false;
+	let settled = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
 	const emit = (item: object) => {
 		if (format === "jsonl") console.log(quote(item));
@@ -70,7 +71,7 @@ export function observe(evidence: Evidence, format?: Format) {
 	}
 	return {
 		output({ text }: ProcessOutput) {
-			progress(text);
+			if (!settled && !sawCandidate) progress(text);
 		},
 		approval(request: ToolRequest) {
 			if (
@@ -82,9 +83,10 @@ export function observe(evidence: Evidence, format?: Format) {
 			return labelFor(request.call);
 		},
 		dispatch(report: NonNullable<HostResult["report"]>) {
-			pending = report;
+			if (!settled && !sawCandidate) pending = report;
 		},
 		event(event: Event) {
+			if (settled || sawCandidate) return;
 			runId ??= event.runId;
 			if (event.runId !== runId || event.revision < revision) return;
 			revision = event.revision;
@@ -120,6 +122,7 @@ export function observe(evidence: Evidence, format?: Format) {
 			session?: Conversation,
 			previous: Evidence["results"] = [],
 		) {
+			settled = true;
 			const report = result?.report ?? pending;
 			const approval =
 				!aborted &&
@@ -226,6 +229,7 @@ export async function run(args: string[]) {
 		finish(resultFor(evidence, undefined, status, message));
 	if (!options) return fail("invalid");
 	const controller = new AbortController();
+	const pendingMaintenance: Promise<unknown>[] = [];
 	const { signal } = controller;
 	const stop = () => controller.abort();
 	process.once("SIGINT", stop);
@@ -250,6 +254,7 @@ export async function run(args: string[]) {
 				session = openConversation(options);
 				completed = await perform({
 					options,
+					pendingMaintenance,
 					session,
 					signal,
 					input: request.input,
@@ -285,7 +290,12 @@ export async function run(args: string[]) {
 			return fail("failed", error.message);
 		return fail(signal.aborted ? "cancelled" : "failed");
 	} finally {
-		process.removeListener("SIGINT", stop);
-		process.removeListener("SIGTERM", stop);
+		const release = () => {
+			process.removeListener("SIGINT", stop);
+			process.removeListener("SIGTERM", stop);
+		};
+		if (pendingMaintenance.length)
+			void Promise.allSettled(pendingMaintenance).then(release);
+		else release();
 	}
 }

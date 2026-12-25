@@ -132,6 +132,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/inspection-store.js",
 		".build/inspection-view.js",
 		".build/inspection.js",
+		".build/maintenance.js",
 		".build/mcp-actions.js",
 		".build/mcp-settings.d.ts",
 		".build/mcp-settings.js",
