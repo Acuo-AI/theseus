@@ -1,4 +1,8 @@
-import { checkDeliveries } from "./deliverables.ts";
+import {
+	checkDeliveries,
+	priorFacts,
+	type CheckedPolicy,
+} from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
 	createHarness,
@@ -1146,32 +1150,34 @@ export function createAssignment(options: AssignmentOptions) {
 		const refresh: Engine = async function* () {
 			yield { kind: "candidate", text: "I can’t confirm delivery." };
 		};
+		const checkedAnswers: CheckedPolicy | undefined = answers && {
+			[priorFacts]: previousEvidence,
+			subjects: (turn) => answers.subjects(turn),
+			claims: (text, turn) =>
+				reviewDelivery ? undefined : answers.claims(text, turn),
+			inspectDelivery:
+				answers.inspectDelivery &&
+				((target, turn, signal) =>
+					answers.inspectDelivery?.(
+						target,
+						turn,
+						AbortSignal.any([signal, controller.signal]),
+					)),
+			correct:
+				!reviewDelivery && answers.correct
+					? (request, signal) =>
+							answers.correct?.(
+								request,
+								AbortSignal.any([signal, controller.signal]),
+							)
+					: undefined,
+		};
 		const worker = createHarness({
 			...adapters,
 			engine: reviewDelivery
 				? refresh
 				: assignmentEngine(adapters.engine, controller.signal, visible.length),
-			answers: answers && {
-				subjects: (turn) => answers.subjects(turn),
-				claims: (text, turn) =>
-					reviewDelivery ? undefined : answers.claims(text, turn),
-				inspectDelivery:
-					answers.inspectDelivery &&
-					((target, turn, signal) =>
-						answers.inspectDelivery?.(
-							target,
-							turn,
-							AbortSignal.any([signal, controller.signal]),
-						)),
-				correct:
-					!reviewDelivery && answers.correct
-						? (request, signal) =>
-								answers.correct?.(
-									request,
-									AbortSignal.any([signal, controller.signal]),
-								)
-						: undefined,
-			},
+			answers: checkedAnswers,
 			store: {
 				async load(id) {
 					const state = await current(id);

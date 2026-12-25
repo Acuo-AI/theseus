@@ -1,6 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
-import type { AnswerPolicy, AnswerSubject, Json, Turn } from "./index.js";
+import type {
+	AnswerPolicy,
+	AnswerSubject,
+	Json,
+	ToolResult,
+	Turn,
+} from "./index.js";
 import { activeInspection } from "./inspection.ts";
+
+export const priorFacts = Symbol();
+export type CheckedPolicy = AnswerPolicy & {
+	[priorFacts]?: () => ToolResult[];
+};
 
 type Fields = Record<string, Json>;
 type Target = { destination: string; version: string };

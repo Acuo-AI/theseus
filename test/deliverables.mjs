@@ -9,6 +9,7 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
+import { createEngine } from "@acuo/theseus/engine";
 import { createHarness } from "@acuo/theseus";
 import { createAssignment } from "@acuo/theseus/assignments";
 
@@ -535,3 +536,130 @@ for (const scenario of [
 	"rescue",
 ])
 	console.log(await csvFlow(scenario));
+async function versionReceipt(engine, mode) {
+	const store = memory();
+	const tool = {
+		name: "read",
+		description: "Read the requested detail",
+		schema: { type: "object" },
+	};
+	const calls = [];
+	let models = 0;
+	let version = "1";
+	let current = true;
+	const options = {
+		engine,
+		assignmentId: "export",
+		store,
+		applies: () => mode !== "unrelated",
+		verifyResult(result) {
+			return (
+				(current || result.runId !== start.runId) &&
+				calls.some(
+					(item) =>
+						item.runId === result.runId &&
+						item.outcome.value.price === result.outcome.value.price,
+				)
+			);
+		},
+		async *model(turn) {
+			models++;
+			if (
+				!turn.results.length &&
+				(turn.runId === start.runId ||
+					mode === "collision" ||
+					mode === "explicit")
+			) {
+				yield {
+					kind: "calls",
+					calls: [{ name: "read", id: "detail", arguments: {} }],
+				};
+				return;
+			}
+			yield { kind: "candidate", text: "Submitted. The price is $1." };
+		},
+		answers: {
+			subjects(turn) {
+				return [
+					{
+						kind: "fact",
+						label: "The price",
+						sources: [
+							{
+								callId: "detail",
+								path: ["price"],
+								...(mode === "explicit" ? { runId: start.runId } : {}),
+							},
+						],
+					},
+					{ ...table, version: turn.runId === start.runId ? "1" : "2" },
+				];
+			},
+			claims: () => undefined,
+			inspectDelivery: () => proof(table, { version }),
+		},
+	};
+	async function answer(command) {
+		const worker = createAssignment(options);
+		const item = await last(worker.run(command));
+		if (item.kind !== "calls") return item;
+		const result = {
+			runId: item.runId,
+			call: item.calls[0],
+			outcome: {
+				kind: "value",
+				value: { price: item.runId === start.runId ? "$1" : "$2" },
+			},
+		};
+		calls.push(result);
+		return last(worker.run({ ...at(item, "results"), results: [result] }));
+	}
+	const prior = await answer({
+		...start,
+		tools: [tool],
+		input: "Submit version one and check the price.",
+	});
+	assert.equal(
+		prior.text,
+		"The price is $1. The request to submit the invoice CSV succeeded.",
+	);
+	if (mode === "expired") current = false;
+	const revised = await answer({
+		...at(prior, "correct"),
+		nextRunId: "two",
+		input: "Submit version two and keep the original price.",
+	});
+	const price =
+		mode === "retained" || mode === "explicit"
+			? "The price is $1."
+			: "I can’t determine the price.";
+	assert.equal(
+		revised.text,
+		price + " I can’t confirm the request to submit the invoice CSV.",
+	);
+	const before = models;
+	version = "2";
+	const reopened = createAssignment(options);
+	assert.equal(await reopened.retryDelivery("two"), undefined);
+	const review = await last(reopened.run(at(revised, "resume")));
+	assert.equal(
+		review.text,
+		price + " The request to submit the invoice CSV succeeded.",
+	);
+	assert.equal((await reopened.retryDelivery("two")).text, review.text);
+	assert.equal(models, before);
+	assert.equal(calls.filter((r) => r.runId === start.runId).length, 1);
+}
+for (const engine of [
+	undefined,
+	createEngine({ contextTokens: 8192, outputTokens: 512 }),
+]) {
+	for (const mode of [
+		"retained",
+		"expired",
+		"unrelated",
+		"collision",
+		"explicit",
+	])
+		await versionReceipt(engine, mode);
+}

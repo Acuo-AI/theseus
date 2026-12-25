@@ -497,6 +497,8 @@ Use trusted document values or point to a verified read with `{ callId, path: ["
 
 The caller owns the interpretation of the request and the draft. Return every requested subject and every claim, including extra assertions of success. Return `undefined` from `claims` for text you cannot fully interpret. An empty subject list leaves this answer unchecked. If the claims match, the original wording survives. Otherwise the optional `correct({ turn, draft, evidence }, signal)` can propose revised text using the same facts. Theseus checks that text again. If correction fails or is absent, it saves an answer built from the supported facts and any remaining uncertainty. The [installed cases](test/answers.mjs) show both paths.
 
+A correction can keep a fact from an earlier attempt when the host confirms the read still applies and verifies its result. When attempts reuse a call ID, include the original `runId` with `callId` in the fact source. An ambiguous ID alone can't prove a value. An earlier action can't certify delivery of a new version.
+
 ### Check a deliverable
 
 A receipt for creating a file can prove the write. To verify what was submitted, include a `deliverable` in `answers.subjects(turn)`. Derive the target from the active request. For example, an invoice export might require the following facts.

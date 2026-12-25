@@ -1,5 +1,7 @@
 import {
 	checkDeliveries,
+	priorFacts,
+	type CheckedPolicy,
 	type Deliverable,
 	type DeliveryCheck,
 	type DeliveryEvidence,
@@ -108,7 +110,8 @@ export interface Engine {
 	compaction?(model: Model): Compaction;
 }
 export type FactSource =
-	{ document: string; value: string } | { callId: string; path?: string[] };
+	| { document: string; value: string }
+	| { callId: string; runId?: string; path?: string[] };
 export type AnswerSubject =
 	| Deliverable
 	| { kind: "fact"; label: string; sources: FactSource[] }
@@ -378,7 +381,13 @@ function factValue(source: FactSource, results: ToolResult[]) {
 		requireValid(identifier(source.document), "Identify the supplied document");
 		return source.value;
 	}
-	const result = results.find((r) => r.call.id === source.callId);
+	const matches = results.filter(
+		(r) =>
+			r.call.id === source.callId &&
+			(source.runId === undefined || r.runId === source.runId),
+	);
+	if (matches.length !== 1) return;
+	const [result] = matches;
 	if (result?.outcome.kind !== "value") return;
 	let value: Json = result.outcome.value;
 	for (const key of source.path ?? []) {
@@ -448,13 +457,14 @@ function describeClaim(claim: AnswerClaim) {
 }
 
 async function reconcile(
-	policy: AnswerPolicy,
+	policy: CheckedPolicy,
 	turn: Turn,
 	draft: string,
 	signal: AbortSignal,
 ) {
 	const subjects = structuredClone(policy.subjects(copy(turn)));
 	if (!subjects.length) return { text: draft, deliveries: [] };
+	const facts = [...(policy[priorFacts]?.() ?? []), ...turn.results];
 	let deliveries = await checkDeliveries(policy, subjects, turn, signal);
 	function checked() {
 		let index = 0;
@@ -462,7 +472,7 @@ async function reconcile(
 			(s): AnswerClaim =>
 				s.kind === "deliverable"
 					? { kind: deliveries[index++].verdict, label: s.label }
-					: establish(s, turn.results),
+					: establish(s, s.kind === "fact" ? facts : turn.results),
 		);
 	}
 	let evidence = checked();
