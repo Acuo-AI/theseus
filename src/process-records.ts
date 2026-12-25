@@ -22,7 +22,12 @@ function digest(parts: unknown[]) {
 	return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-export function processRecords(project: string, directory: string) {
+export function processRecords(
+	project: string,
+	directory: string,
+	host: string | undefined,
+	present: (observation: Observation, change: Change) => ToolResult["outcome"],
+) {
 	const file = join(directory, "commands.sqlite");
 
 	function use<T>(fn: (db: DatabaseSync) => T) {
@@ -63,7 +68,7 @@ export function processRecords(project: string, directory: string) {
 
 	function key({ runId, call }: ToolRequest) {
 		return [
-			digest([project, runId, call.id]),
+			digest([project, host ?? null, runId, call.id]),
 			digest([
 				call.name,
 				Object.keys(call.arguments)
@@ -114,18 +119,29 @@ export function processRecords(project: string, directory: string) {
 			};
 	}
 
-	function read(request: ToolRequest): ToolResult | undefined {
+	function read(
+		request: ToolRequest,
+		original = false,
+	): ToolResult | undefined {
 		const row = use((db) =>
 			db
-				.prepare("SELECT outcome FROM commands WHERE operation=? AND request=?")
+				.prepare(
+					"SELECT outcome, evidence FROM commands WHERE operation=? AND request=?",
+				)
 				.get(...key(request)),
 		);
-		if (typeof row?.outcome === "string")
-			return {
-				runId: request.runId,
-				call: request.call,
-				outcome: JSON.parse(row.outcome),
-			};
+		if (typeof row?.outcome !== "string") return;
+		let outcome: ToolResult["outcome"] = JSON.parse(row.outcome);
+		if (
+			!original &&
+			outcome.kind !== "effect" &&
+			typeof row.evidence === "string"
+		) {
+			const saved = record(request);
+			if (saved?.started && saved.change)
+				outcome = present(saved, saved.change);
+		}
+		return { runId: request.runId, call: request.call, outcome };
 	}
 
 	function finish(
@@ -137,7 +153,7 @@ export function processRecords(project: string, directory: string) {
 		use((db) =>
 			db
 				.prepare(
-					"UPDATE commands SET outcome=?,evidence=?,observation=coalesce(observation, ?) WHERE operation=? AND request=? AND outcome IS NULL",
+					"UPDATE commands SET outcome=coalesce(outcome,?),evidence=coalesce(evidence,?),observation=coalesce(observation, ?) WHERE operation=? AND request=?",
 				)
 				.run(
 					JSON.stringify(outcome),
@@ -156,6 +172,6 @@ export function processRecords(project: string, directory: string) {
 		read,
 		finish,
 		verifyResult: (result: ToolResult) =>
-			isDeepStrictEqual(read(result), result),
+			isDeepStrictEqual(read(result, result.outcome.kind !== "effect"), result),
 	};
 }

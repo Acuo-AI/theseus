@@ -20,7 +20,7 @@ export const errors = {
 	output: "The command ran, but some output couldn't be read.",
 };
 
-export function quote(text: string) {
+export function quote(text: string | object) {
 	return JSON.stringify(text).replace(
 		/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu,
 		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,

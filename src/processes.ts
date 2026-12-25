@@ -1,25 +1,16 @@
-import { realpathSync } from "node:fs";
+import { projectRoot } from "./file-paths.ts";
+import { commandEnvironment } from "./process-environment.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Tool, ToolResult } from "./index.js";
 import type { ManagedTool } from "./permissions.js";
-import {
-	emptyObservation,
-	runChild,
-	type ProcessOutput,
-} from "./process-child.ts";
-import {
-	describeCommand,
-	errors,
-	selectCommand,
-	type Invocation,
-} from "./process-command.ts";
-import {
-	processRecords,
-	type Change,
-	type Observation,
-} from "./process-records.ts";
+import { emptyObservation, runChild } from "./process-child.ts";
+import type { ProcessOutput } from "./process-child.js";
+import { describeCommand, errors, selectCommand } from "./process-command.ts";
+import type { Invocation } from "./process-command.js";
+import { processRecords } from "./process-records.ts";
+import type { Change, Observation } from "./process-records.js";
 import type { ToolRequest } from "./tools.js";
 
 export type { ProcessOutput, Invocation };
@@ -29,8 +20,9 @@ export type ConfirmedChange = ToolRequest & { receipt: Change };
 export interface ProcessOptions {
 	project?: string;
 	directory?: string;
+	host?: string;
 	env?: NodeJS.ProcessEnv;
-	credentialNames?: Iterable<string>;
+	credentialNames?: Iterable<string> | (() => Iterable<string>);
 	access?(invocation?: Invocation): ReturnType<ManagedTool["access"]>;
 	onOutput?(event: ProcessOutput): void;
 	lookupChange?(
@@ -39,26 +31,7 @@ export interface ProcessOptions {
 }
 
 const name = "run_command";
-
-function commandEnvironment(
-	env: NodeJS.ProcessEnv,
-	credentialNames: Iterable<string>,
-) {
-	const privateNames = new Set(
-		Array.from(credentialNames, (key) => key.toUpperCase()),
-	);
-	const secret =
-		/(?:^|[^a-z0-9])(?:api_?key|auth(?:orization|_?token)?|access_?key|bearer|token|password|passwd|credentials?|private_?key|secret|session_?(?:id|key)|cookies?)(?:[^a-z0-9]|$)/i;
-	return Object.fromEntries(
-		Object.entries(env).filter(
-			([key, value]) =>
-				value !== undefined &&
-				!privateNames.has(key.toUpperCase()) &&
-				!secret.test(key) &&
-				!/^[a-z][a-z0-9+.-]*:\/\/[^/\s]*:[^/\s]*@/i.test(value),
-		),
-	);
-}
+const title = "Run a local command";
 
 function definition(): Tool {
 	return {
@@ -69,7 +42,7 @@ function definition(): Tool {
 			type: "object",
 			properties: {
 				executable: { type: "string", minLength: 1 },
-				args: { type: "array", items: { type: "string" } },
+				args: { type: "array", items: { type: "string" }, writeOnly: true },
 				cwd: {
 					type: "string",
 					minLength: 1,
@@ -83,8 +56,27 @@ function definition(): Tool {
 	};
 }
 
-export function processDiagnostic({ call, outcome }: ToolResult) {
-	if (call.name !== name || outcome.kind !== "failed") return;
+export function processTitle(tool: Tool) {
+	if (tool.name === name && isDeepStrictEqual(tool, definition())) return title;
+}
+
+export function processDiagnostic(
+	result: ToolResult,
+	report?: ReturnType<typeof processTool>["report"],
+) {
+	const { call, outcome } = result;
+	if (call.name !== name) return;
+	if (outcome.kind === "effect") {
+		const actual = report?.(result);
+		if (!actual) return;
+		if (outcome.receipt.stopped) return errors.stopped;
+		if (actual.exitCode === null) return errors.interrupted;
+		if (actual.exitCode !== 0)
+			return `The command exited with code ${actual.exitCode}.`;
+		if (outcome.receipt.outputError) return errors.output;
+		return;
+	}
+	if (outcome.kind !== "failed") return;
 	if (
 		Object.values(errors).includes(outcome.reason) ||
 		/^The command exited with code -?\d+\.$/.test(outcome.reason)
@@ -99,8 +91,17 @@ function outcome(
 	const { started, stopped, exitCode, signal, stdout, stderr, outputError } =
 		observation;
 	if (!started) return { kind: "failed", reason: errors.command };
-	if (change && (stopped || exitCode === 0))
-		return { kind: "effect", receipt: { change, exitCode, signal, stopped } };
+	if (change)
+		return {
+			kind: "effect",
+			receipt: {
+				change,
+				exitCode,
+				signal,
+				stopped,
+				...(outputError ? { outputError } : {}),
+			},
+		};
 	if (stopped) return { kind: "failed", reason: errors.stopped };
 	if (exitCode === null) return { kind: "failed", reason: errors.interrupted };
 	if (exitCode !== 0)
@@ -115,15 +116,25 @@ function outcome(
 export function processTool({
 	project = process.cwd(),
 	directory = join(homedir(), ".theseus"),
+	host,
 	env = process.env,
 	credentialNames = [],
 	access = () => "ask",
 	onOutput,
 	lookupChange,
 }: ProcessOptions = {}) {
-	const root = realpathSync.native(project);
-	const environment = commandEnvironment(env, credentialNames);
-	const records = processRecords(root, directory);
+	const root = projectRoot(project);
+	const source = { ...env };
+	const protectedNames = new Set<string>();
+	function environment() {
+		const names =
+			typeof credentialNames === "function"
+				? credentialNames()
+				: credentialNames;
+		for (const key of names) protectedNames.add(key.toUpperCase());
+		return commandEnvironment(source, protectedNames);
+	}
+	const records = processRecords(root, directory, host, outcome);
 	const selections = new WeakMap<
 		ToolRequest,
 		ReturnType<typeof selectCommand>
@@ -131,7 +142,7 @@ export function processTool({
 	function selection(request: ToolRequest) {
 		let selected = selections.get(request);
 		if (!selected) {
-			selected = selectCommand(request, root, environment);
+			selected = selectCommand(request, root, environment().env);
 			selections.set(request, selected);
 		}
 		return selected;
@@ -157,8 +168,20 @@ export function processTool({
 		return records.finish(request, outcome(observation, change), change);
 	}
 
+	function read(request: ToolRequest) {
+		const result = records.read(request);
+		if (
+			lookupChange &&
+			result &&
+			result.outcome.kind !== "effect" &&
+			records.record(request)?.started
+		)
+			return;
+		return result;
+	}
+
 	const tool: ManagedTool = {
-		title: "Run a local command",
+		title,
 		access: (request) => access(request && selection(request).invocation),
 		describe: (request) => describeCommand(selection(request)),
 		handler: {
@@ -169,11 +192,12 @@ export function processTool({
 			},
 			async execute(request, { permitted, signal, progress }) {
 				const target = selection(request);
+				const { env, protectedValues } = environment();
 				if (!records.reserve(request)) return records.read(request);
 				if (
 					!permitted() ||
 					signal.aborted ||
-					!isDeepStrictEqual(target, selectCommand(request, root, environment))
+					!isDeepStrictEqual(target, selectCommand(request, root, env))
 				) {
 					return records.finish(
 						request,
@@ -198,7 +222,8 @@ export function processTool({
 				}
 				const observation = await runChild(
 					target.invocation,
-					environment,
+					env,
+					protectedValues,
 					signal,
 					(event) => {
 						progress();
@@ -210,9 +235,9 @@ export function processTool({
 				return complete(request, observation);
 			},
 		},
-		read: records.read,
+		read,
 		async lookup(request) {
-			const stored = records.read(request);
+			const stored = read(request);
 			if (stored) return stored;
 			const observation = records.record(request);
 			if (observation) return complete(request, observation);

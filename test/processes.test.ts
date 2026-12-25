@@ -72,22 +72,38 @@ function fixture(t: TestContext) {
 				setTimeout(() => process.exit(9), 10000).unref();
 			});
 			process.stdin.resume();
+		} else if (task === "split") {
+			const hidden = fs.readFileSync("hidden", "utf8");
+			process.stdout.write("first " + hidden.slice(0,4));
+			process.stderr.write("second " + hidden.slice(0,9));
+			setTimeout(() => {
+				process.stdout.write(hidden.slice(4) + " last");
+				process.stderr.write(hidden.slice(9));
+			}, 80);
 		} else if (task === "environment") {
 			process.stdout.write(JSON.stringify(args.map(name => process.env[name])));
-		} else if (task === "fail") {
+		} else if (task === "fail" || task === "partial") {
+			if (task === "partial") fs.appendFileSync("change", "one\n");
 			console.log("success");
 			process.exitCode = 7;
 		} else if (task === "write") {
 			fs.appendFileSync("change", "one\n");
 		} else if (task === "tree") {
-			const child = spawn(process.execPath, [__filename, "leaf"], {stdio: ["ignore", "inherit", "inherit"]});
+			const child = spawn(process.execPath, [__filename, "leaf"], {
+				detached: args[0] === "detached",
+				windowsHide: true,
+				stdio: ["ignore", "inherit", "inherit"]
+			});
 			fs.writeFileSync("root", String(process.pid));
 			process.on("SIGTERM", () => {});
 			child.once("close", () => process.exit(0));
 		} else if (task === "leaf") {
 			fs.writeFileSync("leaf", String(process.pid));
 			fs.appendFileSync("change", "one\n");
-			setTimeout(() => process.exit(7), 20000);
+			setTimeout(() => {
+				fs.appendFileSync("change", "two\n");
+				process.exit(7);
+			}, 5000);
 			console.log("written");
 		} else if (task === "wait") {
 			process.on("SIGTERM", () => {});
@@ -275,6 +291,26 @@ test("commands inherit normal settings without credentials from any configured s
 	assert.ok(f.output.every(({ text }) => !text.includes("private")));
 });
 
+test("split credentials stay out of live output, saved results and replay", async (t) => {
+	const f = fixture(t);
+	const hidden = "sensitive-test-value";
+	writeFileSync(join(f.cwd, "hidden"), hidden);
+	const host = f.open({ env: { ...f.scope.env, MODEL_AUTH: hidden } });
+	const req = f.request("split");
+	const reply = await host.call(req);
+	assert.ok(reply);
+	assert.deepEqual(host.tool.report(reply), {
+		exitCode: 0,
+		stdout: "first [redacted] last",
+		stderr: "second [redacted]",
+	});
+	assert.ok(!JSON.stringify(f.output).includes("sens"));
+	assert.ok(
+		!readFileSync(join(f.scope.directory, "commands.sqlite")).includes(hidden),
+	);
+	assert.deepEqual(await f.open().call(req), reply);
+});
+
 test("an exit code wins over printed claims and a missing executable cannot run on retry", async (t) => {
 	const f = fixture(t);
 	const fail = f.request("fail");
@@ -423,6 +459,47 @@ test("a lost reply recovers one verified change without executing the command ag
 	assert.equal(readFileSync(f.starts, "utf8"), "write\n");
 });
 
+test("a late receipt after a lost reply preserves the failed exit and the original result", async (t) => {
+	const f = fixture(t);
+	const request = f.request("partial");
+	const first = f.open({ lookupChange: () => undefined });
+	const execute = first.tool.handler.execute;
+	first.tool.handler.execute = async (...args) => {
+		await execute(...args);
+		return undefined;
+	};
+	assert.equal((await first.dispatch(request)).status, "missing");
+	const initial = await f.open().tool.read(request, f.stop.signal);
+	assert.ok(initial);
+	assert.equal(initial.outcome.kind, "failed");
+	const other = structuredClone(request);
+	other.call.arguments.cwd = ".";
+	const wrong = f.open({ lookupChange: () => f.lookupChange(other) });
+	assert.equal(await wrong.tool.lookup?.(request, f.stop.signal), undefined);
+	const second = f.open({ lookupChange: f.lookupChange });
+	const reply = await second.dispatch(request);
+	assert.equal(reply.status, "complete");
+	const [result] = reply.results;
+	assert.equal(result.outcome.kind, "effect");
+	assert.equal(
+		processDiagnostic(result, second.tool.report),
+		"The command exited with code 7.",
+	);
+	const reopened = f.open();
+	assert.deepEqual(await reopened.tool.read(request, f.stop.signal), result);
+	assert.ok(await reopened.tool.verifyResult(initial));
+	assert.ok(await reopened.tool.verifyResult(result));
+	assert.deepEqual(reopened.tool.report(result), {
+		exitCode: 7,
+		stdout: "success\n",
+		stderr: "",
+	});
+	assert.deepEqual(reopened.tool.record(request)?.change, { content: "one\n" });
+	assert.deepEqual(await reopened.call(request), result);
+	assert.equal(readFileSync(f.changed, "utf8"), "one\n");
+	assert.equal(readFileSync(f.starts, "utf8"), "partial\n");
+});
+
 test("an interrupted owner lookup recovers matching evidence only", async (t) => {
 	const f = fixture(t);
 	const original = f.request("write");
@@ -519,7 +596,7 @@ test("a competing worker cannot repeat a running command even if the child ignor
 	assert.equal(f.open().tool.record(request)?.stopped, true);
 });
 
-test("Stop reaches a waiting descendant and preserves its change while a sibling survives", async (t) => {
+async function stopTree(t: TestContext, group: "shared" | "detached") {
 	const f = fixture(t);
 	const sibling = spawn(
 		process.execPath,
@@ -537,7 +614,7 @@ test("Stop reaches a waiting descendant and preserves its change while a sibling
 	t.after(() => {
 		sibling.stdin.end();
 	});
-	const request = f.request("tree");
+	const request = f.request("tree", group);
 	const verdict = await f
 		.open({
 			lookupChange: f.lookupChange,
@@ -567,4 +644,10 @@ test("Stop reaches a waiting descendant and preserves its change while a sibling
 	sibling.stdin.end();
 	assert.deepEqual(await close, [0, null]);
 	assert.equal(readFileSync(f.starts, "utf8"), "tree\nleaf\n");
-});
+}
+
+test("Stop reaches a waiting descendant and preserves its change while a sibling survives", (t) =>
+	stopTree(t, "shared"));
+
+test("Stop reaches a helper in its own process group and leaves its sibling alone", (t) =>
+	stopTree(t, "detached"));

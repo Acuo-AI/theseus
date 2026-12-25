@@ -1,0 +1,470 @@
+import { realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { loadHost, runHost, type Host, type RunOptions } from "./host.ts";
+import {
+	connections,
+	createModelHost,
+	modelDriver,
+	type ModelOptions,
+	type Selection,
+} from "./connections.ts";
+import {
+	connection,
+	ConnectionError,
+	protect,
+	type Usage,
+} from "./provider.ts";
+import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
+import type { Attachment } from "./attachments.js";
+import { fileActivity, fileTools, projectRead } from "./files.ts";
+import { fileReview } from "./file-claims.ts";
+import { localCommands, type CommandClient } from "./command-client.ts";
+import { openSession, type SessionOptions } from "./sessions.ts";
+import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
+import {
+	createToolAccess,
+	createToolPolicy,
+	type ApproveTool,
+	type ManagedTool,
+	type ToolChoice,
+} from "./permissions.ts";
+import type { ToolRequest } from "./tools.js";
+
+export class SetupError extends Error {}
+export { ConnectionError };
+type Decision = (
+	request: ToolRequest,
+	signal: AbortSignal,
+	target?: string,
+) => ReturnType<ApproveTool>;
+type ToolContext = {
+	project?: string;
+	settings: ToolSettings;
+	approve: ApproveTool;
+};
+export type ClientOptions = ModelOptions & {
+	project?: string;
+	tools?(context: ToolContext): readonly ManagedTool[];
+};
+export type Conversation = ReturnType<typeof openSession>;
+type Preflight = ReturnType<typeof modelDriver>["preflight"];
+
+export function scope(options: ClientOptions) {
+	try {
+		return {
+			project: options.project,
+			host: options.host ? realpathSync(options.host) : undefined,
+		};
+	} catch {
+		throw new SetupError("Check the host path and its permissions.");
+	}
+}
+
+export function openConversation(
+	options: ClientOptions,
+	session?: Pick<SessionOptions, "id" | "title">,
+) {
+	return openSession({ ...scope(options), ...session });
+}
+
+function standaloneTools(
+	options: ClientOptions,
+	session: Conversation,
+	approve: Decision,
+	command = localCommands(scope(options), new Set()),
+) {
+	const settings = createToolSettings({
+		...scope(options),
+		askInitially: options.tools ? undefined : projectRead,
+	});
+	const tools = options.tools?.({
+		project: options.project,
+		settings,
+		approve,
+	}) ?? [
+		...fileTools({
+			project: options.project,
+			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
+		}),
+		command(),
+	];
+	return createToolAccess({
+		store: session.store,
+		journal: session.journal,
+		tools: () => tools,
+		settings,
+		approve,
+	});
+}
+
+export async function clientHost(
+	options: ClientOptions,
+	session: Conversation,
+	decide: Decision,
+	context?: string,
+	onUsage?: (usage: Usage) => void,
+	bind?: (
+		selected: Selection,
+		inspect: (value: unknown) => void,
+		prepare: Preflight,
+	) => void,
+	commands?: CommandClient,
+): Promise<Host> {
+	const profiles = connections();
+	const history = session.history();
+	const { store, journal } = session;
+	const approve: Decision = (request, signal, target) => {
+		if (target !== undefined) {
+			try {
+				toolGuard(options).inspect(target);
+			} catch {
+				return;
+			}
+		}
+		return decide(request, signal, target);
+	};
+	const active = new Set<string>();
+	const localCommand = localCommands(scope(options), active, commands);
+	let problem: ConnectionError | undefined;
+	let managed: ReturnType<typeof createToolPolicy> | undefined;
+	function withVisibility(host: Host): Host {
+		if (!managed) return host;
+		const { handlers } = managed;
+		const visible = () => new Set(handlers().map(({ tool }) => tool.name));
+		return {
+			store: host.store,
+			journal: host.journal,
+			engine: host.engine,
+			dispatcher: host.dispatcher,
+			modelName: host.modelName,
+			inventory: host.inventory?.bind(host),
+			listModels: host.listModels?.bind(host),
+			expectedEffects: host.expectedEffects?.bind(host),
+			harness: { run: (input) => host.harness.run(input, visible) },
+			close: () => host.close?.(),
+		};
+	}
+	function connectModel() {
+		try {
+			const selected = options.selection ?? {
+				connection: profiles.resolve(options.model),
+			};
+			if (selected.connection.keyEnv) active.add(selected.connection.keyEnv);
+			const guard = profiles.guard(selected.connection);
+			const driver = modelDriver(selected, {
+				history,
+				context,
+				onUsage,
+				guard,
+			});
+			bind?.(selected, guard.inspect, driver.preflight);
+			return { model: driver.model, engine: driver.engine, store, journal };
+		} catch (error) {
+			if (error instanceof ConnectionError) problem = error;
+			throw error;
+		}
+	}
+	if (!options.host) {
+		const { model, engine } = connectModel();
+		const access = standaloneTools(options, session, approve, localCommand);
+		managed = access;
+		return withVisibility({
+			...createModelHost({ ...access, engine }, model),
+			inventory: access.inventory,
+		});
+	}
+	let host: Host;
+	try {
+		const prompts = new Map<
+			ToolRequest,
+			(signal: AbortSignal) => ReturnType<Decision>
+		>();
+		function prompt(request: ToolRequest, signal: AbortSignal) {
+			for (const [operation, ask] of prompts)
+				if (
+					operation.runId === request.runId &&
+					isDeepStrictEqual(operation.call, request.call)
+				)
+					return ask(signal);
+			return approve(request, signal);
+		}
+		host = await loadHost(options.host, {
+			sessionId: session.id,
+			history,
+			approve: prompt,
+			localCommand,
+			manageTools(tools) {
+				managed = createToolPolicy({
+					tools,
+					settings: createToolSettings(scope(options)),
+					approve,
+					prompts,
+				});
+				return { ...managed, approve: prompt };
+			},
+			context,
+			modelName: options.model,
+			connectModel: options.model ? connectModel : undefined,
+			listModels: () => profiles.list().map((c) => c.name),
+		});
+	} catch {
+		if (problem) throw problem;
+		throw new SetupError(
+			"Check the host module, its imports and its createHost export.",
+		);
+	}
+	if (options.model && host.modelName !== options.model) {
+		await host.close?.();
+		throw new SetupError("Choose a model supported by this host.");
+	}
+	return withVisibility(host);
+}
+
+function immutable<T>(value: T): T {
+	if (value && typeof value === "object" && !Object.isFrozen(value)) {
+		Object.freeze(value);
+		for (const child of Object.values(value)) immutable(child);
+	}
+	return value;
+}
+
+function observedHost(host: Host, evidence: Evidence): Host {
+	const { harness, dispatcher } = host;
+	let tools: Evidence["tools"];
+	return {
+		harness,
+		dispatcher: {
+			discover() {
+				tools ??= immutable(structuredClone(dispatcher.discover()));
+				evidence.tools = tools;
+				return tools;
+			},
+			dispatch: (event, signal) => dispatcher.dispatch(event, signal),
+		},
+		close: () => host.close?.(),
+	};
+}
+
+function toolGuard(options: ClientOptions) {
+	const profiles = connections().list();
+	if (options.selection) profiles.push(options.selection.connection);
+	return protect(profiles);
+}
+
+function labelsFor(choices: ToolChoice[], options: ClientOptions) {
+	const { inspect } = toolGuard(options);
+	return choices.map((choice, index) => {
+		const description = toolTitle(choice.description, inspect);
+		const title =
+			toolTitle(choice.title, inspect) ??
+			description ??
+			`Tool ${index + 1} (name hidden)`;
+		return { ...choice, title, description };
+	});
+}
+
+export async function toolInventory(
+	shell: { options: ClientOptions; session?: Conversation },
+	signal: AbortSignal,
+): Promise<ToolChoice[]> {
+	const { options, session } = shell;
+	if (!session) return [];
+	signal.throwIfAborted();
+	const skip = () => undefined;
+	if (!options.host)
+		return labelsFor(
+			standaloneTools(options, session, skip).inventory(),
+			options,
+		);
+	const host = await clientHost(options, session, skip);
+	try {
+		signal.throwIfAborted();
+		return labelsFor(
+			host.inventory?.() ??
+				host.dispatcher.discover().map((tool) => ({
+					title:
+						tool.description.trim() ||
+						(typeof tool.schema.title === "string" &&
+							tool.schema.title.trim()) ||
+						tool.name,
+					visible: true,
+					status: "managed" as const,
+				})),
+			options,
+		);
+	} finally {
+		await host.close?.();
+	}
+}
+
+export async function hostModels(
+	shell: { options: ClientOptions; session?: Conversation },
+	signal: AbortSignal,
+	name?: string,
+) {
+	if (!shell.options.host || !shell.session) return [];
+	signal.throwIfAborted();
+	const host = await clientHost(
+		{ ...shell.options, model: name },
+		shell.session,
+		() => undefined,
+	);
+	try {
+		signal.throwIfAborted();
+		return host.listModels?.() ?? (host.modelName ? [host.modelName] : []);
+	} finally {
+		await host.close?.();
+	}
+}
+
+export async function perform({
+	session,
+	options,
+	input,
+	replacePrompt,
+	context,
+	attachments,
+	approve,
+	signal,
+	onEvent,
+	onDispatch,
+	onUsage,
+	onOutput,
+	evidence = { results: [], expected: [] },
+}: RunOptions &
+	CommandClient & {
+		options: ClientOptions;
+		session: Conversation;
+		onUsage?: (usage: Usage) => void;
+		input?: string;
+		replacePrompt?: boolean;
+		context?: string;
+		attachments?: readonly Attachment[];
+		approve: Decision;
+	}) {
+	signal?.throwIfAborted();
+	const saved = input === undefined ? session.pendingSettings() : undefined;
+	const selected = saved
+		? {
+				...options,
+				model: saved.model,
+				selection:
+					saved.connection === undefined
+						? undefined
+						: connections().restore(
+								connection(saved.connection),
+								saved.deferred,
+								options,
+							),
+			}
+		: options;
+	if (input === undefined && !selected.host && !selected.selection)
+		throw new SetupError(
+			"Restore the original model settings before continuing.",
+		);
+	let labels: ReturnType<typeof toolGuard> | undefined;
+	evidence.inspect = (value) => {
+		labels ??= toolGuard(selected);
+		labels.inspect(value);
+	};
+	let active: Selection | undefined;
+	let check: ((value: unknown) => void) | undefined;
+	let preflight: Preflight | undefined;
+	const host = await clientHost(
+		selected,
+		session,
+		approve,
+		saved?.context ?? context,
+		onUsage,
+		(selection, inspect, prepare) => {
+			inspect(input);
+			preflight = prepare;
+			check = inspect;
+			active = selection;
+		},
+		{ evidence, onOutput },
+	);
+	const activity =
+		selected.host || selected.tools
+			? undefined
+			: fileActivity({ project: selected.project });
+	const files = activity && fileReview(selected.project, activity);
+	function checked(text: string, results = evidence.results) {
+		if (files && !files.supported(publicText(text), results))
+			evidence.unconfirmed = true;
+		const answer = resultFor({ ...evidence, results }, text);
+		return answer.outcome === "answered" ? answer.answer : answer.message;
+	}
+	let delegated = false;
+	try {
+		signal?.throwIfAborted();
+		const prompt = input ?? session.lastTurn()?.input;
+		evidence.expected = structuredClone(
+			saved?.expected ??
+				(prompt === undefined ? [] : (host.expectedEffects?.(prompt) ?? [])),
+		);
+		const observed = observedHost(host, evidence);
+		if (preflight && input !== undefined) {
+			const tools = observed.dispatcher.discover();
+			check?.([tools, evidence.expected]);
+			await preflight(input, tools, signal ?? new AbortController().signal);
+			signal?.throwIfAborted();
+		}
+		const request =
+			input === undefined
+				? await session.resume(host, checked)
+				: await session.start(
+						input,
+						host,
+						{
+							expected: evidence.expected,
+							model: host.modelName ?? active?.connection.name,
+							connection: active?.connection,
+							deferred: active?.deferred,
+							context,
+						},
+						checked,
+						replacePrompt,
+					);
+		if (files && input !== undefined)
+			for (const file of attachments ?? []) file.remember(request.runId);
+		if (request.kind === "resume") {
+			const state = await session.current(host);
+			if (state) {
+				evidence.tools = immutable(structuredClone(state.tools));
+				evidence.results.push(...structuredClone(state.results));
+			}
+		}
+		delegated = true;
+		const result = await runHost(observed, request, {
+			signal,
+			onDispatch,
+			async onEvent(event) {
+				if (event.kind === "candidate") event.text = checked(event.text);
+				if (event.kind === "calls" || event.kind === "resumed") {
+					activity?.propose(
+						event.runId,
+						event.kind === "calls" ? event.calls : event.pending,
+					);
+					files?.reset();
+				}
+				if (event.kind === "progress") {
+					if (resultFor(evidence, "").outcome !== "answered") return;
+					if (files) event.text = files.progress(publicText(event.text));
+					if (!event.text) return;
+				}
+				session.observe(event);
+				if (event.kind === "accepted") {
+					const results = structuredClone(event.results);
+					await onEvent?.(event);
+					evidence.results.push(...results);
+				} else await onEvent?.(event);
+			},
+		});
+		return result.kind === "candidate"
+			? { ...result, text: checked(result.text) }
+			: result;
+	} finally {
+		if (!delegated) await host.close?.();
+	}
+}
