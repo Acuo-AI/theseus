@@ -102,7 +102,11 @@ Piped text and attachments belong to the current request, including a restart of
 
 Changing the instructions, correcting a request, withdrawing access or summarizing earlier exchanges can change where two requests first differ. A matching sequence tells you which messages stayed the same. Only server usage can tell you how many tokens were read from a cache or written to it. Compare those figures on the same service and model. Missing counts stay unknown.
 
-As you approach the limit, Theseus asks the selected model to summarize earlier exchanges. You can also type `/compact` to do this yourself. A long conversation may take several requests, each of which can incur charges. Summaries can't invoke tools. Theseus saves the shorter context for follow-ups and keeps the full conversation available when you resume. If a summary fails, try `/compact` again or choose a model with a larger context window.
+As you approach the limit, Theseus asks the selected model to summarize earlier exchanges. You can also type `/compact` to do this yourself. A long conversation may take several requests, each of which can incur charges. Summaries can't invoke tools.
+
+For example, you might ask Theseus to look up a shipment date and reply only “Ready.” If that exchange stays in context, Theseus can still use the verified date after a restart. It checks access again before sharing the result. The summary uses the questions and answers alone, so withdrawing access also removes a date that appeared only in a tool reply.
+
+Theseus saves the shorter context for follow-ups and keeps the full conversation available when you resume. If a summary fails, try `/compact` again or choose a model with a larger context window.
 
 | If this happens | What to check |
 | --- | --- |

@@ -1,8 +1,9 @@
 import { knownKeys, readKey } from "./model-credentials.ts";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { fitHistory, structure, tokens } from "./budget.ts";
 import { modelMessages } from "./engine.ts";
-import { exchanges } from "./engine-history.ts";
+import { exchanges, visibleMessages } from "./engine-history.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -374,6 +375,7 @@ export type ProviderOptions = {
 		limit: number,
 		signal: AbortSignal,
 		historyTokens: number,
+		evidence: readonly number[],
 	): Promise<ModelMessage[] | undefined>;
 	context?: string;
 	onUsage?: (usage: Usage) => void;
@@ -739,6 +741,7 @@ export function prepareProvider(
 		env = process.env,
 		guard = protect([selected], env),
 		history = [],
+		requestHistory,
 		compactHistory,
 		context: attachment,
 		onUsage,
@@ -757,37 +760,57 @@ export function prepareProvider(
 		signal.throwIfAborted();
 		const prepareWith = (messages: ModelMessage[]) =>
 			prepare(current, turn, context, messages, attachment);
-		const previous = context?.history ?? past;
+		const read = async (fallback: ModelMessage[]) => {
+			const current = requestHistory
+				? await requestHistory(turn.tools, signal)
+				: fallback;
+			signal.throwIfAborted();
+			return visibleMessages(current, turn.tools);
+		};
+		const previous =
+			context?.purpose === "compaction"
+				? []
+				: (context?.history ?? (await read(past)));
 		let prepared = prepareWith(previous);
 		guard.inspect(prepared.body);
+		const measure = () => {
+			const limit = prepareWith([]).remaining;
+			const { messages, batches } = exchanges(previous);
+			const evidence = messages.map((message) => {
+				const group = batches.get(message);
+				return group ? limit - prepareWith(group).remaining : 0;
+			});
+			return { limit, messages, evidence };
+		};
 		if (
 			compactHistory &&
 			!prepared.compact &&
 			previous.length &&
 			(!checked || previous.length !== past.length || prepared.remaining < 0)
 		) {
-			const limit = prepareWith([]).remaining;
+			const { limit, evidence } = measure();
 			const next = await compactHistory(
 				limit,
 				signal,
 				limit - prepared.remaining,
+				evidence,
 			);
 			signal.throwIfAborted();
 			checked = true;
 			if (next) {
-				prepared = prepareWith(next);
+				past = await read(next);
+				prepared = prepareWith(past);
 				guard.inspect(prepared.body);
-				past = next;
 			}
 		}
 		if (prepared.remaining < 0) {
 			const { compact, contextTokens, outputTokens } = prepared;
 			if (compact || !previous.length || compactHistory)
 				throw new ConnectionError("context");
-			const required = prepareWith([]);
+			const { limit, messages, evidence } = measure();
 			const kept = await fitHistory(
-				exchanges(previous),
-				required.remaining,
+				messages,
+				limit,
 				{
 					contextTokens,
 					outputTokens,
@@ -805,12 +828,24 @@ export function prepareProvider(
 					},
 				},
 				signal,
+				evidence,
 			);
 			if (!kept) throw new ConnectionError("context");
-			prepared = prepareWith(kept);
+			const refreshed = await read(previous);
+			const current = exchanges(refreshed);
+			const restored = new Map(
+				messages.map((message, i) => [
+					message,
+					current.batches.get(current.messages[i]),
+				]),
+			);
+			const fitted = isDeepStrictEqual(messages, current.messages)
+				? kept.flatMap((message) => [...(restored.get(message) ?? []), message])
+				: refreshed;
+			prepared = prepareWith(fitted);
 			if (prepared.remaining < 0) throw new ConnectionError("context");
 			guard.inspect(prepared.body);
-			past = kept;
+			past = fitted;
 		}
 		return prepared;
 	}

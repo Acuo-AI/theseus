@@ -872,11 +872,13 @@ const engine = createEngine({
 });
 ```
 
-Have `canStillShare(result, tool)` check current access and the original result against the host’s records. Return true only when this model may see the arguments and result again. If you supplied a connection in `session.start`, pass the same `connection` to `requestHistory`. To send just the questions, answers and any saved summary, use `session.modelHistory()` instead.
+Have `canStillShare(result, tool)` check current access and the original result against the host’s records. Return true only when this model may see the arguments and result again. If you supplied a connection in `session.start`, pass the same `connection` to `requestHistory`. The order of object keys can change when you reload the connection. Its values and the order of any lists must still match. To send just the questions, answers and any saved summary, use `session.modelHistory()` instead.
 
 For runs stored by the session, `requestHistory` keeps verified calls in their original batches. A change appears as an effect. The receipt stays with the host. If your adapter filters the active messages, call `session.recordModel(turn.runId, context)` with that view before sending it. Theseus skips omitted or changed results on later turns. Earlier builds and external stores without this record still supply the accepted exchanges. If separate runs reuse a call ID, `modelMessages` renames the later pair in the assembled messages only.
 
-The callback runs again when work resumes. Return the latest instructions, including an empty string to clear them. Reminders stay out of the checkpoint, accepted exchanges and summaries. A correction starts a new attempt. A summary replaces earlier exchanges for the model while the transcript and original results remain available for verification. See [model requests and usage](docs/models.md#what-carries-over).
+The callback runs again when work resumes. Return the latest instructions, including an empty string to clear them. Reminders stay out of the checkpoint, accepted exchanges and summaries. A correction starts a new attempt.
+
+When Theseus shortens saved history, it summarizes questions and answers. It keeps a link from each retained exchange to its original tool records. On the next request, including after a restart, `requestHistory` checks those results again before placing them between the question and the answer. See [model requests and usage](docs/models.md#what-carries-over).
 
 Before continuing after a batch, Theseus estimates the space used by the instructions, tool definitions, previous messages, reasoning, calls and results. It reserves the output budget and room for the next request. A summary covers an earlier part of the conversation. Calls stay together with their replies. The engine keeps recent messages and restores the original request if it fell outside that window. `turn.results` includes only the replies still visible to the model. The host keeps all accepted results for verification.
 

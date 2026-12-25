@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
+import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
 	Command,
@@ -64,7 +65,9 @@ type Replay = {
 function destination(connection?: Json) {
 	return connection === undefined
 		? ""
-		: createHash("sha256").update(JSON.stringify(connection)).digest("hex");
+		: createHash("sha256")
+				.update(JSON.stringify(ordered(connection)))
+				.digest("hex");
 }
 type Review = (text: string, results: ToolResult[]) => string;
 type Progress = { kinds: string[]; release?: Release };
@@ -138,6 +141,14 @@ function database(path: string) {
 				batches TEXT NOT NULL CHECK(json_valid(batches)),
 				PRIMARY KEY (session,run),
 				FOREIGN KEY (session,run) REFERENCES turns(session,run)
+			);
+			CREATE TABLE IF NOT EXISTS summary_replies (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				revision INTEGER NOT NULL,
+				reply INTEGER NOT NULL,
+				PRIMARY KEY (session,reply),
+				FOREIGN KEY (session,run) REFERENCES model_turns(session,run)
 			);
 			CREATE TABLE IF NOT EXISTS handoffs (
 				session TEXT NOT NULL,
@@ -813,20 +824,25 @@ export function openSession(options: SessionOptions = {}) {
 		});
 	}
 
-	function answered(after: number): ModelMessage[] {
+	function answered(
+		after: number,
+		sources?: Map<ModelMessage, string>,
+	): ModelMessage[] {
 		const turns = db
 			.prepare(
-				"SELECT run,external,state FROM turns WHERE session=? AND position>? ORDER BY position",
+				"SELECT turns.run,external,state,model_turns.run AS recorded FROM turns LEFT JOIN model_turns USING(session,run) WHERE session=? AND position>? ORDER BY position",
 			)
 			.all(id, after);
 		const messages: ModelMessage[] = [];
 		for (const row of turns) {
 			const turn = decode(row)?.state;
 			if (turn?.status === "answered" && turn.candidate !== undefined) {
-				messages.push(
-					{ role: "user", content: turn.input },
-					{ role: "assistant", content: turn.candidate },
-				);
+				const reply: ModelMessage = {
+					role: "assistant",
+					content: turn.candidate,
+				};
+				if (row.recorded) sources?.set(reply, turn.runId);
+				messages.push({ role: "user", content: turn.input }, reply);
 			}
 		}
 		return messages;
@@ -860,29 +876,54 @@ export function openSession(options: SessionOptions = {}) {
 		return [...prior.messages, ...answered(prior.position)];
 	}
 
+	function contextHistory() {
+		const prior = summary();
+		const sources = new Map<ModelMessage, string>();
+		if (prior) {
+			const rows = db
+				.prepare(
+					"SELECT run,reply FROM summary_replies WHERE session=? AND revision=?",
+				)
+				.all(id, prior.revision);
+			for (const row of rows) {
+				const reply = prior.messages[Number(row.reply)];
+				if (reply?.role === "assistant") sources.set(reply, String(row.run));
+			}
+		}
+		const tail = answered(prior?.position ?? 0, sources);
+		return {
+			prior,
+			sources,
+			messages: [...(prior?.messages ?? []), ...tail],
+			summarized: prior !== undefined && !tail.length,
+		};
+	}
+
 	async function requestHistory(
 		{ tools, connection, verifyResult }: Replay,
 		signal: AbortSignal,
 	) {
 		signal.throwIfAborted();
-		const prior = summary();
-		const messages: ModelMessage[] = prior?.messages ?? [];
+		const { messages: plain, sources } = contextHistory();
+		const messages: ModelMessage[] = [];
 		const definitions = new Map(tools.map((tool) => [tool.name, tool]));
-		const turns = db
-			.prepare(`
+		const saved = db.prepare(`
 			SELECT run,external,state,batches,destination FROM turns
-			LEFT JOIN model_turns USING(session,run)
-			WHERE session=? AND position>? AND json_extract(state, '$.status')='answered'
-			ORDER BY position
-		`)
-			.all(id, prior?.position ?? 0);
+			JOIN model_turns USING(session,run)
+			WHERE session=? AND run=? AND json_extract(state, '$.status')='answered'
+		`);
 		const target = destination(connection);
-		for (const row of turns) {
-			const turn = decode(row);
-			if (!turn || turn.state.candidate === undefined) continue;
-			messages.push({ role: "user", content: turn.state.input });
+		for (const [i, message] of plain.entries()) {
+			const run = sources.get(message);
+			const row = run && saved.get(id, run);
+			const turn = row && decode(row);
 			if (
+				row &&
+				turn &&
 				!turn.external &&
+				plain[i - 1]?.role === "user" &&
+				turn.state.input === plain[i - 1].content &&
+				turn.state.candidate === message.content &&
 				typeof row.batches === "string" &&
 				row.destination === target
 			) {
@@ -925,13 +966,13 @@ export function openSession(options: SessionOptions = {}) {
 						);
 				}
 			}
-			messages.push({ role: "assistant", content: turn.state.candidate });
+			messages.push(message);
 		}
 		return messages;
 	}
 
 	function stageContext() {
-		const prior = summary();
+		const { prior, sources, messages, summarized } = contextHistory();
 		const lastAnswered = db
 			.prepare(`
 			SELECT run FROM turns WHERE session=? AND json_extract(state, '$.status')='answered'
@@ -954,17 +995,29 @@ export function openSession(options: SessionOptions = {}) {
 			if (!lastAnswered || !db.isOpen || !validContext(messages)) return false;
 			return save(() => {
 				if (!current()) return false;
-				db.prepare(`
+				const stored = db
+					.prepare(`
 					INSERT INTO summaries(session,run,revision,messages) VALUES(?,?,1,?)
 					ON CONFLICT(session) DO UPDATE SET run=excluded.run,revision=revision+1,messages=excluded.messages
-				`).run(id, lastAnswered.run, JSON.stringify(messages));
+					RETURNING revision
+				`)
+					.get(id, lastAnswered.run, JSON.stringify(messages));
+				check(stored, "Couldn't save the summary.");
+				db.prepare("DELETE FROM summary_replies WHERE session=?").run(id);
+				const keep = db.prepare(
+					"INSERT INTO summary_replies(session,run,revision,reply) VALUES(?,?,?,?)",
+				);
+				for (const [i, reply] of messages.entries()) {
+					const run = sources.get(reply);
+					if (run && messages[i - 1]?.role === "user")
+						keep.run(id, run, stored.revision, i);
+				}
 				return true;
 			});
 		}
-		const tail = answered(prior?.position ?? 0);
 		return {
-			messages: [...(prior?.messages ?? []), ...tail],
-			summarized: prior !== undefined && !tail.length,
+			messages,
+			summarized,
 			current,
 			commit,
 		};

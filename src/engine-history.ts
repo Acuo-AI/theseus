@@ -87,17 +87,31 @@ export function replayBatch(
 	];
 }
 
-export function exchanges(messages: ModelMessage[]) {
-	return messages.filter(
-		(message, i) =>
-			message.role !== "tool" &&
-			!message.calls?.length &&
-			!(
-				message.role === "user" &&
+export function exchanges(history: ModelMessage[]) {
+	const messages: ModelMessage[] = [];
+	const batches = new Map<ModelMessage, ModelMessage[]>();
+	let batch: ModelMessage[] = [];
+	for (const [i, message] of history.entries()) {
+		if (
+			message.role === "tool" ||
+			message.calls?.length ||
+			(message.role === "user" &&
 				message.content === continuation &&
-				messages[i - 1]?.role === "tool"
-			),
-	);
+				history[i - 1]?.role === "tool")
+		) {
+			batch.push(message);
+			continue;
+		}
+		if (
+			batch.length &&
+			message.role === "assistant" &&
+			messages.at(-1)?.role === "user"
+		)
+			batches.set(message, batch);
+		messages.push(message);
+		batch = [];
+	}
+	return { messages, batches };
 }
 
 export function visibleMessages(

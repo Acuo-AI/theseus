@@ -36,6 +36,7 @@ export async function compactConversation(
 	signal: AbortSignal,
 	upcoming?: Upcoming | number,
 	historyTokens?: number,
+	evidence?: readonly number[],
 ) {
 	try {
 		signal.throwIfAborted();
@@ -58,6 +59,7 @@ export async function compactConversation(
 			messages,
 			Math.min(limit, before - 1),
 			source,
+			evidence,
 		);
 		if (before <= limit && before <= protectedSize + tokens(background))
 			return "unchanged";

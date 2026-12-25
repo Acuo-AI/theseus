@@ -285,7 +285,7 @@ export async function clientHost(
 						onUsage?.(value);
 					},
 					guard,
-					async compactHistory(limit, signal, historyTokens) {
+					async compactHistory(limit, signal, historyTokens, evidence) {
 						if (!summary) return;
 						const result = await compactConversation(
 							session,
@@ -293,6 +293,7 @@ export async function clientHost(
 							signal,
 							limit,
 							historyTokens,
+							evidence,
 						);
 						signal.throwIfAborted();
 						reportCompaction(result, onCompaction);
