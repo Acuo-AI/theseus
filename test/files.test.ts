@@ -203,7 +203,7 @@ test("a file change claim needs an effect on the right path from the right opera
 	assert.equal(result.outcome, "unresolved");
 });
 
-test("file and document can be filenames, directories or labels", async (t) => {
+test("complete filenames stay distinct from labels, directories and shorter names", async (t) => {
 	const f = fixture(t);
 	const review = fileReview(f.project);
 	const access = f.open();
@@ -214,6 +214,15 @@ test("file and document can be filenames, directories or labels", async (t) => {
 		"file-copy.txt",
 		"document/plan.txt",
 		"plan.txt",
+		"Weekend in June.txt",
+		"The Weekend in June.txt",
+		"Trip 2026 in June.txt",
+		"June.txt",
+		"Notes from April to June.txt",
+		"Rain and sun.txt",
+		"sun.txt",
+		"Meeting at dawn.txt",
+		"dawn.txt",
 	];
 	mkdirSync(join(f.project, "document"));
 	const edits: ToolResult[] = [];
@@ -228,6 +237,8 @@ test("file and document can be filenames, directories or labels", async (t) => {
 	for (const [index, path] of paths.entries()) {
 		for (const answer of [
 			`I edited ${path}.`,
+			`I wrote ${path}.`,
+			`I saved ${path}.`,
 			`I edited the file named "${path}".`,
 			`I updated the document: ./${path}.`,
 			`I changed ${path} to show 09:00.`,
@@ -244,6 +255,125 @@ test("file and document can be filenames, directories or labels", async (t) => {
 			);
 		}
 	}
+});
+
+test("a reported replacement belongs to its full target in the same sentence", async (t) => {
+	const f = fixture(t);
+	const review = fileReview(f.project);
+	const access = f.open();
+	const save = async (path: string, oldText: string, newText: string) => {
+		writeFileSync(join(f.project, path), oldText);
+		const result = await access.call(
+			f.request("edit_file", { path, oldText, newText }),
+		);
+		assert.ok(result && result.outcome.kind === "effect");
+		return result;
+	};
+	const weekend = await save("Weekend in June.txt", "08:45", "09:20");
+	const june = await save("June.txt", "08:45", "10:00");
+	const total = await save("total.txt", "12", "34");
+	const colors = await save("colors.txt", "dark blue", "bright red");
+	for (const answer of [
+		"I updated Weekend in June.txt, changing 08:45 to 09:20.",
+		"I edited Weekend in June.txt and changed the time from 08:45 to 09:20.",
+		"I changed the time in Weekend in June.txt from 08:45 to 09:20.",
+		"I replaced 08:45 with 09:20 in Weekend in June.txt.",
+		"The time in Weekend in June.txt was changed from 08:45 to 09:20.",
+		"I edited Weekend in June.txt, setting the departure to 09:20.",
+		"I updated Weekend in June.txt, and it now shows 09:20.",
+		"I updated Weekend in June.txt, the new time is 09:20.",
+		"I updated Weekend in June.txt, 08:45 -> 09:20.",
+		"I updated Weekend in June.txt, which reads 09:20.",
+		"I updated Weekend in June.txt, now showing 09:20.",
+		"I updated Weekend in June.txt, replacing `08:45` with `09:20`.",
+	]) {
+		assert.ok(review.supported(answer, [weekend]), answer);
+		assert.equal(review.supported(answer, [june]), false, answer);
+		assert.equal(
+			review.supported(answer.replace("09:20", "10:00"), [weekend, june]),
+			false,
+			answer,
+		);
+	}
+	for (const answer of [
+		"I updated total.txt, changing 12 to 34.",
+		"I updated total.txt, setting the count to 34.",
+		"I updated total.txt and replaced 12 with 34.",
+		"I updated total.txt, moving the count from 12 to 34.",
+	]) {
+		assert.ok(review.supported(answer, [total]), answer);
+		assert.equal(
+			review.supported(answer.replace("34", "3"), [total]),
+			false,
+			answer,
+		);
+	}
+	const report =
+		'I updated colors.txt, replacing "dark blue" with "bright red".';
+	assert.ok(review.supported(report, [colors]));
+	assert.equal(
+		review.supported(report.replace("dark blue", "sky blue"), [colors]),
+		false,
+	);
+	assert.equal(
+		review.supported(report.replace("bright red", "light red"), [colors]),
+		false,
+	);
+	const notes = await save("Notes from April to June.txt", "08:45", "09:20");
+	const readme = await save("README", "08:45", "09:20");
+	assert.ok(
+		review.supported(
+			'I replaced "08:45" with "09:20" in Notes from April to June.txt.',
+			[notes],
+		),
+	);
+	assert.ok(
+		review.supported("I edited README and Weekend in June.txt.", [
+			readme,
+			weekend,
+		]),
+	);
+	assert.equal(
+		review.supported("I edited README and Weekend in June.txt.", [weekend]),
+		false,
+	);
+	assert.equal(
+		review.supported(
+			"I edited June.txt and Weekend in June.txt to show 09:20.",
+			[weekend, june],
+		),
+		false,
+	);
+	assert.ok(
+		review.supported(
+			"I edited Notes from April to June.txt and Weekend in June.txt to show 09:20.",
+			[weekend, notes],
+		),
+	);
+	const both =
+		"I updated Weekend in June.txt, changing 08:45 to 09:20, and edited June.txt, changing 08:45 to 10:00.";
+	assert.ok(review.supported(both, [weekend, june]));
+	assert.equal(
+		review.supported(both.replace("09:20", "10:00"), [weekend, june]),
+		false,
+	);
+	assert.equal(
+		review.supported(both.replace("10:00", "09:20"), [weekend, june]),
+		false,
+	);
+	assert.equal(
+		review.supported(
+			"I updated Weekend in June.txt, changing 07:00 to 09:20.",
+			[weekend],
+		),
+		false,
+	);
+	assert.ok(
+		review.supported(
+			"I updated Weekend in June.txt. The train in June.txt leaves at 10:00.",
+			[weekend],
+		),
+	);
 });
 
 test("the stated replacement must agree with the verified edit", async (t) => {
@@ -388,6 +518,8 @@ test("instructions, questions, quotations, read-only observations and ordinary r
 		"The schedule at https://example.org/timetable.txt was updated to K4.",
 		"The timetable was updated to K4. See https://example.org/timetable.txt.",
 		"I wrote a summary of update.txt.",
+		"I created a summary of update.txt.",
+		"I generated a report about Weekend in June.txt.",
 		"The guide says, “Done. I created update.txt.”",
 		'"I created update.txt."',
 		"> I created update.txt.",

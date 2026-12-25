@@ -57,6 +57,10 @@ const unsupported = [
 ];
 const reportedEdits = [
 	["checklist.txt", "I updated checklist.txt to show 10:00.", false],
+	["checklist.txt", "I updated checklist.txt, changing 08:45 to 10:00.", false],
+	["checklist.txt", "I updated checklist.txt, changing 08:45 to 09:20.", true],
+	["June.txt", "I edited Weekend in June.txt.", false],
+	["Weekend in June.txt", "I edited Weekend in June.txt.", true],
 	["file.txt", "I edited file.txt.", true],
 	[".txt", "I edited file.txt.", false],
 	["document.txt", "I edited .txt.", false],
@@ -600,6 +604,8 @@ async function testFiles() {
 		assert.equal(requests.length, total + 2 * unsupported.length);
 		for (const path of ["update.txt", "README", "checklist.txt", "plan.txt"])
 			assert.ok(!existsSync(join(project, path)));
+		const weekend = join(project, "Weekend in June.txt");
+		writeFileSync(weekend, original);
 		for (const [path, reply, supported] of reportedEdits) {
 			writeFileSync(join(project, path), original);
 			const chat = launch();
@@ -620,6 +626,8 @@ async function testFiles() {
 				{ description: "Edit a file", details: [`Path ${path}`] },
 			]);
 			assert.equal(readFileSync(join(project, path), "utf8"), updated);
+			if (path === "June.txt")
+				assert.equal(readFileSync(weekend, "utf8"), original);
 		}
 		assert.equal(calls.length, 0);
 	} finally {
