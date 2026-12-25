@@ -102,9 +102,9 @@ The second command lets a saved model request project files. By default each req
 
 Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
 
-Theseus checks the version of a project file you attached, read, created or edited during the request. It also remembers the version waiting for approval, even if you close the terminal. If someone saves the file in the meantime, ask Theseus to read it again. Check the new text before approving another edit, even if the passage you want to replace still matches.
+Theseus checks the version of a project file you attached, read, created or edited during the request. When several changes arrive together, Theseus remembers every proposed file before the first approval, even if you close the terminal. Consecutive edits to one file can build on a verified change. If someone saves the file in the meantime, ask Theseus to read it again. Check the new text before approving another edit, even if the passage you want to replace still matches.
 
-If you approved 09:20 and the reply says the time changed from 08:45 to 10:00, Theseus keeps the confirmed edit and flags the reply as unconfirmed. Check the file before trying again.
+If a reply says an attached file changed, Theseus checks for a confirmed edit to that file. If you approved 09:20 and the reply says the time changed from 08:45 to 10:00, Theseus keeps the confirmed edit and flags the reply as unconfirmed. Check the file before trying again.
 
 The standalone command checks explicit English claims like “I created update.txt” against verified changes for that request. An unsupported claim returns `unresolved`. Check the saved changes or the script's `effects` count for confirmation. Short replies like “Done” don't identify a file. Keep `~/.theseus` private. Saved requests can include attached text, and `files.sqlite` keeps file version checks, read results and receipts for recovery.
 

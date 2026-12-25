@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, mkdirSync, openSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { digest, errors, FileError, type FileTarget } from "./file-paths.ts";
@@ -110,8 +110,38 @@ export function fileRecords(root: string, directory: string) {
 		);
 	}
 
-	function propose(request: ToolRequest, file: FileTarget | FileError) {
-		remember(proposalId(key(request)), null, file);
+	function attached({ runId, outcome }: ToolResult, name: string) {
+		if (outcome.kind !== "effect" || typeof outcome.receipt.path !== "string")
+			return false;
+		const target = resource(runId, resolve(root, outcome.receipt.path));
+		const named = name && resource(runId, resolve(root, name));
+		const short = name === basename(outcome.receipt.path);
+		return use((db) => {
+			if (named) {
+				const exact = db
+					.prepare("SELECT target FROM selections WHERE id=? OR target=?")
+					.get(named, named);
+				if (exact) return exact.target === target;
+				if (!short) return false;
+			}
+			return !!db
+				.prepare("SELECT 1 FROM selections WHERE target=? LIMIT 1")
+				.get(target);
+		});
+	}
+
+	function proposedTarget(file: FileTarget | FileError) {
+		return file instanceof FileError
+			? null
+			: `write:${digest(JSON.stringify([file.target, file.parent]))}`;
+	}
+
+	function propose(
+		request: ToolRequest,
+		file: FileTarget | FileError,
+		target = file,
+	) {
+		remember(proposalId(key(request)), proposedTarget(target), file);
 	}
 
 	function read(request: ToolRequest): ToolResult | undefined {
@@ -153,10 +183,15 @@ export function fileRecords(root: string, directory: string) {
 			use((db) => {
 				const version = selectionVersion(file);
 				const proposed = db
-					.prepare("SELECT version FROM selections WHERE id=?")
+					.prepare("SELECT target,version FROM selections WHERE id=?")
 					.get(proposalId(keys));
-				if (proposed && proposed.version !== version) return true;
-				if (call.name !== "edit_file" || !target) return false;
+				const moved = !!proposed && proposed.version !== version;
+				if (
+					moved &&
+					(!proposed.target || proposed.target !== proposedTarget(file))
+				)
+					return true;
+				if (call.name !== "edit_file" || !target) return moved;
 				const last = db
 					.prepare(`
 					SELECT snapshot FROM operations
@@ -164,7 +199,17 @@ export function fileRecords(root: string, directory: string) {
 					ORDER BY rowid DESC LIMIT 1
 				`)
 					.get(path, target);
-				if (last?.snapshot) return last.snapshot !== snapshot(file);
+				const current = snapshot(file);
+				if (last?.snapshot && last.snapshot !== current) return true;
+				if (moved)
+					return !db
+						.prepare(`
+					SELECT 1 FROM operations
+					WHERE target=? AND snapshot=? AND json_extract(outcome,'$.kind')='effect'
+					LIMIT 1
+				`)
+						.get(target, current);
+				if (last?.snapshot) return false;
 				return !!db
 					.prepare(
 						"SELECT 1 FROM selections WHERE (id=? OR target=?) AND version<>? LIMIT 1",
@@ -193,6 +238,7 @@ export function fileRecords(root: string, directory: string) {
 	return {
 		read,
 		attach,
+		attached,
 		propose,
 		perform,
 		verifyResult: (result: ToolResult) =>

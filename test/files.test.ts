@@ -20,7 +20,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { attachmentContext, selectAttachment } from "../src/attachments.ts";
 import { fileReview } from "../src/file-claims.ts";
-import { fileDiagnostic, fileTools, type FileOperation } from "../src/files.ts";
+import {
+	fileActivity,
+	fileDiagnostic,
+	fileTools,
+	type FileOperation,
+} from "../src/files.ts";
 import { resultFor } from "../src/output.ts";
 import { validateBatch } from "../src/validation.ts";
 import {
@@ -205,13 +210,14 @@ test("a file change claim needs an effect on the right path from the right opera
 
 test("complete filenames stay distinct from labels, directories and shorter names", async (t) => {
 	const f = fixture(t);
-	const review = fileReview(f.project);
+	const review = fileReview(f.project, fileActivity(f.scope).attached);
 	const access = f.open();
 	const paths = [
 		"file.txt",
 		"document.txt",
 		".txt",
 		"file-copy.txt",
+		name,
 		"document/plan.txt",
 		"plan.txt",
 		"Weekend in June.txt",
@@ -228,6 +234,7 @@ test("complete filenames stay distinct from labels, directories and shorter name
 	const edits: ToolResult[] = [];
 	for (const path of paths) {
 		writeFileSync(join(f.project, path), checklist);
+		selectAttachment(f.scope, path).remember("trip");
 		const result = await access.call(
 			f.request("edit_file", { ...change, path }),
 		);
@@ -240,6 +247,10 @@ test("complete filenames stay distinct from labels, directories and shorter name
 			`I wrote ${path}.`,
 			`I saved ${path}.`,
 			`I edited the file named "${path}".`,
+			`I updated the attached ${path}.`,
+			`I updated the attached ${path}: 08:45 → 09:00.`,
+			`I changed the time in the attached ${path} from 08:45 to 09:00.`,
+			`I updated ${path}: 08:45 → 09:00.`,
 			`I updated the document: ./${path}.`,
 			`I changed ${path} to show 09:00.`,
 		]) {
@@ -388,6 +399,11 @@ test("file labels and reports of completed changes keep the precise target", asy
 	for (const reply of [
 		"The file has been saved as checklist.txt.",
 		"The document was saved to checklist.txt.",
+		"The changes are saved in checklist.txt.",
+		"The changes have just been saved in checklist.txt.",
+		"checklist.txt has now been updated.",
+		"Your edits were saved in checklist.txt.",
+		"The requested edits have been made in checklist.txt.",
 		"Saved as checklist.txt.",
 		"File saved as checklist.txt.",
 		"checklist.txt updated.",
@@ -421,6 +437,9 @@ test("file labels and reports of completed changes keep the precise target", asy
 		"The file was saved as checklist.txt with the new time of 09:00.",
 		"I updated checklist.txt. I changed the time from 08:45 to 09:00.",
 		"I updated checklist.txt. It now reads 09:00.",
+		"I updated checklist.txt: 08:45 → 09:00.",
+		"I changed checklist.txt: 08:45 -> 09:00.",
+		"I changed checklist.txt:08:45→09:00.",
 		"I updated checklist.txt. The departure time is now 09:00.",
 		"I've set the time in checklist.txt to 09:00.",
 		"The time in the file checklist.txt was changed from 08:45 to 09:00.",
@@ -449,6 +468,70 @@ test("file labels and reports of completed changes keep the precise target", asy
 		review.supported("I saved morning.txt with the time of 10:00.", [create]),
 		false,
 	);
+});
+
+test("an attachment claim needs a write to the selected target, including after resume", async (t) => {
+	const f = fixture(t);
+	const path = "checklist.txt";
+	writeFileSync(join(f.project, path), checklist);
+	selectAttachment(f.scope, path).remember("trip");
+	const other = await f.open().call(f.request("edit_file", change));
+	const selected = await f
+		.open()
+		.call(f.request("edit_file", { ...change, path }));
+	assert.ok(selected && other);
+	const review = fileReview(f.project, fileActivity(f.scope).attached);
+	for (const answer of [
+		"I updated the attached file.",
+		"I edited my attachment.",
+		"I edited the attached checklist.",
+		"I updated the uploaded file.",
+		"I updated the attached document with the time of 09:00.",
+		"The attached document was edited.",
+		"The attached file now has been edited.",
+		"The attached checklist.txt has just been updated.",
+		"The time in the attached file has now been changed from 08:45 to 09:00.",
+		"I updated the file you attached.",
+		"I updated the attached checklist.txt.",
+		"I updated the attached checklist.txt file.",
+		"I changed the time in the attached file from 08:45 to 09:00.",
+		"I changed the time in the attached checklist.txt from 08:45 to 09:00.",
+		"I saved the attached file with the new time of 09:00.",
+		"I updated the attached file: 08:45 → 09:00.",
+		"I edited the attached file. It now reads 09:00.",
+	]) {
+		assert.equal(review.supported(answer, []), false, answer);
+		assert.equal(review.supported(answer, [other]), false, answer);
+		assert.ok(review.supported(answer, [selected]), answer);
+		if (answer.includes("09:00"))
+			assert.equal(
+				review.supported(answer.replace("09:00", "10:00"), [selected, other]),
+				false,
+				answer,
+			);
+	}
+	assert.equal(
+		review.supported("I edited the attached 行程 list.txt.", [selected, other]),
+		false,
+	);
+	assert.ok(
+		review.supported("The attached file says the train leaves at 08:45.", []),
+	);
+	assert.ok(
+		review.supported("I can edit the attached file when you're ready.", []),
+	);
+	assert.ok(
+		review.supported(
+			"The attached file was created with an 08:45 departure.",
+			[],
+		),
+	);
+	const next = await f.open().call({
+		...f.request("edit_file", { path, oldText: "09:00", newText: "10:00" }),
+		runId: "next",
+	});
+	assert.ok(next);
+	assert.equal(review.supported("I edited the attached file.", [next]), false);
 });
 
 test("the stated replacement must agree with the verified edit", async (t) => {
@@ -543,6 +626,10 @@ test("a claim about an extensionless file needs a matching receipt", async (t) =
 		"I changed Makefile to 09:20.",
 	])
 		assert.equal(review.supported(sentence, []), false, sentence);
+	const result = "I updated README: `Ready` → `Go`.";
+	assert.equal(review.supported(result, []), false);
+	assert.ok(review.supported(result, [edit]));
+	assert.equal(review.supported(result.replace("Go", "Wait"), [edit]), false);
 	assert.ok(review.supported("I changed README to show `Go`.", [edit]));
 	assert.equal(
 		review.supported("I changed README to read Wait.", [edit]),
@@ -882,6 +969,60 @@ test("an intervening save, a new target, or an ambiguous edit cannot silently ov
 	});
 	assert.equal(stale.kind, "failed");
 	assert.equal(readFileSync(f.file, "utf8"), checklist + checklist);
+});
+
+test("the whole proposal is bound before an unrelated first decision", async (t) => {
+	const f = fixture(t);
+	const request = f.request("edit_file", change);
+	const calls = [{ id: "first", name: "lookup", arguments: {} }, request.call];
+	fileActivity(f.scope).propose(request.runId, calls);
+	const bus = "Train canceled\r\nBus 08:45\r\n";
+	writeFileSync(f.file, bus);
+	fileActivity(f.scope).propose(request.runId, calls);
+	const result = await f.open().call(request);
+	assert.ok(result && result.outcome.kind === "failed");
+	assert.match(result.outcome.reason, /changed/i);
+	assert.equal(readFileSync(f.file, "utf8"), bus);
+});
+
+test("sequential edits accept our verified writes and preserve an intervening save", async (t) => {
+	for (const conflict of [false, true]) {
+		const f = fixture(t);
+		const first = f.request("edit_file", change);
+		const next = f.request("edit_file", {
+			path: name,
+			oldText: "09:00",
+			newText: "10:00",
+		});
+		fileActivity(f.scope).propose(first.runId, [first.call, next.call]);
+		const saved = await f.open().call(first);
+		assert.ok(saved && saved.outcome.kind === "effect");
+		const bus = "Bus 09:00\r\n";
+		if (conflict) writeFileSync(f.file, bus);
+		const resumed = await f.open().call(next);
+		assert.ok(resumed);
+		assert.equal(resumed.outcome.kind, conflict ? "failed" : "effect");
+		assert.equal(
+			readFileSync(f.file, "utf8"),
+			conflict ? bus : checklist.replace("08:45", "10:00"),
+		);
+	}
+});
+
+test("an edit can follow a verified creation of the same file in the batch", async (t) => {
+	const f = fixture(t);
+	const path = "draft.txt";
+	const first = f.request("create_file", { path, content: checklist });
+	const second = f.request("edit_file", { ...change, path });
+	fileActivity(f.scope).propose(first.runId, [first.call, second.call]);
+	const created = await f.open().call(first);
+	assert.ok(created && created.outcome.kind === "effect");
+	const edited = await f.open().call(second);
+	assert.ok(edited && edited.outcome.kind === "effect");
+	assert.equal(
+		readFileSync(join(f.project, path), "utf8"),
+		checklist.replace("08:45", "09:00"),
+	);
 });
 
 test("a pending edit retains the target and version selected before approval", async (t) => {

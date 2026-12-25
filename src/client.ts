@@ -16,7 +16,7 @@ import {
 } from "./provider.ts";
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import type { Attachment } from "./attachments.js";
-import { fileTools, projectRead } from "./files.ts";
+import { fileActivity, fileTools, projectRead } from "./files.ts";
 import { fileReview } from "./file-claims.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
@@ -370,8 +370,11 @@ export async function perform({
 			active = selection;
 		},
 	);
-	const files =
-		selected.host || selected.tools ? undefined : fileReview(selected.project);
+	const activity =
+		selected.host || selected.tools
+			? undefined
+			: fileActivity({ project: selected.project });
+	const files = activity && fileReview(selected.project, activity.attached);
 	function checked(text: string, results = evidence.results) {
 		if (files && !files.supported(publicText(text), results))
 			evidence.unconfirmed = true;
@@ -424,7 +427,13 @@ export async function perform({
 			onDispatch,
 			async onEvent(event) {
 				if (event.kind === "candidate") event.text = checked(event.text);
-				if (event.kind === "calls") files?.reset();
+				if (event.kind === "calls" || event.kind === "resumed") {
+					activity?.propose(
+						event.runId,
+						event.kind === "calls" ? event.calls : event.pending,
+					);
+					files?.reset();
+				}
 				if (event.kind === "progress") {
 					if (resultFor(evidence, "").outcome !== "answered") return;
 					if (files) event.text = files.progress(publicText(event.text));

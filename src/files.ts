@@ -13,7 +13,7 @@ import {
 	type FileTarget,
 } from "./file-paths.ts";
 import { fileRecords } from "./file-records.ts";
-import type { Json, Tool, ToolResult } from "./index.js";
+import type { Json, Tool, ToolCall, ToolResult } from "./index.js";
 import type { ManagedTool } from "./permissions.js";
 import type { ToolRequest } from "./tools.js";
 
@@ -129,6 +129,42 @@ export function fileDiagnostic(result: ToolResult) {
 		return outcome.reason;
 }
 
+function locate(
+	space: ReturnType<typeof fileSpace>,
+	call: ToolCall,
+	creating = call.name === "create_file",
+) {
+	try {
+		return space.locate(
+			String(call.arguments.path),
+			creating ? "create" : "existing",
+		);
+	} catch (error) {
+		return failure(error);
+	}
+}
+
+export function fileActivity(scope: FileScope) {
+	const space = fileSpace(scope);
+	const records = fileRecords(space.root, space.directory);
+	return {
+		propose(runId: string, calls: readonly ToolCall[]) {
+			for (const call of calls) {
+				if (call.name !== "edit_file" && call.name !== "create_file") continue;
+				const file = locate(space, call);
+				const target =
+					call.name === "edit_file" &&
+					file instanceof FileError &&
+					file.message === errors.missing
+						? locate(space, call, true)
+						: file;
+				records.propose({ runId, call }, file, target);
+			}
+		},
+		attached: records.attached,
+	};
+}
+
 export function fileTools({
 	access = () => "ask",
 	...scope
@@ -161,14 +197,7 @@ export function fileTools({
 		function selection(request: ToolRequest) {
 			let saved = selected.get(request);
 			if (!saved) {
-				try {
-					saved = space.locate(
-						String(request.call.arguments.path),
-						name === "create_file" ? "create" : "existing",
-					);
-				} catch (error) {
-					saved = failure(error);
-				}
+				saved = locate(space, request.call);
 				selected.set(request, saved);
 			}
 			return saved;

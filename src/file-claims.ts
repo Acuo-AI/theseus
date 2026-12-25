@@ -37,26 +37,26 @@ const separator = new RegExp(
 	`(?:[,;:]\\s+|\\s+and\\s+)(?=(?:(?:I|we)(?:['’]ve| have)?|${verbs.join("|")})\\s)`,
 	"i",
 );
+const modifiers = "(?:(?:just|now|already|successfully)\\s+)*";
 const active = new RegExp(
-	"^(?:(?:done|yes|sure)[,:!]?\\s+)?(?:(?:I|we)(?:['’]ve| have)?\\s+)?(?:(?:just|now|already|successfully)\\s+)*" +
-		action +
-		"\\s+(.+)$",
+	`^(?:(?:done|yes|sure)[,:!]?\\s+)?(?:(?:I|we)(?:['’]ve| have)?\\s+)?${modifiers}${action}\\s+(.+)$`,
 	"i",
 );
-const resultAction = `(${markers.join("|")})(?=[.!]|$|\\s+(?:successfully|as|with|from|to|for|under)\\b)(.*)$`;
+const resultAction = `(${markers.join("|")})(?=[.!]|$|\\s+(?:successfully|as|with|from|to|for|under|in|on)\\b)(.*)$`;
 const passive = new RegExp(
-	"^(.+?)\\s+(?:has been|was|is|have been|were|are)\\s+(?:(?:just|now|successfully)\\s+)*" +
-		resultAction,
+	`^(.+?)\\s+${modifiers}(?:(?:has|have)\\s+${modifiers}been|was|is|were|are)\\s+${modifiers}${resultAction}`,
 	"i",
 );
 const fragment = new RegExp(`^(.+?)\\s+${resultAction}`, "i");
 const history =
-	/\b(?:was|were)\s+(?:created|generated|written|saved)\s+with\b/i;
+	/\b(?:was|were)\s+(?:created|generated|written|saved)\s+(?:with|in|on)\b/i;
 const file =
-	/^(?:(?:a|an|the|your|new|requested|existing|updated)\s+)*(?:file|document)(?=$|[\s:])(?:\s+(?:called|named)(?=$|[\s:]))?[\s:]*/i;
+	/^(?:(?:a|an|the|your|my|this|that|new|requested|existing|updated|attached|uploaded)\s+)*(?:file|document|attachment)(?=$|[\s:])(?:\s+(?:called|named)(?=$|[\s:]))?[\s:]*/i;
 
+const attachment =
+	/(?:^|\s+(?:in|inside|within|to|on|as)\s+)(?:(?:a|an|the|your|my|this|that|updated|new|requested)\s+)*(?:attached|uploaded|attachment|(?:file|document)\s+(?:(?:I|you|we)\s+)?(?:attached|uploaded))(?=$|[\s:])/i;
 const editReport =
-	/^(?:(?:a|an|the|all|your|my|our|requested|necessary|new|following|proposed)\s+)*(?:changes?|edits?|updates?|revisions?|modifications?|corrections?)\b.*?\s+(?:to|in|on|for)\s+(.+)$/i;
+	/^(?:(?:a|an|the|all|your|my|our|requested|necessary|new|following|proposed)\s+)*(?:changes?|edits?|updates?|revisions?|modifications?|corrections?)(?=\s).*?\s+(?:to|in|on|for)\s+(.+)$/i;
 const destination =
 	/^(?:(?:(?:the|a|your|new|updated)\s+)*(?:file|document|it)\s+)?(?:as|to|under)\s+(.+)$/i;
 const followup =
@@ -66,7 +66,7 @@ const locationPhrase =
 const exchange = /^(?:changed|replaced|set)$/;
 const quotedText =
 	/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^'\n]*'|\x60[^\x60\n]*\x60/g;
-const number = /(?<![\w.:])[-+]?\d+(?:(?::\d{2}){1,2}|\.\d+)?(?!\w|[.:]\d)/g;
+const number = /(?<![\w.]|\d:)[-+]?\d+(?:(?::\d{2}){1,2}|\.\d+)?(?!\w|[.:]\d)/g;
 const explicitValue = new RegExp(`${quotedText.source}|${number.source}`);
 
 const transition = new RegExp(
@@ -76,10 +76,15 @@ const transition = new RegExp(
 const pathPhrase =
 	/(^|,\s+(?:and\s+)?|\s+(?:and|in|inside|within)\s+)([^<>"'“”‘’\x60,;!?\n]+?\.\p{L}[\p{L}\p{N}_-]*)(?=$|[\s,.!;:])/giu;
 const bareName =
-	/^(?:[A-Z][A-Z0-9_-]+|[A-Z][a-zA-Z]+file)(?=$|\s+(?:file|with|for you|as requested)\b)/;
+	/^(?:[A-Z][A-Z0-9_-]+|[A-Z][a-zA-Z]+file)(?=$|:|\s+(?:file|with|for you|as requested)\b)/;
 
 type Replacement = { before?: string; after: string };
-type Claim = { target: string; verb: string; change?: Replacement };
+type Claim = {
+	target: string;
+	attached: boolean;
+	verb: string;
+	change?: Replacement;
+};
 type KnownPath = (path: string) => boolean;
 
 function nameLabel(phrase: string, labeled: boolean) {
@@ -89,10 +94,13 @@ function nameLabel(phrase: string, labeled: boolean) {
 		return label + (preposition?.[0] ?? "");
 	}
 	const article =
-		/^(?:the|a|an|your)\s+(?:(?:new|updated|requested|edited|revised|existing)\s+)*/i.exec(
+		/^(?:(?:the|a|an|your|my|this|that)\s+(?:(?:new|updated|requested|edited|revised|existing|attached|uploaded)\s+)*|(?:attached|uploaded)\s+)/i.exec(
 			phrase,
 		)?.[0];
-	return article && (labeled || !phrase.slice(article.length).includes(" "))
+	return article &&
+		(labeled ||
+			attachment.test(article) ||
+			!phrase.slice(article.length).includes(" "))
 		? article
 		: "";
 }
@@ -100,7 +108,12 @@ function nameLabel(phrase: string, labeled: boolean) {
 function namePrefix(phrase: string, known: KnownPath, labeled: boolean) {
 	if (known(phrase)) return "";
 	const label = nameLabel(phrase, labeled);
-	if (label && (file.test(phrase) || known(phrase.slice(label.length))))
+	if (
+		label &&
+		(file.test(phrase) ||
+			attachment.test(label) ||
+			known(phrase.slice(label.length)))
+	)
 		return label;
 	const reference =
 		/^(?:a|an|the|your)\s+.+?\s+(?:of|about|using|for)\s+/i.exec(phrase);
@@ -155,14 +168,18 @@ function targetOf(clean: string, verb: string, known: KnownPath) {
 		const label = phrase.replace(file, "").trim();
 		if (
 			file.test(phrase) &&
-			(!label || /^(?:with|for|successfully|using)\b/i.test(label))
+			(!label ||
+				transition.exec(label)?.index === 0 ||
+				/^(?:with|for|successfully|using|(?:I|we|you)\s+attached)\b/i.test(
+					label,
+				))
 		) {
 			if (phrase === location) return "";
 			implicit = "";
 			continue;
 		}
 		const title = label.replace(
-			/^(?:(?:a|an|the|your|new|updated|requested|edited|revised|existing)\s+)+/i,
+			/^(?:(?:a|an|the|your|my|this|that|new|updated|requested|edited|revised|existing|attached|uploaded)\s+)+/i,
 			"",
 		);
 		const titlePath = literal(title);
@@ -170,7 +187,7 @@ function targetOf(clean: string, verb: string, known: KnownPath) {
 		const quoted = /^["'“‘\x60]([^"'“”‘’\x60]+)["'”’\x60]/u.exec(title)?.[1];
 		const bare = bareName.exec(title)?.[0];
 		const plain =
-			/^[^<>"'“”‘’\x60,!?\n]+?\.[\p{L}][\p{L}\p{N}_-]*(?=\s|$|[,!])/u.exec(
+			/^[^<>"'“”‘’\x60,!?\n]*?\.[\p{L}][\p{L}\p{N}_-]*(?=\s|$|[,!:;])/u.exec(
 				title,
 			)?.[0];
 		const path = quoted ?? plain ?? bare ?? title.split(/\s+/, 1)[0];
@@ -275,12 +292,6 @@ function reportedOperation(clause: string, continuing: boolean) {
 	)
 		return;
 	const first = active.exec(statement);
-	if (
-		!first &&
-		history.test(statement) &&
-		!/\b(?:as requested|successfully|for you)\b/i.test(statement)
-	)
-		return;
 	if (first && /^set\s/i.test(statement)) return;
 	const indirect = first ? undefined : passive.exec(statement);
 	const summary = first || indirect ? undefined : fragment.exec(statement);
@@ -299,6 +310,13 @@ function reportedOperation(clause: string, continuing: boolean) {
 		return { verb: "edited", object: result };
 	}
 	const edits = editReport.exec(object)?.[1];
+	if (
+		!first &&
+		!edits &&
+		history.test(statement) &&
+		!/\b(?:as requested|successfully|for you)\b/i.test(statement)
+	)
+		return;
 	if (summary) {
 		const subject = summary[1];
 		if (/\b(?:never|not)\b|n['’]t\b/i.test(subject)) return;
@@ -337,12 +355,14 @@ function claims(text: string, known: KnownPath) {
 			);
 			for (const part of parts) {
 				const clean = part.replace(/[.,!]+$/u, "").trim();
-				const target = targetOf(clean, verb, known);
+				const attached = attachment.test(clean);
+				const target =
+					targetOf(clean, verb, known) ?? (attached ? "" : undefined);
 				const change = replacement(clean, verb, target);
 				if (target !== undefined) {
 					related = true;
 					if (!listing) targets = [];
-					const claim = { target, verb };
+					const claim = { target, attached, verb };
 					targets.push(claim);
 					if (!change) claimed.push(claim);
 					listing = true;
@@ -359,7 +379,10 @@ function claims(text: string, known: KnownPath) {
 	return claimed;
 }
 
-export function fileReview(project = process.cwd()) {
+export function fileReview(
+	project = process.cwd(),
+	matchesAttachment?: (result: ToolResult, name: string) => boolean,
+) {
 	const root = projectRoot(project);
 	let pending = "";
 	let held = false;
@@ -378,8 +401,9 @@ export function fileReview(project = process.cwd()) {
 				paths.add(resolve(root, outcome.receipt.path));
 		}
 		const known = (path: string) => paths.has(resolve(root, path));
-		return claims(answer, known).every(({ target, verb, change }) =>
-			results.some(({ call, outcome }) => {
+		return claims(answer, known).every(({ target, attached, verb, change }) =>
+			results.some((result) => {
+				const { call, outcome } = result;
 				if (
 					outcome.kind !== "effect" ||
 					(call.name !== "create_file" && call.name !== "edit_file")
@@ -391,6 +415,7 @@ export function fileReview(project = process.cwd()) {
 				)
 					return false;
 				if (!matchesReplacement(call, change)) return false;
+				if (attached) return matchesAttachment?.(result, target) ?? false;
 				return (
 					!target ||
 					[outcome.receipt.path, call.arguments.path].some(
