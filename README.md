@@ -128,6 +128,29 @@ The standalone command returns `needs_approval` before starting the program. Ope
 
 If you stop a report generator after it writes a file, the file can still exist. An exit code of zero tells you the program finished successfully. Only an independent receipt from the resource owner counts toward `effects`. If the reply is lost, resume the original conversation. Theseus can recover the saved exit status and output without running the command again. A receipt that arrives later can confirm the change even if the command failed. If Theseus can't verify what ran, the request stays unresolved. Check the file before starting a new request.
 
+## Search the web and read a page
+
+With a [model connection](docs/models.md) selected, try “Read https://docs.searxng.org/dev/search_api.html and tell me how to request JSON.” **Read a web page** works without a search service. Review the address and choose **Allow once**. If a site redirects you, check the new address before approving it. Esc leaves the decision open. Ctrl+C stops a pending request.
+
+To find pages, set `THESEUS_SEARCH_URL` to the full [SearXNG search endpoint](https://docs.searxng.org/dev/search_api.html) with JSON enabled. For example, if you run an instance on port 8080, start the terminal from that environment.
+
+```sh
+export THESEUS_SEARCH_URL=http://127.0.0.1:8080/search
+npm exec --offline -- theseus
+```
+
+If the service requires a bearer token, supply `THESEUS_SEARCH_KEY` through your environment. Keep credentials out of URLs and prompts. The key goes only to the configured endpoint. Search sends your query to that service. The selected model receives the results and any page text you choose to read.
+
+Ask “Find the SearXNG search documentation, open it and explain which response formats are available.” Check the links in the answer. Search snippets can be stale. Theseus distinguishes search matches from pages it opened and includes the final addresses after redirects. If a page fails, you can still inspect the links that worked. The reader extracts text without running page scripts. For a follow-up, refer to the previous answer or ask to open the page again for an update. Keep `~/.theseus/web.sqlite` private. It holds queries, addresses and retrieved text for recovery.
+
+Use `/tools` to show or hide **Search the web** and **Read a web page** independently. Both start with **Ask every time**. For unattended use, choose **Allow in this project** under `/permissions` for each tool you need. Page access covers web addresses requested in that project. Search permission applies to the configured endpoint. A change of search service or a redirect to another origin can require a fresh decision. Use **Revoke access** to withdraw permission.
+
+```sh
+npm exec --offline -- theseus run --format json "Open https://docs.searxng.org/dev/search_api.html and explain the format parameter."
+```
+
+If the script returns `needs_approval`, open `npm exec --offline -- theseus resume` in the same project to review the pending request.
+
 ## Run a request from a script
 
 To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
@@ -696,4 +719,4 @@ Applications pin their own versions of `@acuo/theseus`. A release becomes availa
 
 [Apache License 2.0](LICENSE)
 
-See [engine notices](THIRD-PARTY-NOTICES.md) for the adapted runtime and its dependencies.
+See [third-party notices](THIRD-PARTY-NOTICES.md) for the adapted runtime, HTML parser and their dependencies.

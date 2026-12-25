@@ -5,6 +5,8 @@ import {
 } from "node:util";
 import { approvalFields } from "./approval.ts";
 import { fileDiagnostic, fileTitle } from "./files.ts";
+import { webTitle } from "./web.ts";
+import { webLimitation } from "./web-sources.ts";
 import {
 	processDiagnostic,
 	processTitle,
@@ -25,6 +27,7 @@ type Inspect = (value: unknown) => void;
 export type Evidence = {
 	command?: ReturnType<typeof processTool>["report"];
 	unconfirmed?: boolean;
+	web?: boolean;
 	tools?: Tool[];
 	inspect?: Inspect;
 	results: ToolResult[];
@@ -114,6 +117,7 @@ export function approvalLabel(
 	const description =
 		[
 			fileTitle(tool),
+			webTitle(tool),
 			tool.description,
 			tool.schema.title,
 			tool.schema.description,
@@ -229,7 +233,7 @@ export function inputFor(prompt: string | undefined, pipe: string) {
 }
 
 export function resultFor(
-	{ results, expected, unconfirmed, command }: Evidence,
+	{ results, expected, unconfirmed, command, web }: Evidence,
 	answer?: string,
 	stop?: Exclude<Outcome, "answered">,
 	diagnostic?: string,
@@ -269,6 +273,9 @@ export function resultFor(
 				diagnostic ??
 				(status === "failed"
 					? (results.map(fileDiagnostic).find(Boolean) ?? commandFailure)
+					: undefined) ??
+				(web && (status === "failed" || status === "denied")
+					? webLimitation(results, status)
 					: undefined) ??
 				messages[status],
 		};

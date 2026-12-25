@@ -16,6 +16,7 @@ import {
 import {
 	ConnectionError,
 	createProvider,
+	protect,
 	type Usage,
 } from "../src/provider.ts";
 
@@ -49,6 +50,19 @@ const env = { MOCK_KEY: "test-value-only" };
 const call = { id: "read1", name: "shippingDate", arguments: { order: 218 } };
 const secret = "test-value-only";
 const signal = new AbortController().signal;
+
+test("model traffic keeps search and other configured tool credentials private", () => {
+	const keys = {
+		THESEUS_SEARCH_KEY: "search-demo-value",
+		TOOL_TOKEN: "tool-demo-value",
+	};
+	const guard = protect([], keys, ["TOOL_TOKEN"]);
+	for (const key of Object.values(keys)) {
+		assert.throws(() => guard.inspect({ prompt: key }), { code: "sensitive" });
+		assert.throws(() => guard.visible(key), { code: "private" });
+		assert.equal(guard.visible(key.slice(0, -1)), 0);
+	}
+});
 
 async function endpoint(
 	t: TestContext,

@@ -93,6 +93,7 @@ export function preparePreview(directory: string) {
 		"test/consumer.mts",
 		"test/engine.mjs",
 		"test/file-client.mjs",
+		"test/web-client.mjs",
 		"test/host.mjs",
 		"test/imports.mjs",
 		"test/interrupt.mjs",

@@ -203,8 +203,8 @@ export function connections({
 		return { connection: config };
 	}
 
-	function guard(active: Connection) {
-		return protect([...read().profiles, active], env);
+	function guard(active: Connection, extraNames?: Iterable<string>) {
+		return protect([...read().profiles, active], env, extraNames);
 	}
 	return {
 		parse,

@@ -105,10 +105,16 @@ function credential(config: Connection, env: NodeJS.ProcessEnv) {
 	return key;
 }
 
-export function protect(profiles: readonly Connection[], env = process.env) {
+export function protect(
+	profiles: readonly Connection[],
+	env = process.env,
+	extraNames: Iterable<string> = [],
+) {
 	const keys = new Set<string>();
-	for (const { keyEnv } of profiles) {
-		const key = keyEnv && Object.hasOwn(env, keyEnv) ? env[keyEnv] : undefined;
+	const names = new Set(["THESEUS_SEARCH_KEY", ...extraNames]);
+	for (const { keyEnv } of profiles) if (keyEnv) names.add(keyEnv);
+	for (const keyEnv of names) {
+		const key = Object.hasOwn(env, keyEnv) ? env[keyEnv] : undefined;
 		if (key) keys.add(key);
 	}
 	function normalized(plain: string) {

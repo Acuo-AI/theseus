@@ -18,6 +18,8 @@ import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import type { Attachment } from "./attachments.js";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
 import { fileReview } from "./file-claims.ts";
+import { configuredSearch, standaloneWeb, webSettings } from "./web.ts";
+import { webEngine, withoutPageLinks } from "./web-sources.ts";
 import { localCommands, type CommandClient } from "./command-client.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
@@ -73,10 +75,15 @@ function standaloneTools(
 	approve: Decision,
 	command = localCommands(scope(options), new Set()),
 ) {
-	const settings = createToolSettings({
-		...scope(options),
-		askInitially: options.tools ? undefined : projectRead,
+	const owner = scope(options);
+	const search = options.tools ? undefined : configuredSearch();
+	const choices = createToolSettings({
+		...owner,
+		askInitially: options.tools
+			? undefined
+			: (name) => projectRead(name) || name === "read_page",
 	});
+	const settings = webSettings(choices, owner, search);
 	const tools = options.tools?.({
 		project: options.project,
 		settings,
@@ -87,6 +94,7 @@ function standaloneTools(
 			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
 		}),
 		command(),
+		...standaloneWeb(settings, owner, search),
 	];
 	return createToolAccess({
 		store: session.store,
@@ -169,7 +177,10 @@ export async function clientHost(
 		const access = standaloneTools(options, session, approve, localCommand);
 		managed = access;
 		return withVisibility({
-			...createModelHost({ ...access, engine }, model),
+			...createModelHost(
+				{ ...access, engine: options.tools ? engine : webEngine(engine) },
+				model,
+			),
 			inventory: access.inventory,
 		});
 	}
@@ -389,8 +400,12 @@ export async function perform({
 			? undefined
 			: fileActivity({ project: selected.project });
 	const files = activity && fileReview(selected.project, activity);
+	evidence.web = !selected.host && !selected.tools;
 	function checked(text: string, results = evidence.results) {
-		if (files && !files.supported(publicText(text), results))
+		if (
+			files &&
+			!files.supported(withoutPageLinks(publicText(text), results), results)
+		)
 			evidence.unconfirmed = true;
 		const answer = resultFor({ ...evidence, results }, text);
 		return answer.outcome === "answered" ? answer.answer : answer.message;
