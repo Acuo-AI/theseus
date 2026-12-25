@@ -27,6 +27,29 @@ import {
 	type HostOptions,
 	type ManagedTool,
 } from "@acuo/theseus/host";
+import {
+	createAssignment,
+	type AssignmentOptions,
+	type AssignmentCommand,
+	type AssignmentEvent,
+	type Delivery,
+} from "@acuo/theseus/assignments";
+
+export async function correct(
+	options: AssignmentOptions,
+	command: AssignmentCommand,
+) {
+	const assignment = createAssignment(options);
+	const events: AssignmentEvent[] = [];
+	for await (const event of assignment.run(command)) {
+		if (await assignment.isCurrent(event)) events.push(event);
+	}
+	const saved: Delivery | undefined = await assignment.retryDelivery(
+		command.kind === "correct" ? command.nextRunId : command.runId,
+	);
+	return { events, saved };
+}
+
 const options: DshOptions = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createDshEngine(options);
 let saved: RunState | undefined;

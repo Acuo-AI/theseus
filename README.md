@@ -187,6 +187,70 @@ Every command, event and saved run carries `version` and `runId`. Choose a fresh
 
 A candidate ends generation. The caller decides what to display and checks claims against the actual results. A model saying it changed something supplies no evidence of a change.
 
+### Correct an assignment or start another
+
+Use `createAssignment` when a user can change a request while a worker is busy. Give each assignment its own ID. Start each attempt with a fresh run ID across the store and journal. The host decides whether a follow-up replaces the current request or starts separate work.
+
+```js
+import { createAssignment } from "@acuo/theseus/assignments";
+
+const options = { store, model, verifyResult, applies, recovery };
+const guide = createAssignment({ ...options, assignmentId: "guide" });
+const extra = createAssignment({ ...options, assignmentId: "second-guide" });
+const start = {
+  version: 1, runId: "beginners", kind: "start",
+  input: "Write a 200-word hiking guide for beginners.",
+  instructions: "Use verified trail facts.", tools,
+};
+const original = guide.run(start);
+await original.next();
+const { runId, revision } = (await store.load("guide")).current;
+```
+
+| User intent | Operation |
+| --- | --- |
+| Change the audience and keep the topic and length | Iterate `guide.run({ version: 1, runId, revision, kind: "correct", nextRunId: "experienced", input: "Write it for experienced hikers instead." })`. |
+| Keep both guides | Iterate `extra.run({ ...start, runId: "another", input: "Also write a 200-word hiking guide for experienced hikers." })`. |
+| Retrieve the corrected answer after a lost reply | Call `await guide.retryDelivery("experienced")`. It reads the saved answer without running the model or tools. |
+
+The assignment store loads by assignment ID. Its `commit(state, previousRevision)` must atomically compare the **assignment** revision and save the entire record, including `current` and `previous`. Zero means create. Each attempt remains a protocol 1 run with its own revision for run commands. A correction saves the previous attempt and the new input together before generation. It keeps the request and appends the correction with precedence over earlier wording. The new attempt starts with a fresh engine session.
+
+Check `await guide.isCurrent(event)` before showing progress, asking permission or delivering a result. An older worker can return `superseded`. Discard that answer and retain its receipts. A delivery retry returns `saved` with the original answer and position, `superseded` for an older attempt or `undefined` while there's no answer. The host owns actual delivery. Use the assignment ID, run ID and answer revision to recognize a repeated delivery.
+
+Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. DSH includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
+
+For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Correcting or cancelling the assignment aborts local selection, answer checks, authorization and execution on that instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
+
+Storage can publish a correction, cancellation or suspension before acknowledging it. While an asynchronous save for any of these commands is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
+
+If Iris is verified and Moss hasn't returned, the replacement suspends and emits `unresolved` with Iris in `evidence` and Moss alone in `request`. A reply that fails verification leaves the attempt unresolved, even if the reply claims the write failed. A plain `resume` checks for a newly saved receipt without repeating an inconclusive service lookup.
+
+Save the full assignment record, including `unresolved` and `deferred` when present. If Iris's receipt expires while Moss is outstanding, Iris becomes the current request and Moss stays in `deferred`. Retrying Iris won't repeat the service lookup for Moss, even if the host restarts during resume. For a user-requested check, take the latest suspended position and the current outstanding request.
+
+```js
+function retryReceipt(assignment, { version, runId, revision, request }) {
+  return assignment.run({ version, runId, revision, kind: "retryReceipt", request });
+}
+```
+
+Iterate `retryReceipt(assignment, event)` as usual. The dispatcher checks the requested receipt first, even if an earlier receipt has since expired. It counts one retry in the original journal and saves the check with the requesting run, revision and call so a lost acknowledgement won't count it twice. If proof is missing or has expired, it checks `read` and can make another authorized `lookup` for that operation alone. Before reporting a missing receipt, it checks for proof the other worker just saved. A verified replacement receipt stays in the journal, even for a result the previous run already accepted. The original run and its checkpoint remain unchanged.
+
+If two workers return proof of the same operation, Theseus keeps the first saved receipt that still verifies. A verified receipt can replace expired proof, a failed or denied reply, or an uncertain outcome. The journal retains the first failure alongside any later proof. Theseus never repeats the service lookup or write to resolve a save conflict. A user confirmation remains a user-supplied value and cannot establish a line number.
+
+The host can pause at `resumed` or `progress`. Theseus rechecks the selected facts and receipts when the host continues, before saving proposed calls or an answer and when checking delivery. If a fact expires, Theseus drops it and keeps the remaining evidence. If a receipt expires, Theseus uses refreshed proof when available or asks for the missing receipt. If `isCurrent` returns false for an earlier request for proof, reload the assignment. A late receipt may already have resolved it. A plain resume can use that receipt without another service lookup or user retry.
+
+A late receipt can also change an answer or action that was already saved. For example, a failed reply might prompt a second append. If the first worker then supplies the receipt, the earlier proposal is stale. Check `isCurrent` again before showing or granting it. The assignment dispatcher rechecks before invoking the tool. Workers sharing the same journal object receive a cancellation signal before the new receipt goes to storage. That protection also applies to a worker starting while the save is pending. A worker in another process still needs the host's check at the resource.
+
+If the current proposal is stale, `retryDelivery` has no answer to return. Reload the current assignment and send `resume` with its latest position, even if the store still shows the old answer or pending calls. Theseus keeps the input and run ID, checks for work already attempted and resumes with the current evidence. A partly completed batch keeps verified results. A missing receipt still needs reconciliation. A new operation requires a fresh grant.
+
+Keep the optional `proposal`, `restored` and `replaced` fields when saving or copying the record. They preserve the earlier evidence and checkpoint, the number of results kept after an interrupted batch, and any unused calls that a fresh decision can replace. Existing records still load.
+
+For an interrupted batch, `current.results` keeps each completed call in order, including a read that later expired. This keeps the next call aligned with its journal entry. The model and answer checks receive only results that still verify, including reads accepted in earlier batches of the corrected request. Theseus records that subset in `proposal.retained` and checks it again before dispatch or delivery. A later correction can still recover a write made after the expired read.
+
+If an interrupted worker releases a reservation before ever invoking the tool, a retry can continue the correction. Any new write needs fresh authorization.
+
+Plain `createHarness` runs and existing checkpoints keep their original format. For rollback, stop workers, retain the assignment records, journals and host receipts, and restore the previous package and lockfile. Use the earlier build for plain runs. Keep the assignment-aware build available to reconcile or finish outstanding assignments with their saved engine. Never restart a superseded attempt as new work.
+
 ### Check an answer before saving it
 
 Pass an `answers` policy to `createHarness` when the host can identify the requested facts and interpret the draft. The policy works with the default engine and DSH. Without one, the harness returns the original candidate. It never treats a grant, a progress message or a model claim as proof of a change.
@@ -394,6 +458,7 @@ Theseus records that a call may have started before handing it to a handler. If 
 * `read(request, signal)` retrieves the host's saved reply. If it returns `undefined`, an optional `lookup(request, signal)` can check the original operation with the service. The host checks current permission for each read, honors cancellation and saves any new evidence. A lookup never repeats the operation.
 * Use the same `verifyResult` as the harness. Check the run, call, arguments and outcome against independent evidence. Only a `complete` report can be submitted as a results batch. A known failure stays in the results. The first failure category for each affected call stays in `failures` across retries. A permission check that throws leaves the operation untouched. A failed check of a saved reply keeps that reply available for verification.
 * If `report.unresolved` is present, keep the verified prefix and ask only about that request. After the user answers, save their decision and call `await dispatcher.confirm(event, { ...report.unresolved, occurred }, signal)` with the current event and their boolean answer. Check that it returns true. This records a user decision separately. Delivery represents it as a value containing `{ confirmedBy: "user", occurred }`. Verify that value against the saved decision and attribute the answer to the user. It supplies no service receipt.
+* If a worker or `read` later supplies a verified receipt, delivery can use the actual receipt. Keep the optional `result` alongside `occurred` on the confirmed journal entry. The decision and confirmation count survive even when the service result differs from the user's recollection.
 * Use `dispatch` to continue. While waiting for an answer, a restart checks for a newly saved receipt without repeating the service lookup. For a user-requested retry of delivery, use `retryDelivery(event, signal)`. It can look for evidence again and never starts another operation. The report counts `userConfirmations` and `userRetries` separately and marks recovery as `assisted` after either.
 
 Keep one owner for the run and journal. If you lose the journal or are switching from ordinary dispatch mid-run, reconcile outstanding effects with the host before continuing. Starting with an empty journal in either case can repeat a write.

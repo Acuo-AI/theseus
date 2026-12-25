@@ -91,6 +91,34 @@ Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests
 
 Check the independent notebook history as well as the model's answer. Iris and Moss require exactly two attempts and two effects across all restarts. Saved receipts need no service reads. A missing receipt may require one lookup. If there's no proof, keep Iris and ask about Moss. A user decision must survive another restart and stay separate from the receipts. Stop after Iris must leave one line.
 
+### Assignment changes
+
+Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and DSH, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
+
+Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.
+
+Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. A rejected reply must leave Moss unresolved and Iris verified. After an inconclusive lookup, interrupt a plain resume at `resumed`, suspend and resume again. The service should still show one lookup and no user retries.
+
+Race the late receipt against several user retries and an error rechecking Iris. Keep the receipt, error and retry count. Expire a stored receipt and an already accepted result, then retry with fresh proof from local storage or the service. Check for one retry in the original batch, two total writes, an unchanged prior checkpoint and one corrected answer after verification.
+
+Finish the original worker during a service lookup. Check which receipt survives when both verify, when one expires and when the worker loses its reply. While waiting for Moss, expire Iris's receipt, interrupt resume and check Iris again. The service should still show one lookup for Moss. Retry on either side of a released reservation and check that only the newly authorized write runs.
+
+Delay or lose the correction acknowledgement with a handler waiting to write. Check the native cancellation signal, the saved assignment and the actual notebook. Reject a save before and after an invocation. Reload the original checkpoint and check that a completed write needs no further grant.
+
+Retry Moss while Iris has expired. Check the service and journal before restoring Iris. The retry must count once and a plain resume must reuse any proof it found. Run this in shared and separate batches. Delay the original reply through several retries, then check that a late failure and a valid receipt survive together. Try a rejected receipt save and a successful one whose acknowledgement is lost.
+
+Save a failure or denial before and after a verified receipt for the same call. Check both orders with the worker finishing during a retry. Pause at `resumed`, while saving the request for proof and at `progress`. Let the receipt arrive, expire or change. A late receipt should clear the request. No calls or answer based on expired proof should reach the host. Check the service log and the retry count even when a lookup rejects.
+
+Let a failure prompt a second append. Restore the original receipt while saving calls or the answer, during authorization, before the write and after a restart. Check that the old approval and answer are stale and the corrected request can finish. Repeat with another append already completed in the interrupted batch. Preserve that receipt, grant the remaining work separately and check the final line count after one more correction.
+
+Hold the journal acknowledgement while another worker checks its signal before writing. Correct the request again before the unused replacement call runs. Test a verified receipt arriving before and after acceptance of a user decision. Check that the original decision survives alongside the service proof. Expire a trail fact while drafting, saving and checking delivery. Keep any remaining verified facts.
+
+Pause tool selection while checking a trail fact, preparing an answer and correcting an unsupported draft. Cancel or correct the assignment. Check that the paused callback receives cancellation and the old answer cannot become current.
+
+Interrupt a replacement batch with a read before a completed append and again before an untouched append. Expire the read before resume, while answering and before delivery. Verify that the next append runs once, any completed receipt survives another correction and the answer uses only current facts. Hold a cancellation or suspension acknowledgement while a handler waits to write. Check the service ledger before and after releasing it. Reject the save and verify that the prior request can recover.
+
+Repeat with the read accepted in its own batch. Expire it while authorizing the next action, during a suspension and after the answer is saved. Check both engines with and without a late receipt. Keep the accepted call in the journal and leave its expired value out of the answer.
+
 ## Session changes
 
 Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.

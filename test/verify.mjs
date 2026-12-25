@@ -256,6 +256,7 @@ run(
 for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
+run("assignments.mjs");
 example("orders.mjs", "Order 218 ships on May 12.");
 run("orders-host.mjs");
 run("pipeline.mjs");
