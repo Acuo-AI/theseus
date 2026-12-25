@@ -710,11 +710,13 @@ To check a match, take `value` from a verified count and submit `{ ...value.sour
 
 Use the count only for questions it answers. A text match can occur in a heading or a summary. Check the actual records when totals conflict. If two bookings have the same name, check their numbers or ask which booking the user means. The [installed comparison](test/evidence.mjs) shows these steps with `selectTools` and a second worker. When reusing observations, keep checking the live grant and calling `reader.verifyResult` for the current worker.
 
-For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
+For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. Return those messages directly as `history` from the engine’s `context` callback. Theseus keeps the checks for replayed selections private. Serializing the messages alone loses those checks. Reopen the session to rebuild them after a restart.
+
+With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
 
 Theseus rechecks selected reads before answer correction and before saving an answer. An edit to the same file retires the earlier selection. The run keeps both records, including after a restart. Read the file again to answer from its new contents.
 
-If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection. Use `reader.verifyResult(result)` without history to check a current value.
+If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection, even when the two calls used different paths to that file. Use `reader.verifyResult(result)` without history to check a current value.
 
 ### Connect a host to the permission menus
 

@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
+import { rememberRead } from "./file-evidence.ts";
 import { historyState } from "./selection-checkpoint.ts";
 import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
@@ -908,7 +909,9 @@ export function openSession(options: SessionOptions = {}) {
 		signal.throwIfAborted();
 		const { messages: plain, sources } = contextHistory();
 		const messages: ModelMessage[] = [];
-		const definitions = new Map(tools.map((tool) => [tool.name, tool]));
+		const definitions = new Map(
+			tools.map((tool) => [tool.name, structuredClone(tool)]),
+		);
 		const saved = db.prepare(`
 			SELECT run,external,state,batches,destination FROM turns
 			JOIN model_turns USING(session,run)
@@ -959,13 +962,19 @@ export function openSession(options: SessionOptions = {}) {
 							visible.push(result);
 						signal.throwIfAborted();
 					}
-					if (visible.length)
-						messages.push(
-							...replayBatch(
-								visible,
-								visible.length === ids.length ? text : "",
-							),
-						);
+					if (!visible.length) continue;
+					const batch = replayBatch(
+						visible,
+						visible.length === ids.length ? text : "",
+					);
+					for (const [index, result] of visible.entries()) {
+						const tool = definitions.get(result.call.name);
+						if (tool)
+							rememberRead(batch[index + 1], result, (record) =>
+								verifyResult(record, structuredClone(tool)),
+							);
+					}
+					messages.push(...batch);
 				}
 			}
 			messages.push(message);

@@ -11,6 +11,7 @@ import type {
 	Json,
 	Model,
 	ModelContext,
+	ModelMessage,
 	ToolCall,
 	ToolResult,
 	Turn,
@@ -151,10 +152,7 @@ export function readHistory(
 			return outcome.kind === "effect" && outcome.receipt.path === path
 				? [edit]
 				: [];
-		return edit.arguments.path === path ||
-			edit.arguments.path === call.arguments.path
-			? [edit]
-			: [];
+		return [edit];
 	});
 	if (followingEdits.length)
 		return { followingEdits: structuredClone(followingEdits) };
@@ -214,32 +212,92 @@ export function afterEdits(
 	};
 }
 
+function fileValue({ call, outcome }: ToolResult, includeOrdinary: boolean) {
+	return (
+		outcome.kind === "value" &&
+		(selectedFile(call) ||
+			(includeOrdinary &&
+				call.name === "read_file" &&
+				fields(outcome.value) &&
+				typeof outcome.value.version === "string" &&
+				typeof outcome.value.content === "string"))
+	);
+}
+
+type Replay = { result: ToolResult; allowed: Adapters["verifyResult"] };
+const replay = new WeakMap<ModelMessage, Replay>();
+const views = new WeakMap<ModelMessage[], { reads: Replay[] }>();
+
+export function rememberRead(
+	message: ModelMessage,
+	result: ToolResult,
+	allowed: Adapters["verifyResult"],
+) {
+	if (fileValue(result, true))
+		replay.set(message, { result: structuredClone(result), allowed });
+}
+
+export function copyContext<T extends { history?: ModelMessage[] } | undefined>(
+	context: T,
+): T {
+	const copy = structuredClone(context);
+	if (context?.history && copy?.history) {
+		for (const [index, message] of context.history.entries()) {
+			const saved = replay.get(message);
+			if (saved) replay.set(copy.history[index], saved);
+		}
+	}
+	return copy;
+}
+
+function replayed(messages: ModelMessage[]) {
+	return messages.flatMap((message) => replay.get(message) ?? []);
+}
+
+export function historyReads(messages?: ModelMessage[]) {
+	if (!messages) return;
+	let view = views.get(messages);
+	if (!view) {
+		view = { reads: replayed(messages) };
+		views.set(messages, view);
+	}
+	return view;
+}
+
+export function retainHistory(initial?: ModelMessage[], used?: ModelMessage[]) {
+	if (!initial || initial === used) return;
+	const view = views.get(initial);
+	if (!view) return;
+	view.reads = used ? replayed(used) : [];
+	if (used) views.set(used, view);
+}
+
 export function currentReads(
 	results: ToolResult[],
 	verify: Adapters["verifyResult"],
 	signal: AbortSignal,
 	includeOrdinary = false,
+	history?: ReturnType<typeof historyReads>,
 ) {
-	const reads = results.filter(
-		({ call, outcome }) =>
-			outcome.kind === "value" &&
-			(selectedFile(call) ||
-				(includeOrdinary &&
-					call.name === "read_file" &&
-					fields(outcome.value) &&
-					typeof outcome.value.version === "string" &&
-					typeof outcome.value.content === "string")),
-	);
-	if (!reads.length) return;
+	const reads = results.filter((result) => fileValue(result, includeOrdinary));
+	if (!reads.length && !history?.reads.length) return;
 	return async () => {
-		for (const read of reads) {
-			signal.throwIfAborted();
-			try {
-				if ((await verify(structuredClone(read))) !== true) return false;
-			} catch {
+		try {
+			for (const read of reads) {
 				signal.throwIfAborted();
-				return false;
+				if ((await verify(structuredClone(read))) !== true) return false;
 			}
+			for (const { result, allowed } of history?.reads ?? []) {
+				signal.throwIfAborted();
+				if (
+					(await allowed(structuredClone(result))) !== true ||
+					(await verify(structuredClone(result))) !== true
+				)
+					return false;
+			}
+		} catch {
+			signal.throwIfAborted();
+			return false;
 		}
 		signal.throwIfAborted();
 		return true;
@@ -260,6 +318,7 @@ export function fileEvidenceModel(
 			verify,
 			signal,
 			includeOrdinary,
+			historyReads(context?.history),
 		);
 		if (!current) {
 			yield* model(turn, signal, context);
@@ -271,7 +330,7 @@ export function fileEvidenceModel(
 			return;
 		}
 		for await (const reply of model(turn, signal, context)) {
-			if (reply.kind !== "progress" && !(await current())) {
+			if (!(await current())) {
 				yield unavailable;
 				return;
 			}

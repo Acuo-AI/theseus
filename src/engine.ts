@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
+import { copyContext } from "./file-evidence.ts";
 import {
 	appendResults,
 	begin,
@@ -265,7 +266,7 @@ export function createEngine({
 			let supplied: Context | undefined;
 			async function refresh() {
 				if (!context) return;
-				supplied = structuredClone(
+				supplied = copyContext(
 					await context(structuredClone(original), active),
 				);
 				active.throwIfAborted();

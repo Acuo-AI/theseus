@@ -431,6 +431,160 @@ async function answerChecks(base, mode, stage, revoke) {
 	}
 }
 
+async function followUp(base, selected, stage, revoke) {
+	const connection = { provider: "local", model: "scripted" };
+	const file = join(base, "schedule", "departure.txt");
+	writeFileSync(file, "08:45");
+	const session = openSession({ directory: join(base, "history") });
+	const { store } = session;
+	const label = [selected, stage, revoke].join("-");
+	let access = true;
+	let share = true;
+	const reader = open(base, label, () => (access ? "allowed" : "denied"));
+	const dispatcher = createDispatcher({ store, ...reader });
+	const engine = createEngine({
+		contextTokens: 16384,
+		outputTokens: 512,
+		async context({ tools }, signal) {
+			const history = await session.requestHistory(
+				{
+					tools,
+					connection,
+					verifyResult: (record, tool) =>
+						share && reader.canReplay(record, tool),
+				},
+				signal,
+			);
+			return { history };
+		},
+	});
+	const answer = "Departure is 08:45.";
+	const question = "When is departure?";
+	let departure;
+	let corrected = 0;
+	function change() {
+		if (stage === "withdraw") share = false;
+		else if (revoke) access = false;
+		else writeFileSync(file, "12:00");
+	}
+	const adapters = {
+		store,
+		engine,
+		verifyResult: reader.verifyResult,
+		model: reader.model(async function* (turn, _, context) {
+			session.recordModel(turn.runId, context);
+			if (turn.input !== question) {
+				if (!turn.results.length)
+					yield {
+						kind: "calls",
+						calls: [
+							{
+								name: "read_file",
+								id: "departure",
+								arguments: {
+									path: "departure.txt",
+									select: { kind: "range", from: 1 },
+								},
+							},
+						],
+					};
+				else yield { kind: "candidate", text: "Ready." };
+				return;
+			}
+			assert.deepEqual(turn.results, []);
+			assert.doesNotMatch(JSON.stringify(context), /runId|checkpoint/);
+			const replay = context.history.find((message) => message.role === "tool");
+			departure = replay && JSON.parse(replay.content).content;
+			if (stage === "draft" || stage === "withdraw") change();
+			const draft = departure ? `Departure is ${departure}.` : "No evidence.";
+			if (stage === "draft") yield { kind: "progress", text: draft };
+			yield {
+				kind: "candidate",
+				text: ["correct", "fallback"].includes(stage) ? "Unknown." : draft,
+			};
+		}),
+		...(["correct", "fallback", "withdraw"].includes(stage) && {
+			answers: {
+				subjects: (turn) =>
+					turn.input !== question
+						? []
+						: [
+								{
+									kind: "fact",
+									label: "Departure",
+									sources: [
+										{ document: "Earlier selection", value: departure },
+									],
+								},
+							],
+				claims: (text) =>
+					text === answer
+						? [{ kind: "value", label: "Departure", value: departure }]
+						: undefined,
+				async correct() {
+					corrected++;
+					await Promise.resolve();
+					change();
+					if (stage === "correct") return answer;
+				},
+			},
+		}),
+	};
+	const options = selected
+		? selectTools(adapters, () => ({
+				kind: "reads",
+				reads: dispatcher.discover(),
+				current: (_, signal) => signal,
+				answer: () => "Ready.",
+			}))
+		: adapters;
+	const host = {
+		store,
+		dispatcher,
+		engine: options.engine,
+		harness: createHarness(options),
+	};
+	const ask = async (input) =>
+		runHost(
+			host,
+			await session.start(input, host, { connection, expected: [] }),
+			{
+				onEvent(event) {
+					if (event.kind === "progress")
+						assert.doesNotMatch(event.text, /08:45/);
+				},
+			},
+		);
+	try {
+		const first = await ask("Check the departure.");
+		assert.equal(first.text, "Ready.");
+		const old = store.load(first.runId).results[0];
+		if (stage === "before") change();
+		const reply = await ask(question);
+		assert.equal(reply.kind, "candidate", label);
+		assert.equal(store.load(reply.runId).candidate, reply.text, label);
+		assert.equal(departure, stage === "before" ? undefined : "08:45", label);
+		assert.equal(
+			corrected,
+			Number(["correct", "fallback"].includes(stage)),
+			label,
+		);
+		assert.equal(
+			await reader.verifyResult(old),
+			["untouched", "withdraw"].includes(stage),
+			label,
+		);
+		if (stage === "untouched") assert.equal(reply.text, answer);
+		else if (stage === "before") assert.equal(reply.text, "No evidence.");
+		else {
+			assert.match(reply.text, /couldn’t verify/, label);
+			assert.doesNotMatch(reply.text, /08:45|12:00/, label);
+		}
+	} finally {
+		session.close();
+	}
+}
+
 async function receive(base) {
 	const source = JSON.parse(readFileSync(join(base, "source.json"), "utf8"));
 	assert.deepEqual(Object.keys(source).sort(), ["path", "reference"]);
@@ -487,6 +641,13 @@ async function run(base) {
 	);
 	assert.equal(expected.length, 1);
 	await compare(base, expected);
+	for (const selected of [false, true]) {
+		for (const stage of ["before", "draft", "correct", "fallback"])
+			for (const revoke of [true, false])
+				await followUp(base, selected, stage, revoke);
+		await followUp(base, selected, "untouched", false);
+		await followUp(base, selected, "withdraw", false);
+	}
 	for (const mode of ["plain", "selected", "reuse"]) {
 		for (const stage of [
 			"draft",

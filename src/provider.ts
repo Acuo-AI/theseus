@@ -4,6 +4,7 @@ import { z } from "zod";
 import { fitHistory, structure, tokens } from "./budget.ts";
 import { modelMessages } from "./engine.ts";
 import { exchanges, visibleMessages } from "./engine-history.ts";
+import { retainHistory } from "./file-evidence.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -799,6 +800,7 @@ export function prepareProvider(
 			checked = true;
 			if (next) {
 				past = await read(next);
+				retainHistory(context?.history, past);
 				prepared = prepareWith(past);
 				guard.inspect(prepared.body);
 			}
@@ -842,6 +844,7 @@ export function prepareProvider(
 			const fitted = isDeepStrictEqual(messages, current.messages)
 				? kept.flatMap((message) => [...(restored.get(message) ?? []), message])
 				: refreshed;
+			retainHistory(context?.history, fitted);
 			prepared = prepareWith(fitted);
 			if (prepared.remaining < 0) throw new ConnectionError("context");
 			guard.inspect(prepared.body);

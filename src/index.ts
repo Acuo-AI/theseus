@@ -11,6 +11,7 @@ import { activeInspection, measuredModel } from "./inspection.ts";
 import {
 	afterEdits,
 	currentReads,
+	historyReads,
 	readHistory,
 	supersededReads,
 	unavailableFile,
@@ -691,8 +692,11 @@ export function createHarness({
 			}
 			if (visible) session.originalTools = copy(turn.tools);
 			const retired = supersededReads(state.results);
+			let history: ReturnType<typeof historyReads>;
 			const source: Model = (request, step, context) => {
 				const view = afterEdits(currentTurn(request), context, retired);
+				if (context?.purpose === "conversation")
+					history = historyReads(context.history);
 				return model(view.turn, step, view.context);
 			};
 			for await (const output of engine(
@@ -743,6 +747,7 @@ export function createHarness({
 						verifyResult,
 						signal,
 						true,
+						history,
 					);
 					if (policy) {
 						const answer = await reconcile(

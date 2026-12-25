@@ -35,7 +35,7 @@ import {
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import { appendAttachments, type Attachment } from "./attachments.ts";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
-import { fileEvidenceModel } from "./file-evidence.ts";
+import { fileEvidenceModel, retainHistory } from "./file-evidence.ts";
 import { mcpReceipts, mcpTools, type McpPolicy } from "./mcp-tools.ts";
 import { McpError } from "./mcp-settings.ts";
 import { fileReview } from "./file-claims.ts";
@@ -332,6 +332,7 @@ export async function clientHost(
 					history:
 						context.history && visibleMessages(context.history, permitted),
 				};
+				retainHistory(context?.history, visible?.history);
 				if (visible) session.recordModel(turn.runId, visible);
 				return driver.model({ ...turn, tools, results }, signal, visible);
 			};

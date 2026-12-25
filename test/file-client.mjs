@@ -400,7 +400,7 @@ async function testFiles() {
 		requests.push(body);
 		const next = calls.shift();
 		if (!next) return res.writeHead(400).end();
-		next.beforeReply?.();
+		await next.beforeReply?.();
 		const delta = next.name
 			? {
 					tool_calls: (next.batch ?? [next]).map(({ name, args }, index) => ({
@@ -1016,7 +1016,38 @@ async function testFiles() {
 		await withdraw.see(idle);
 		await withdraw.see("Can run now  Read a file", "/permissions\r");
 		await withdraw.see("> Revoke access", "\x1b[B\x1b[B\r");
-		await withdraw.see("Access revoked  Read a file", "\r");
+		for (const mode of ["change", "revoke"]) {
+			writeFileSync(plan, updated);
+			const chat = launch();
+			await chat.see(idle);
+			request("read_file", {
+				path: filename,
+				select: { kind: "range", from: 1 },
+			});
+			answer("Ready.");
+			await chat.see("Ready.", "Check the first departure.\r");
+			await chat.see(idle);
+			const session = preview().summary.id;
+			calls.push({
+				content: "The train leaves at 09:20.",
+				async beforeReply() {
+					assert.equal(lastRead().content, "Train 09:20\r\n");
+					assert.doesNotMatch(
+						JSON.stringify(requests.at(-1)),
+						/Platform three|runId|checkpoint/,
+					);
+					if (mode === "change") writeFileSync(plan, original);
+					else await withdraw.see("Access revoked  Read a file", "\r");
+				},
+			});
+			await chat.see("I couldn’t verify that file.", `${question}\r`);
+			await chat.see(idle);
+			assert.doesNotMatch(await chat.leave(), /The train leaves at 09:20/);
+			assert.match(
+				previewSession(scope, session).at(-1).answer,
+				/couldn’t verify/,
+			);
+		}
 		await withdraw.see(idle);
 		await withdraw.leave();
 		request("read_file", { path: filename });

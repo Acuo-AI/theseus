@@ -39,7 +39,14 @@ import { createEngine } from "../src/engine.ts";
 import { openSession } from "../src/sessions.ts";
 import { runHost } from "../src/host.ts";
 import { createFileReader, selectTools } from "../src/selection.ts";
-import { fileEvidenceModel } from "../src/file-evidence.ts";
+import {
+	copyContext,
+	currentReads,
+	fileEvidenceModel,
+	historyReads,
+	rememberRead,
+	retainHistory,
+} from "../src/file-evidence.ts";
 import { Inspection } from "../src/inspection.ts";
 import { record } from "../src/inspection-record.ts";
 import { describeRun } from "../src/inspection-view.ts";
@@ -2393,21 +2400,82 @@ test("an edit proves the earlier selection was replaced only for that recorded o
 	assert.ok(fresh && fresh.outcome.kind === "value");
 	writeFileSync(f.file, "changed separately");
 	assert.equal(await check(fresh, edit.call), false);
+	const pending = f.request("edit_file", { ...change, path: f.file });
+	assert.equal(await check(fresh, pending.call), false);
 	f.settings.change("read_file", f.settings.read("read_file"), {
 		mode: "revoke",
 	});
 	assert.equal(await check(read, edit.call), false);
 });
 
+test("retained selections keep their original runs when two calls share an ID", async (t) => {
+	const f = fixture(t);
+	const access = f.open();
+	const other = "next.txt";
+	writeFileSync(join(f.project, other), "Next train");
+	const history = [];
+	for (const path of [name, other]) {
+		const req = f.request("read_file", {
+			path,
+			select: { kind: "range", from: 1 },
+		});
+		const result = await access.call({
+			runId: path,
+			call: { ...req.call, id: "line" },
+		});
+		assert.ok(result && result.outcome.kind === "value");
+		const message = {
+			role: "tool" as const,
+			content: JSON.stringify(result.outcome.value),
+			callId: result.call.id,
+		};
+		rememberRead(message, result, access.verifyResult);
+		history.push(message);
+	}
+	const model = copyContext({ history });
+	const current = currentReads(
+		[],
+		access.verifyResult,
+		signal,
+		true,
+		historyReads(model.history),
+	);
+	assert.ok(current && (await current()));
+	writeFileSync(f.file, "Revised departure");
+	assert.equal(await current(), false);
+	const shorter = model.history.slice(1);
+	retainHistory(model.history, shorter);
+	assert.equal(await current(), true);
+	unlinkSync(join(f.project, other));
+	assert.equal(await current(), false);
+	retainHistory(shorter, []);
+	assert.equal(await current(), true);
+});
+
 test("selected reads retire across a batch, a later approval and a restarted journal", async (t) => {
 	for (const selected of [false, true]) {
-		for (const mode of ["batch", "separate", "journal"]) {
+		for (const mode of [
+			"batch",
+			"separate",
+			"journal",
+			"relative",
+			"absolute",
+			"same",
+		]) {
 			const f = fixture(t);
 			const { call: read } = f.request("read_file", {
 				path: name,
 				select: { kind: "range", from: 1 },
 			});
-			const { call: edit } = f.request("edit_file", change);
+			const { call: edit } = f.request("edit_file", {
+				...change,
+				path:
+					mode === "relative"
+						? `./${name}`
+						: mode === "absolute"
+							? f.file
+							: name,
+			});
 			const { call: later } = f.request("create_file", {
 				path: "notice.txt",
 				content: "Ready.",
@@ -2445,7 +2513,10 @@ test("selected reads retire across a batch, a later approval and a restarted jou
 							yield { kind: "calls", calls };
 						} else if (!has(edit)) {
 							assert.ok(has(read));
-							yield { kind: "calls", calls: [edit] };
+							yield {
+								kind: "calls",
+								calls: mode === "separate" ? [edit] : [edit, later],
+							};
 						} else {
 							assert.equal(has(read), false);
 							assert.doesNotMatch(JSON.stringify(context), /train time 08:45/);

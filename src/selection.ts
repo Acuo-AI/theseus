@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { fileEvidenceModel, supersededReads } from "./file-evidence.ts";
+import {
+	copyContext,
+	fileEvidenceModel,
+	supersededReads,
+} from "./file-evidence.ts";
 import { fileTitle, fileTools } from "./files.ts";
 import { createToolPolicy, type ApproveTool } from "./permissions.ts";
 import { createToolSettings } from "./tool-settings.ts";
@@ -423,7 +427,7 @@ function modelInput(
 	advice?: string,
 ) {
 	const view = structuredClone(request);
-	const messages = structuredClone(context);
+	const messages = copyContext(context);
 	if (advice) {
 		view.instructions = [view.instructions, advice].filter(Boolean).join("\n");
 		messages?.messages.unshift({ role: "system", content: advice });
