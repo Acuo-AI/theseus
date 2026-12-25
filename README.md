@@ -108,6 +108,26 @@ If a reply says both attachments changed, Theseus checks for a confirmed edit to
 
 The standalone command checks explicit English claims like “I created update.txt” against verified changes for that request. An unsupported claim returns `unresolved`. Check the saved changes or the script's `effects` count for confirmation. Short replies like “Done” don't identify a file. Keep `~/.theseus` private. Saved requests can include attached text, and `files.sqlite` keeps file version checks, attachment identifiers, edit positions, read results and receipts for recovery.
 
+## Run a local command
+
+In a standalone conversation, ask “Run `node --version` in this project.” Check the executable, each quoted argument and the working directory. Press Enter on **Decline** or select **Allow once**. The decision covers only this invocation. Use `/tools` to hide **Run a local command** or `/permissions` to revoke access.
+
+The folder defaults to the project. To use a subfolder, ask “Run `node --version` in the folder named Build Tools.” Theseus starts the program directly. Spaces, redirections and wildcard characters inside an argument stay literal. If a command needs a shell, review the interpreter and its arguments too.
+
+Output and error output appear as they arrive. Theseus quotes control characters, keeps your keyboard connected to the conversation and checks the exit status. A program that prints “success” and exits with code 7 still fails. Press Ctrl+C to stop a running command and its children. You can send the next message in the same terminal.
+
+Approved commands run with your account's access. Theseus leaves configured service credentials out of the child's environment. The program can still read files and use the network. Output can go to the selected model. Keep credentials out of command arguments and protect the saved conversation and `~/.theseus/commands.sqlite`.
+
+For a script, try the same request with a [saved model](docs/models.md).
+
+```sh
+npm exec --offline -- theseus run --format json "Run node --version in this project."
+```
+
+The standalone command returns `needs_approval` before starting the program. Open `theseus resume` in the same project, select the conversation and press Enter to decide. A [host with permission for that exact command](#connect-a-host-to-the-permission-menus) can run it unattended. Text mode sends progress to stderr and the answer to stdout. JSON Lines sends quoted output as progress. Both JSON formats include a `commands` array for verified runs. Each entry contains `stdout`, `stderr`, `exitCode` and, when applicable, the terminating `signal`.
+
+If you stop a report generator after it writes a file, the file can still exist. An exit code of zero tells you the program finished successfully. Only an independent receipt from the resource owner counts toward `effects`. If the reply is lost, resume the original conversation. Theseus can recover the saved exit status and output without running the command again. A receipt that arrives later can confirm the change even if the command failed. If Theseus can't verify what ran, the request stays unresolved. Check the file before starting a new request.
+
 ## Run a request from a script
 
 To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
@@ -505,6 +525,26 @@ Each entry pairs a public `title` and `handler` with the owner's checks.
 * Provide `read`, optional `lookup` and `verifyResult` for the owner's evidence. Use `onDenied` to record a blocked call in the owner's ledger as well. A denial can't stand in for an unknown result.
 
 Hosts that decide access directly can keep their existing handlers and `approve` callback. Without an inventory, the menus list their public tools as managed by the host.
+
+The CLI also supplies `localCommand` to `createHost`. To use the same [command handler](#run-a-local-command) with your own rules, include its return value in the list you pass to `manageTools`. This example allows one version check. It asks for a decision on other commands.
+
+```js
+import { realpathSync } from "node:fs";
+
+const project = realpathSync.native(process.cwd());
+const node = realpathSync.native(process.execPath);
+const command = localCommand({
+  access(invocation) {
+    if (!invocation) return "ask";
+    const { executable, path, args, cwd } = invocation;
+    return executable === "node" && path === node && cwd === project &&
+      args.length === 1 && args[0] === "--version" ? "allowed" : "ask";
+  },
+});
+const policy = manageTools(() => [command]);
+```
+
+For a change your service can verify, supply `lookupChange(request)` alongside `access`. Look up the original run and call in the service's own records. Return `{ runId, call, receipt }` with the matching arguments and a nonempty receipt for the completed change. If the reply is lost before the host has a receipt, recovery can check the original operation again. A lookup must never repeat the command. Without a receipt, leave the effect unconfirmed. The [installed host](test/process-host.mjs) exercises both a lost reply and Stop after a write.
 
 ### Recover interrupted work
 

@@ -5,6 +5,11 @@ import {
 } from "node:util";
 import { approvalFields } from "./approval.ts";
 import { fileDiagnostic, fileTitle } from "./files.ts";
+import {
+	processDiagnostic,
+	processTitle,
+	type processTool,
+} from "./processes.ts";
 import type { Tool, ToolCall, ToolResult } from "./index.js";
 import type { ApprovalLabel } from "./sessions.js";
 
@@ -18,12 +23,16 @@ export type RunSettings = {
 export type Format = "text" | "json" | "jsonl";
 type Inspect = (value: unknown) => void;
 export type Evidence = {
+	command?: ReturnType<typeof processTool>["report"];
 	unconfirmed?: boolean;
 	tools?: Tool[];
 	inspect?: Inspect;
 	results: ToolResult[];
 	expected: Pick<ToolCall, "name" | "arguments">[];
 };
+export function commandReports({ command, results }: Evidence) {
+	return results.flatMap((result) => command?.(result) ?? []);
+}
 export const exitStatus = {
 	answered: 0,
 	failed: 1,
@@ -100,6 +109,8 @@ export function approvalLabel(
 	inspect?: Inspect,
 ): ApprovalLabel | undefined {
 	if (!tool) return;
+	const command = processTitle(tool);
+	if (command) return { description: command, details: [] };
 	const description =
 		[
 			fileTitle(tool),
@@ -218,13 +229,16 @@ export function inputFor(prompt: string | undefined, pipe: string) {
 }
 
 export function resultFor(
-	{ results, expected, unconfirmed }: Evidence,
+	{ results, expected, unconfirmed, command }: Evidence,
 	answer?: string,
 	stop?: Exclude<Outcome, "answered">,
 	diagnostic?: string,
 ) {
 	const changes = results.filter((r) => r.outcome.kind === "effect");
 	const effects = changes.length;
+	const commandFailure = command
+		? results.map((result) => processDiagnostic(result, command)).find(Boolean)
+		: undefined;
 	const missing = expected.some((expectedCall) => {
 		const found = changes.findIndex(
 			({ call }) =>
@@ -239,7 +253,7 @@ export function resultFor(
 		stop ??
 		(results.some((r) => r.outcome.kind === "denied")
 			? "denied"
-			: results.some((r) => r.outcome.kind === "failed")
+			: commandFailure || results.some((r) => r.outcome.kind === "failed")
 				? "failed"
 				: missing || unconfirmed
 					? "unresolved"
@@ -254,7 +268,7 @@ export function resultFor(
 			message:
 				diagnostic ??
 				(status === "failed"
-					? results.map(fileDiagnostic).find(Boolean)
+					? (results.map(fileDiagnostic).find(Boolean) ?? commandFailure)
 					: undefined) ??
 				messages[status],
 		};

@@ -20,7 +20,9 @@ import {
 import { FileError } from "./file-paths.ts";
 import { toolActions } from "./tool-actions.ts";
 import { observe } from "./run.ts";
+import { outputLine } from "./process-child.ts";
 import {
+	commandReports,
 	exitStatus,
 	messages,
 	publicText,
@@ -186,6 +188,7 @@ export class Terminal {
 	session?: Conversation;
 	private menu?: Menu;
 	private transcript: string[] = [];
+	private readonly commandLog = new Map<number, string[]>();
 	private attachments: Attachment[] = [];
 	private pastedPath?: string;
 	private work: string[] = [];
@@ -319,7 +322,11 @@ export class Terminal {
 		const last = session.lastTurn();
 		this.transcript = session
 			.transcript()
-			.flatMap((turn) => [`> ${publicText(turn.input)}`, outcomeText(turn)]);
+			.flatMap((turn, index) => [
+				`> ${publicText(turn.input)}`,
+				...(this.commandLog.get(index) ?? []),
+				outcomeText(turn),
+			]);
 		this.pending =
 			!!last && last.status !== "answered" && last.status !== "cancelled";
 		this.replaceable = this.pending && session.canReplacePrompt();
@@ -343,6 +350,7 @@ export class Terminal {
 		if (id && this.session?.id === id) return;
 		const next = openConversation(this.options, { id });
 		try {
+			this.commandLog.clear();
 			this.restore(next);
 		} catch (error) {
 			next.close();
@@ -436,6 +444,11 @@ export class Terminal {
 			completed = await perform({
 				evidence,
 				onDispatch: view.dispatch,
+				onOutput: ({ text }) => {
+					if (signal.aborted || controller !== this.active) return;
+					this.work.push(text);
+					this.draw();
+				},
 				options: this.options,
 				session,
 				input,
@@ -491,6 +504,17 @@ export class Terminal {
 			this.menu = undefined;
 			this.work = [];
 			const { outcome } = view.finish(completed, signal.aborted, session);
+			const output = commandReports(evidence).flatMap(
+				({ stdout, stderr, exitCode }) => [
+					...(stdout ? [outputLine("stdout", stdout)] : []),
+					...(stderr ? [outputLine("stderr", stderr)] : []),
+					...(exitCode === 0 && !signal.aborted
+						? ["The command exited with code 0."]
+						: []),
+				],
+			);
+			if (output.length)
+				this.commandLog.set(session.transcript().length - 1, output);
 			this.restore(session);
 			if (outcome === "unresolved" && completed?.kind === "pending")
 				this.notice = messages.unresolved;

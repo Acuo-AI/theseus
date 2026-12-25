@@ -24,9 +24,13 @@ import type {
 } from "./tools.js";
 
 import type { ManagedTool, ToolChoice } from "./permissions.js";
+import type { ProcessOptions } from "./processes.js";
 export type { ManagedTool, ToolChoice } from "./permissions.js";
 
 export interface HostOptions {
+	localCommand?(
+		policy?: Pick<ProcessOptions, "access" | "lookupChange">,
+	): ManagedTool;
 	manageTools?(tools: () => readonly ManagedTool[]): Omit<
 		RecoveryOptions,
 		"store" | "journal"

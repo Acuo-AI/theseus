@@ -49,7 +49,14 @@ export function interactive(options, ...args) {
 		if (!status) send("\x04");
 		const [code] = await done;
 		assert.equal(code, status, errors);
-		assert.doesNotMatch(screen, /private|786501|Obsolete reply/);
+		const cwd = options.cwd;
+		const visible = cwd?.includes("private")
+			? stripVTControlCharacters(screen)
+					.replaceAll(/\\+/g, "/")
+					.replaceAll(cwd.replaceAll("\\", "/"), "")
+			: screen;
+		assert.doesNotMatch(visible, /private/);
+		assert.doesNotMatch(screen, /786501|Obsolete reply/);
 		assert.ok(!screen.includes("\x1b[33m"));
 		assert.ok(screen.endsWith("\x1b[?2004l\x1b[?25h\x1b[?1049l"));
 		assert.equal(errors.length > 0, status !== 0, errors);

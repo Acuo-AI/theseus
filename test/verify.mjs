@@ -264,6 +264,7 @@ example("orders.mjs", "Order 218 ships on May 12.");
 run("orders-host.mjs");
 run("pipeline.mjs");
 run("permissions-client.mjs");
+run("process-client.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
 run("terminal.mjs");

@@ -3,8 +3,11 @@ import { buffer } from "node:stream/consumers";
 import { attachmentContext, selectAttachment } from "./attachments.ts";
 import { FileError, textContent } from "./file-paths.ts";
 import { isDeepStrictEqual } from "node:util";
+import { quote } from "./process-command.ts";
+import type { ProcessOutput } from "./process-child.js";
 import {
 	approvalLabel,
+	commandReports,
 	unconfirmedText,
 	messages,
 	exitStatus,
@@ -45,8 +48,13 @@ export function observe(evidence: Evidence, format?: Format) {
 	let sawCandidate = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
 	const emit = (item: object) => {
-		if (format === "jsonl") console.log(JSON.stringify(item));
+		if (format === "jsonl") console.log(quote(item));
 	};
+	function progress(message: string) {
+		if (!message) return;
+		if (format === "text") console.error(message);
+		emit({ type: "progress", message });
+	}
 	function accept(results: Evidence["results"], partial = false) {
 		for (const [index, result] of results.entries()) {
 			if (
@@ -61,6 +69,9 @@ export function observe(evidence: Evidence, format?: Format) {
 		batch = undefined;
 	}
 	return {
+		output({ text }: ProcessOutput) {
+			progress(text);
+		},
 		approval(request: ToolRequest) {
 			if (
 				request.runId !== runId ||
@@ -98,13 +109,9 @@ export function observe(evidence: Evidence, format?: Format) {
 					pending = undefined;
 					accept(event.results);
 					break;
-				case "progress": {
-					const message = publicText(event.text);
-					if (!message) break;
-					if (format === "text") console.error(message);
-					emit({ type: "progress", message });
+				case "progress":
+					progress(publicText(event.text));
 					break;
-				}
 			}
 		},
 		finish(result?: HostResult, aborted = false, session?: Conversation) {
@@ -197,7 +204,10 @@ export async function run(args: string[]) {
 		if (format === "text") {
 			if (result.outcome === "answered") console.log(result.answer);
 			else console.error(result.message);
-		} else console.log(JSON.stringify(result));
+		} else {
+			const commands = commandReports(evidence);
+			console.log(quote(commands.length ? { ...result, commands } : result));
+		}
 		return exitStatus[result.outcome];
 	};
 	const fail = (status: Exclude<Outcome, "answered">, message?: string) =>
@@ -236,6 +246,7 @@ export async function run(args: string[]) {
 					approve: () => undefined,
 					evidence,
 					onDispatch: view.dispatch,
+					onOutput: view.output,
 					onEvent: view.event,
 				});
 			} catch (error) {

@@ -18,6 +18,7 @@ import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import type { Attachment } from "./attachments.js";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
 import { fileReview } from "./file-claims.ts";
+import { localCommands, type CommandClient } from "./command-client.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
 import {
@@ -70,17 +71,23 @@ function standaloneTools(
 	options: ClientOptions,
 	session: Conversation,
 	approve: Decision,
+	command = localCommands(scope(options), new Set()),
 ) {
 	const settings = createToolSettings({
 		...scope(options),
 		askInitially: options.tools ? undefined : projectRead,
 	});
-	const tools =
-		options.tools?.({ project: options.project, settings, approve }) ??
-		fileTools({
+	const tools = options.tools?.({
+		project: options.project,
+		settings,
+		approve,
+	}) ?? [
+		...fileTools({
 			project: options.project,
 			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
-		});
+		}),
+		command(),
+	];
 	return createToolAccess({
 		store: session.store,
 		journal: session.journal,
@@ -101,6 +108,7 @@ export async function clientHost(
 		inspect: (value: unknown) => void,
 		prepare: Preflight,
 	) => void,
+	commands?: CommandClient,
 ): Promise<Host> {
 	const profiles = connections();
 	const history = session.history();
@@ -115,6 +123,8 @@ export async function clientHost(
 		}
 		return decide(request, signal, target);
 	};
+	const active = new Set<string>();
+	const localCommand = localCommands(scope(options), active, commands);
 	let problem: ConnectionError | undefined;
 	let managed: ReturnType<typeof createToolPolicy> | undefined;
 	function withVisibility(host: Host): Host {
@@ -139,6 +149,7 @@ export async function clientHost(
 			const selected = options.selection ?? {
 				connection: profiles.resolve(options.model),
 			};
+			if (selected.connection.keyEnv) active.add(selected.connection.keyEnv);
 			const guard = profiles.guard(selected.connection);
 			const driver = modelDriver(selected, {
 				history,
@@ -155,7 +166,7 @@ export async function clientHost(
 	}
 	if (!options.host) {
 		const { model, engine } = connectModel();
-		const access = standaloneTools(options, session, approve);
+		const access = standaloneTools(options, session, approve, localCommand);
 		managed = access;
 		return withVisibility({
 			...createModelHost({ ...access, engine }, model),
@@ -181,6 +192,7 @@ export async function clientHost(
 			sessionId: session.id,
 			history,
 			approve: prompt,
+			localCommand,
 			manageTools(tools) {
 				managed = createToolPolicy({
 					tools,
@@ -317,18 +329,19 @@ export async function perform({
 	onEvent,
 	onDispatch,
 	onUsage,
+	onOutput,
 	evidence = { results: [], expected: [] },
-}: RunOptions & {
-	options: ClientOptions;
-	session: Conversation;
-	evidence?: Evidence;
-	onUsage?: (usage: Usage) => void;
-	input?: string;
-	replacePrompt?: boolean;
-	context?: string;
-	attachments?: readonly Attachment[];
-	approve: Decision;
-}) {
+}: RunOptions &
+	CommandClient & {
+		options: ClientOptions;
+		session: Conversation;
+		onUsage?: (usage: Usage) => void;
+		input?: string;
+		replacePrompt?: boolean;
+		context?: string;
+		attachments?: readonly Attachment[];
+		approve: Decision;
+	}) {
 	signal?.throwIfAborted();
 	const saved = input === undefined ? session.pendingSettings() : undefined;
 	const selected = saved
@@ -369,6 +382,7 @@ export async function perform({
 			check = inspect;
 			active = selection;
 		},
+		{ evidence, onOutput },
 	);
 	const activity =
 		selected.host || selected.tools
