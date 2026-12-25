@@ -24,6 +24,14 @@ import {
 	type FileTarget,
 } from "./file-paths.ts";
 import type { ToolCall } from "./index.js";
+import type { ManagedTool } from "./permissions.js";
+
+type Access = Parameters<ManagedTool["handler"]["execute"]>[1];
+
+export function checkAccess(context: Access) {
+	if (context.signal.aborted || !context.permitted())
+		throw new FileError(errors.denied);
+}
 
 function valid(input: unknown): string {
 	if (
@@ -49,7 +57,7 @@ export function editBytes(target: FileTarget, args: ToolCall["arguments"]) {
 	const before = adapt(args.oldText);
 	const after = adapt(args.newText);
 	const index = text.indexOf(before);
-	if (!before || index === -1 || index !== text.lastIndexOf(before))
+	if (index === -1 || index !== text.lastIndexOf(before))
 		throw new FileError(errors.ambiguous);
 	return encode(
 		text.slice(0, index) + after + text.slice(index + before.length),
@@ -63,12 +71,12 @@ function matches(expected: BigIntStats, actual?: BigIntStats) {
 export async function saveFile(
 	target: FileTarget,
 	bytes: Buffer,
-	check: () => void,
+	context: Access,
 	inspect: (path?: string) => FileTarget,
 ) {
 	const folder = dirname(target.target);
 	const path = join(folder, `.theseus-${randomUUID()}`);
-	check();
+	checkAccess(context);
 	target.current();
 	if (target.info) accessSync(target.target, constants.W_OK);
 	const fd = openSync(path, "wx", 0o600);
@@ -84,12 +92,13 @@ export async function saveFile(
 			closeSync(fd);
 		}
 		await setImmediate();
-		check();
+		if (!(await context.recheck())) throw new FileError(errors.denied);
+		checkAccess(context);
 		target.current();
 		const pending = inspect(path);
 		if (!matches(staged, pending.info) || !pending.read().equals(bytes))
 			throw new FileError(errors.changed);
-		check();
+		checkAccess(context);
 		target.current();
 		pending.current();
 		if (target.info) renameSync(path, target.target);
@@ -105,7 +114,14 @@ export async function saveFile(
 			!actual.read().equals(bytes)
 		)
 			throw new FileError(errors.verify);
-		return { path: target.name, sha256: digest(bytes), bytes: bytes.length };
+		return {
+			receipt: {
+				path: target.name,
+				sha256: digest(bytes),
+				bytes: bytes.length,
+			},
+			verified: actual,
+		};
 	} catch {
 		throw new FileError(errors.verify);
 	}

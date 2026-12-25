@@ -1,0 +1,543 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { text } from "node:stream/consumers";
+import { listSessions, previewSession } from "@acuo/theseus/sessions";
+import { interactive } from "./terminal-client.mjs";
+
+const [base, check] = process.argv.slice(2);
+const home = join(base, "home");
+const project = join(base, "journey");
+const profile = join(home, ".theseus");
+const scope = { project, directory: join(profile, "sessions") };
+const options = {
+	cwd: project,
+	env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1" },
+	timeout: 30000,
+};
+const bin = resolve("node_modules/@acuo/theseus/.build/cli.js");
+const launch = (...args) => interactive(options, ...args);
+const idle = "Ctrl+D to exit.";
+const filename = "時刻 checklist.txt";
+const original = "Train 08:45\r\nPlatform three\r\n";
+const updated = original.replace("08:45", "09:20");
+const plan = join(project, filename);
+const draft = join(project, "new note.txt");
+const draftBody = "keep this line\n";
+const digest = (data) => createHash("sha256").update(data).digest("hex");
+const effect = { description: "Edit a file", details: [`Path ${filename}`] };
+const create = "Create a note.";
+const edit = "Change the departure.";
+const claim = "Done. I created update.txt.";
+const unsupported = [
+	["Create update.txt with the word ready.", claim],
+	["Create README.", "I created `README`."],
+	[
+		"Change 08:45 to 09:20 in checklist.txt.",
+		"I replaced 08:45 with 09:20 in checklist.txt.",
+	],
+];
+const unconfirmed =
+	"The result is unconfirmed. Check the saved work before retrying.";
+const calls = [];
+const requests = [];
+
+function preview() {
+	const [summary] = listSessions(scope);
+	const turn = previewSession(scope, summary.id).at(-1);
+	assert.doesNotMatch(
+		JSON.stringify(turn),
+		/keep this line|Platform three|secret data|sha256|[0-9a-f]{64}|oldText|newText/,
+	);
+	return { summary, turn };
+}
+
+function verifyFiles() {
+	assert.deepEqual(readFileSync(plan), Buffer.from(updated));
+	assert.deepEqual(readFileSync(draft), Buffer.from(draftBody));
+	const db = new DatabaseSync(join(profile, "files.sqlite"), {
+		readOnly: true,
+	});
+	try {
+		const receipts = db
+			.prepare(
+				"SELECT outcome FROM operations WHERE json_extract(outcome,'$.kind')='effect' ORDER BY rowid",
+			)
+			.all()
+			.map((row) => JSON.parse(row.outcome).receipt);
+		assert.deepEqual(receipts, [
+			{
+				path: "new note.txt",
+				bytes: Buffer.byteLength(draftBody),
+				sha256: digest(draftBody),
+			},
+			{
+				path: filename,
+				bytes: Buffer.byteLength(updated),
+				sha256: digest(updated),
+			},
+		]);
+	} finally {
+		db.close();
+	}
+	const confirmed = listSessions(scope)
+		.flatMap(({ id }) => previewSession(scope, id))
+		.filter((turn) => turn.changes.length > 0);
+	assert.equal(confirmed.length, 2);
+	assert.deepEqual(confirmed[0].changes, [effect]);
+}
+
+async function headless(args, code = 0, input = "") {
+	const worker = spawn(
+		process.execPath,
+		[bin, "run", "--format", "json", ...args],
+		options,
+	);
+	const done = once(worker, "close");
+	worker.stdin.end(input);
+	const [out, err, [status]] = await Promise.all([
+		text(worker.stdout),
+		text(worker.stderr),
+		done,
+	]);
+	assert.equal(status, code, out + err);
+	assert.equal(err, "");
+	assert.doesNotMatch(
+		out,
+		/keep this line|Platform three|secret data|sha256|[0-9a-f]{64}|oldText|newText/,
+	);
+	return JSON.parse(out);
+}
+
+function request(name, args) {
+	calls.push({ name, args });
+}
+
+function answer(content) {
+	calls.push({ content });
+}
+
+async function testFiles() {
+	mkdirSync(project);
+	mkdirSync(profile, { recursive: true });
+	writeFileSync(plan, original);
+	const outside = join(base, "extra file");
+	writeFileSync(outside, "secret data");
+	writeFileSync(join(project, "binary"), Buffer.from([0xff, 0x80]));
+	const server = createServer(async (req, res) => {
+		const body = JSON.parse(await text(req));
+		requests.push(body);
+		const next = calls.shift();
+		if (!next) return res.writeHead(400).end();
+		const delta = next.name
+			? {
+					tool_calls: [
+						{
+							index: 0,
+							id: `call${requests.length}`,
+							type: "function",
+							function: {
+								name: next.name,
+								arguments: JSON.stringify(next.args),
+							},
+						},
+					],
+				}
+			: { content: next.content };
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		if (unsupported.some(([, reply]) => reply === next.content)) {
+			for (const content of next.content.slice(0, -1)) {
+				const part = JSON.stringify({
+					choices: [{ index: 0, delta: { content }, finish_reason: null }],
+				});
+				res.write(`data: ${part}\n\n`);
+			}
+			delta.content = ".";
+		}
+		const data = JSON.stringify({
+			choices: [
+				{ index: 0, delta, finish_reason: next.name ? "tool_calls" : "stop" },
+			],
+		});
+		res.end(`data: ${data}\n\ndata: [DONE]\n\n`);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const url = `http://127.0.0.1:${server.address().port}/v1`;
+	writeFileSync(
+		join(profile, "models.json"),
+		JSON.stringify({
+			selected: "local",
+			profiles: [
+				{
+					name: "local",
+					model: "script",
+					provider: "local",
+					url,
+					contextTokens: 8192,
+					outputTokens: 512,
+				},
+			],
+		}),
+	);
+	try {
+		const question = "When does the train leave?";
+		const answerText = "It leaves at 08:45.";
+		answer(answerText);
+		const pipe = "/new\npiped request";
+		const result = await headless(
+			[
+				"--project",
+				project,
+				"--attach",
+				filename,
+				"--attach",
+				outside,
+				question,
+			],
+			0,
+			pipe,
+		);
+		assert.deepEqual(result, {
+			type: "result",
+			outcome: "answered",
+			effects: 0,
+			answer: answerText,
+		});
+		assert.equal(requests.length, 1);
+		const [context, prompt] = requests[0].messages.slice(-2);
+		assert.equal(context.role, "user");
+		assert.deepEqual(JSON.parse(context.content), {
+			attachments: [
+				{ name: filename, content: original },
+				{ name: "extra file", content: "secret data" },
+			],
+			stdin: pipe,
+		});
+		assert.equal(prompt.content, question);
+		assert.equal(preview().turn.answer, answerText);
+		assert.equal(readFileSync(plan, "utf8"), original);
+		assert.match(
+			(await headless(["--attach", "missing", question], 1)).message,
+			/path/i,
+		);
+		assert.match(
+			(await headless(["--attach", "binary", question], 1)).message,
+			/text file/i,
+		);
+		assert.match(
+			(await headless([question], 1, Buffer.from([255]))).message,
+			/text file/i,
+		);
+		assert.equal((await headless(["--attach"], 2)).outcome, "invalid");
+		assert.equal(requests.length, 1);
+
+		const terminal = launch();
+		await terminal.see(idle);
+		await terminal.see(
+			`Attached ${filename}`,
+			`/attach \x1b[200~${filename}\x1b[201~\r`,
+		);
+		answer(answerText);
+		await terminal.see(answerText, `${question}\r`);
+		await terminal.see(idle);
+		assert.equal(requests.length, 2);
+		assert.deepEqual(JSON.parse(requests[1].messages.at(-2).content), {
+			attachments: [{ name: filename, content: original }],
+		});
+		answer("Literal text received.");
+		await terminal.see(
+			"Literal text received.",
+			`\x1b[200~/attach ${filename}\x1b[201~\r`,
+		);
+		await terminal.see(idle);
+		assert.equal(
+			requests.at(-1).messages.at(-1).content,
+			`/attach ${filename}`,
+		);
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)), /Platform three/);
+		await terminal.see(`Attached ${filename}`, `/attach "${filename}"\r`);
+		writeFileSync(plan, "changed");
+		await terminal.see("file or its path changed", `${question}\r`);
+		assert.equal(requests.length, 3);
+		await terminal.leave();
+		writeFileSync(plan, original);
+		const large = join(base, "oversized.txt");
+		writeFileSync(large, "ordinary text ".repeat(3500));
+		const oversized = await headless(["--attach", large, question], 1);
+		assert.match(oversized.message, /context window/);
+		const retry = launch();
+		await retry.see(idle);
+		await retry.see("Attached oversized.txt", "/attach ../oversized.txt\r");
+		await retry.see("The request exceeds the context window", `${question}\r`);
+		await retry.see(question);
+		await retry.see(idle);
+		assert.equal(requests.length, 3);
+		await retry.see("The request exceeds the context window", "\r");
+		await retry.see(idle);
+		assert.equal(requests.length, 3);
+		retry.send("\x03");
+		await retry.see(`Attached ${filename}`, `/attach ${filename}\r`);
+		answer(answerText);
+		await retry.see(answerText, `${question}\r`);
+		await retry.see(idle);
+		await retry.leave();
+		assert.equal(requests.length, 4);
+		assert.deepEqual(JSON.parse(requests.at(-1).messages.at(-2).content), {
+			attachments: [{ name: filename, content: original }],
+		});
+		const history = "The file was created with a 08:45 departure.";
+		answer(history);
+		assert.deepEqual(await headless(["--attach", filename, question]), {
+			type: "result",
+			outcome: "answered",
+			effects: 0,
+			answer: history,
+		});
+		assert.equal(preview().turn.answer, history);
+		assert.deepEqual(preview().turn.changes, []);
+		assert.equal(readFileSync(plan, "utf8"), original);
+		const attempt = {
+			path: filename,
+			oldText: "08:45",
+			newText: "09:20",
+			version: digest(original),
+		};
+		request("create_file", { path: "new note.txt", content: draftBody });
+		assert.equal((await headless([create], 4)).outcome, "needs_approval");
+		assert.ok(!existsSync(draft));
+		const pending = preview();
+		assert.deepEqual(pending.turn.approval, {
+			description: "Create a file",
+			details: ["Path new note.txt"],
+		});
+		const resume = launch("resume", pending.summary.id);
+		await resume.see("Enter to continue.");
+		await resume.see('Create "new note.txt"?', "\r");
+		await resume.see('Contents "keep this line\\n"');
+		await resume.see("> Decline");
+		answer(claim);
+		await resume.see("The result is unconfirmed.", "\x1b[B\r");
+		await resume.see(idle);
+		assert.doesNotMatch(await resume.leave(), /Done\.|I created|update\.txt/);
+		assert.equal(readFileSync(draft, "utf8"), draftBody);
+		assert.equal(preview().turn.changes.length, 1);
+		assert.equal(preview().turn.answer, unconfirmed);
+		assert.ok(!existsSync(join(project, "update.txt")));
+
+		const protectedFile = launch();
+		await protectedFile.see(idle);
+		request("create_file", {
+			path: "protected.txt",
+			content: "Bearer hidden-value",
+		});
+		await protectedFile.see("Enter to continue.", "Write a note.\r");
+		assert.doesNotMatch(
+			await protectedFile.leave(),
+			/Bearer|hidden-value|Allow once/,
+		);
+		assert.doesNotMatch(JSON.stringify(preview().turn), /Bearer|hidden-value/);
+		assert.ok(!existsSync(join(project, "protected.txt")));
+
+		for (const decision of ["decline", "stop", "changed", "revoke", "accept"]) {
+			const chat = launch();
+			await chat.see(idle);
+			request("edit_file", attempt);
+			await chat.see(`Edit "${filename}"?`, `${edit}\r`);
+			await chat.see("> Decline");
+			if (decision === "changed")
+				writeFileSync(plan, original.replace("three", "four"));
+			if (decision === "revoke") {
+				const revoker = launch();
+				await revoker.see(idle);
+				await revoker.see("Needs approval  Edit a file", "/permissions\r");
+				await revoker.see("> Revoke access", `${"\x1b[B".repeat(4)}\r`);
+				await revoker.see("Access revoked  Edit a file", "\r");
+				await revoker.see(idle);
+				await revoker.leave();
+			}
+			const reply = `I updated "${filename}".`;
+			if (decision !== "stop") answer(reply);
+			const expected =
+				decision === "stop"
+					? "Stopped."
+					: decision === "changed"
+						? "file or its path changed"
+						: decision === "accept"
+							? reply
+							: "Permission was denied.";
+			await chat.see(
+				expected,
+				decision === "stop"
+					? "\x03"
+					: decision === "decline"
+						? "\r"
+						: "\x1b[B\r",
+			);
+			await chat.see(idle);
+			const screen = await chat.leave();
+			assert.match(screen, /Replace "08:45"/);
+			assert.match(screen, /With "09:20"/);
+			assert.equal(
+				readFileSync(plan, "utf8"),
+				decision === "accept"
+					? updated
+					: decision === "changed"
+						? original.replace("three", "four")
+						: original,
+			);
+			assert.deepEqual(
+				preview().turn.changes,
+				decision === "accept" ? [effect] : [],
+			);
+			if (decision !== "accept") assert.ok(!screen.includes(reply));
+			if (decision === "changed") writeFileSync(plan, original);
+			if (decision === "revoke") {
+				const restore = launch();
+				await restore.see(idle);
+				await restore.see("Access revoked  Edit a file", "/permissions\r");
+				await restore.see("> Ask every time", `${"\x1b[B".repeat(4)}\r`);
+				await restore.see("Needs approval  Edit a file", "\r");
+				await restore.see(idle);
+				await restore.leave();
+			}
+		}
+		request("read_file", { path: "../extra file" });
+		answer("Leaked.");
+		assert.equal(
+			(await headless(["Read the extra file."], 5)).outcome,
+			"denied",
+		);
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)), /secret data/);
+		assert.deepEqual(
+			readdirSync(project).sort(),
+			["binary", "new note.txt", filename].sort(),
+		);
+		symlinkSync(
+			base,
+			join(project, "route"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+		request("read_file", { path: "route/extra file" });
+		answer("Leaked.");
+		assert.equal((await headless(["Read from route."], 5)).outcome, "denied");
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)), /secret data/);
+		request("list_directory", { path: "." });
+		assert.equal(
+			(await headless(["Summarize this directory."], 4)).outcome,
+			"needs_approval",
+		);
+		const controls = launch();
+		await controls.see(idle);
+		const choices = [
+			"List a folder",
+			"Inspect a file or folder",
+			"Read a file",
+		];
+		for (const [index, title] of choices.entries()) {
+			await controls.see(`Needs approval  ${title}`, "/permissions\r");
+			await controls.see(
+				"Allow in this project",
+				`${"\x1b[B".repeat(index)}\r`,
+			);
+			await controls.see(`Can run now  ${title}`, "\x1b[B\r");
+			await controls.see(idle);
+		}
+		await controls.leave();
+		request("list_directory", { path: "." });
+		request("inspect_path", { path: filename });
+		request("read_file", { path: filename });
+		answer("The new departure is 09:20.");
+		assert.equal(
+			(await headless(["Summarize this directory."])).answer,
+			"The new departure is 09:20.",
+		);
+		const messages = requests
+			.at(-1)
+			.messages.filter((item) => item.role === "tool")
+			.map((item) => JSON.parse(item.content));
+		assert.deepEqual(messages, [
+			["binary", "new note.txt", filename].map((name) => ({
+				name,
+				type: "file",
+			})),
+			{ path: filename, type: "file", bytes: Buffer.byteLength(updated) },
+			{ content: updated, version: digest(updated) },
+		]);
+		assert.equal(preview().turn.changes.length, 0);
+		const elsewhere = join(base, "elsewhere");
+		mkdirSync(elsewhere);
+		request("list_directory", { path: "." });
+		assert.equal(
+			(await headless(["--project", elsewhere, "Summarize this directory."], 4))
+				.outcome,
+			"needs_approval",
+		);
+		request("read_file", { path: "route/extra file" });
+		answer("Leaked.");
+		assert.equal((await headless(["Read from route."], 5)).outcome, "denied");
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)), /secret data/);
+		request("read_file", { path: "binary" });
+		answer("Unsupported.");
+		assert.match((await headless(["Read binary."], 1)).message, /text file/i);
+		const withdraw = launch();
+		await withdraw.see(idle);
+		await withdraw.see("Can run now  Read a file", "/permissions\r");
+		await withdraw.see("> Revoke access", "\x1b[B\x1b[B\r");
+		await withdraw.see("Access revoked  Read a file", "\r");
+		await withdraw.see(idle);
+		await withdraw.leave();
+		request("read_file", { path: filename });
+		answer("Leaked.");
+		assert.equal(
+			(await headless(["Read the checklist."], 5)).outcome,
+			"denied",
+		);
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)), /Platform three/);
+		const total = requests.length;
+		for (const [prompt, reply] of unsupported) {
+			answer(reply);
+			assert.deepEqual(await headless([prompt], 6), {
+				type: "result",
+				outcome: "unresolved",
+				effects: 0,
+				message: unconfirmed,
+			});
+			assert.equal(preview().turn.answer, unconfirmed);
+			assert.deepEqual(preview().turn.changes, []);
+			const clean = launch();
+			await clean.see(idle);
+			answer(reply);
+			await clean.see("The result is unconfirmed.", `${prompt}\r`);
+			await clean.see(idle);
+			assert.doesNotMatch(await clean.leave(), /Done\.|I created|I replaced/);
+			assert.equal(preview().turn.answer, unconfirmed);
+			assert.deepEqual(preview().turn.changes, []);
+		}
+		assert.equal(requests.length, total + 2 * unsupported.length);
+		for (const path of ["update.txt", "README", "checklist.txt"])
+			assert.ok(!existsSync(join(project, path)));
+		assert.equal(calls.length, 0);
+	} finally {
+		server.closeAllConnections();
+		server.close();
+	}
+}
+
+if (!check) await testFiles();
+verifyFiles();
+console.log(
+	"Attachment, scoped reads, approvals and verified file changes passed.",
+);

@@ -6,7 +6,7 @@ import { digest, errors, FileError, type FileTarget } from "./file-paths.ts";
 import type { ToolResult } from "./index.js";
 import type { ToolRequest } from "./tools.js";
 
-type Outcome = ToolResult["outcome"];
+type FileResult = { outcome: ToolResult["outcome"]; verified?: FileTarget };
 
 export function fileRecords(root: string, directory: string) {
 	const file = join(directory, "files.sqlite");
@@ -81,7 +81,7 @@ export function fileRecords(root: string, directory: string) {
 	async function perform(
 		request: ToolRequest,
 		file: FileTarget | FileError,
-		action: () => Promise<Outcome>,
+		action: () => Promise<FileResult>,
 	) {
 		const keys = key(request);
 		const { call, runId } = request;
@@ -89,18 +89,14 @@ export function fileRecords(root: string, directory: string) {
 			digest(JSON.stringify([root, runId, path]));
 		const path = resource(resolve(root, String(call.arguments.path)));
 		const target = file instanceof FileError ? null : resource(file.target);
-		const stamp =
-			file instanceof FileError
+		const snapshot = (subject: FileTarget | FileError) =>
+			subject instanceof FileError
 				? null
-				: digest(JSON.stringify([target, file.stamp]));
-		const snapshot = call.name === "read_file" ? stamp : null;
-		const tracked = call.name === "read_file" || call.name === "edit_file";
+				: digest(JSON.stringify([target, subject.stamp]));
 		const acquired = use((db) =>
 			db
-				.prepare(
-					"INSERT OR IGNORE INTO operations(id,request,path,target,snapshot) VALUES(?,?,?,?,?)",
-				)
-				.run(...keys, tracked ? path : null, tracked ? target : null, snapshot),
+				.prepare("INSERT OR IGNORE INTO operations(id,request) VALUES(?,?)")
+				.run(...keys),
 		);
 		if (!acquired.changes) return read(request);
 		const last =
@@ -115,16 +111,22 @@ export function fileRecords(root: string, directory: string) {
 							.get(path, target),
 					)
 				: undefined;
-		const outcome: Outcome =
-			last?.snapshot && last.snapshot !== stamp
-				? { kind: "failed", reason: errors.changed }
+		const { outcome, verified }: FileResult =
+			last?.snapshot && last.snapshot !== snapshot(file)
+				? { outcome: { kind: "failed", reason: errors.changed } }
 				: await action();
 		const saved = use((db) =>
 			db
 				.prepare(
-					"UPDATE operations SET outcome=? WHERE id=? AND request=? AND outcome IS NULL",
+					"UPDATE operations SET outcome=?,path=?,target=?,snapshot=? WHERE id=? AND request=? AND outcome IS NULL",
 				)
-				.run(JSON.stringify(outcome), ...keys),
+				.run(
+					JSON.stringify(outcome),
+					verified ? path : null,
+					verified ? target : null,
+					verified ? snapshot(verified) : null,
+					...keys,
+				),
 		);
 		if (!saved.changes) return;
 		return { runId: request.runId, call: request.call, outcome };

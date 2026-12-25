@@ -1,6 +1,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { editBytes, saveFile } from "./file-edits.ts";
+import { isDeepStrictEqual } from "node:util";
+import { checkAccess, editBytes, saveFile } from "./file-edits.ts";
 import {
 	digest,
 	errors,
@@ -35,11 +36,16 @@ const operations = {
 	],
 	edit_file: [
 		"Edit a file",
-		"Replace one unique passage in a project text file. Use the exact old text and include the version from the latest read.",
+		"Replace one unique passage in a project text file. Use the exact old text, or an empty string for an empty file. Include the version from the latest read.",
 	],
 };
 
 export type FileOperation = keyof typeof operations;
+export function projectRead(name: string) {
+	return (
+		name === "list_directory" || name === "inspect_path" || name === "read_file"
+	);
+}
 type Access = ReturnType<ManagedTool["access"]>;
 type Options = FileScope & {
 	access?(operation: FileOperation, target?: string): Access;
@@ -55,9 +61,13 @@ function definition(name: FileOperation): Tool {
 		required.push("content");
 	}
 	if (name === "edit_file") {
-		properties.oldText = { type: "string", minLength: 1, writeOnly: true };
+		properties.oldText = { type: "string", writeOnly: true };
 		properties.newText = { type: "string", writeOnly: true };
-		properties.version = { type: "string", pattern: "^[a-f0-9]{64}$" };
+		properties.version = {
+			type: "string",
+			pattern: "^[a-f0-9]{64}$",
+			writeOnly: true,
+		};
 		required.push("oldText", "newText");
 	}
 	return {
@@ -70,6 +80,12 @@ function definition(name: FileOperation): Tool {
 			additionalProperties: false,
 		},
 	};
+}
+
+export function fileTitle(tool: Tool) {
+	if (!Object.hasOwn(operations, tool.name)) return;
+	const name = tool.name as FileOperation;
+	if (isDeepStrictEqual(tool, definition(name))) return operations[name][0];
 }
 
 function quote(value: Json) {
@@ -174,23 +190,23 @@ export function fileTools({
 					selection(request);
 					return signal;
 				},
-				execute(request, { signal, permitted }) {
+				execute(request, context) {
 					const target = selection(request);
-					const check = () => {
-						if (signal.aborted || !permitted())
-							throw new FileError(errors.denied);
-					};
 					return records.perform(request, target, async () => {
 						try {
-							check();
+							checkAccess(context);
 							if (target instanceof FileError) throw target;
 							target.current();
 							if (name === "create_file" || name === "edit_file") {
 								const bytes = editBytes(target, request.call.arguments);
-								const receipt = await saveFile(target, bytes, check, (path) =>
-									space.locate(path ?? String(request.call.arguments.path)),
+								const { receipt, verified } = await saveFile(
+									target,
+									bytes,
+									context,
+									(path) =>
+										space.locate(path ?? String(request.call.arguments.path)),
 								);
-								return { kind: "effect", receipt };
+								return { outcome: { kind: "effect", receipt }, verified };
 							}
 							let value: Json;
 							if (name === "list_directory") value = list(target);
@@ -209,14 +225,19 @@ export function fileTools({
 									version: digest(bytes),
 								};
 							}
-							check();
+							checkAccess(context);
 							target.current();
-							return { kind: "value", value };
+							return {
+								outcome: { kind: "value", value },
+								verified: name === "read_file" ? target : undefined,
+							};
 						} catch (error) {
 							const reason = failure(error).message;
 							return {
-								kind: reason === errors.denied ? "denied" : "failed",
-								reason,
+								outcome: {
+									kind: reason === errors.denied ? "denied" : "failed",
+									reason,
+								},
 							};
 						}
 					});

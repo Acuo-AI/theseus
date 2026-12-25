@@ -1,12 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import { Ajv } from "ajv";
-import { Ajv2019 } from "ajv/dist/2019.js";
-import { Ajv2020 } from "ajv/dist/2020.js";
-import { fullFormats } from "ajv-formats/dist/formats.js";
+import { fields, identifier, validateBatch } from "./validation.ts";
 import { protocolVersion } from "./index.ts";
-import { recoverySession } from "./recovery.ts";
+import { journalGuard, recoverySession } from "./recovery.ts";
 import type {
 	Confirmation,
+	Reconciliation,
 	RecoveryOptions,
 	RecoveryReport,
 } from "./recovery.js";
@@ -37,7 +35,11 @@ export interface ToolHandler {
 	): Awaitable<AbortSignal | false | undefined>;
 	execute(
 		request: ToolRequest,
-		context: { signal: AbortSignal; progress(): void },
+		context: {
+			signal: AbortSignal;
+			progress(): void;
+			current?(): Promise<boolean>;
+		},
 	): Awaitable<ToolResult | undefined>;
 }
 export type DispatchReport = {
@@ -63,6 +65,7 @@ export type DispatchTrace = {
 export interface DispatchOptions {
 	store: Pick<Store, "load">;
 	handlers(): readonly ToolHandler[];
+	onDenied?(request: ToolRequest): Awaitable<void>;
 	trace?(event: DispatchTrace): void;
 }
 
@@ -83,14 +86,6 @@ function freeze<T>(value: T): T {
 	return value;
 }
 
-function fields(value: unknown) {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function identifier(value: unknown) {
-	return typeof value === "string" && value.trim().length > 0;
-}
-
 function describe({ name, description, schema }: Tool): Tool {
 	const tool = copy({ name, description, schema });
 	if (
@@ -101,62 +96,6 @@ function describe({ name, description, schema }: Tool): Tool {
 	)
 		throw new Error("Provide a tool name, description and JSON schema");
 	return tool;
-}
-
-function validateBatch(state: RunState, calls: ToolCall[]) {
-	try {
-		return validCalls(state, calls);
-	} catch {
-		return false;
-	}
-}
-
-function validCalls(state: RunState, calls: ToolCall[]) {
-	if (
-		!calls.length ||
-		!Array.isArray(state.results) ||
-		!Array.isArray(state.tools)
-	)
-		return false;
-	const names = new Map(state.tools.map((tool) => [tool.name, tool]));
-	if (names.size !== state.tools.length) return false;
-	const ids = new Set(state.results.map((result) => result.call.id));
-	if (ids.size !== state.results.length) return false;
-	const schemas = new Map<string, (data: unknown) => boolean>();
-	for (const call of calls) {
-		const tool = names.get(call.name);
-		if (
-			!tool ||
-			!identifier(call.id) ||
-			!identifier(call.name) ||
-			ids.has(call.id) ||
-			!fields(call.arguments) ||
-			Object.keys(call).length !== 3
-		)
-			return false;
-		ids.add(call.id);
-		let validate = schemas.get(tool.name);
-		if (!validate) {
-			const { schema } = tool;
-			if (!fields(schema) || schema.$async) return false;
-			const Validator =
-				schema.$schema === "https://json-schema.org/draft/2020-12/schema"
-					? Ajv2020
-					: schema.$schema === "https://json-schema.org/draft/2019-09/schema"
-						? Ajv2019
-						: Ajv;
-			const validator = new Validator({
-				formats: fullFormats,
-				ownProperties: true,
-				logger: false,
-			});
-			const check = validator.compile(schema);
-			validate = (data) => check(data) === true;
-			schemas.set(tool.name, validate);
-		}
-		if (!validate(call.arguments)) return false;
-	}
-	return true;
 }
 
 function matches(result: ToolResult, request: ToolRequest) {
@@ -187,11 +126,21 @@ async function invoke(
 	request: ToolRequest,
 	signal: AbortSignal,
 	report: (kind: DispatchTrace["kind"]) => void,
+	current: () => Promise<boolean>,
 ) {
 	let running = true;
 	try {
 		return await handler.execute(request, {
 			signal,
+			async current() {
+				return (
+					running &&
+					!signal.aborted &&
+					(await current()) &&
+					running &&
+					!signal.aborted
+				);
+			},
 			progress() {
 				if (running && !signal.aborted) report("progress");
 			},
@@ -226,7 +175,7 @@ function interrupted(
 }
 
 function dispatcher(
-	{ store, handlers, trace }: DispatchOptions,
+	{ store, handlers, trace, onDenied }: DispatchOptions,
 	recovery?: ReturnType<typeof recoverySession>,
 ) {
 	type Batch = { revision: number; first?: string };
@@ -305,7 +254,7 @@ function dispatcher(
 				const status = await recovery.open(state, current);
 				if (status === "confirmed") return { status: "complete", results };
 				if (status) return finish(status);
-			}
+			} else journalGuard(store, runId)?.(undefined, state.results.length);
 			const prior = started.get(runId);
 			if (prior && (prior.revision >= revision || prior.first === calls[0].id))
 				return finish("stale");
@@ -328,6 +277,7 @@ function dispatcher(
 						current,
 					);
 					if (restored) {
+						if (restored === "skip") continue;
 						if (typeof restored === "string")
 							return finish((await current()) ?? restored);
 						results.push(restored);
@@ -372,6 +322,7 @@ function dispatcher(
 				}
 				let result: ToolResult;
 				if (!handler || !grant || !authorized) {
+					if (onDenied) await onDenied(request);
 					result = {
 						...request,
 						outcome: { kind: "denied", reason: "Permission denied" },
@@ -380,7 +331,13 @@ function dispatcher(
 					const active = AbortSignal.any([signal, grant]);
 					attempted = true;
 					phase = "invoked";
-					const reply = await invoke(handler, request, active, report);
+					const reply = await invoke(
+						handler,
+						request,
+						active,
+						report,
+						async () => !(await current()) && permitted(),
+					);
 					const response = copy(reply);
 					if (!response || !matches(response, request)) {
 						const reason = reply === undefined ? "missing" : "unexpected";
@@ -400,7 +357,7 @@ function dispatcher(
 				stopped = await current();
 				if (stopped) return finish(stopped);
 			}
-			return finish("complete");
+			return finish(results.length === calls.length ? "complete" : "missing");
 		} catch {
 			if (recovery && batch)
 				await recovery.failure(index, phase).catch(() => undefined);
@@ -419,10 +376,11 @@ export function createDispatcher(options: DispatchOptions) {
 export function createRecoverableDispatcher(options: RecoveryOptions) {
 	async function run(
 		event: PendingEvent,
-		mode: "dispatch" | "retry" | Confirmation,
+		mode: "dispatch" | "retry" | "reconcile" | Confirmation,
 		signal?: AbortSignal,
+		scope?: Reconciliation,
 	): Promise<RecoveryReport> {
-		const recovery = recoverySession(options, mode, copy, matches);
+		const recovery = recoverySession(options, mode, copy, matches, scope);
 		const driver = dispatcher(options, recovery);
 		return recovery.finish(await driver.dispatch(event, signal));
 	}
@@ -432,6 +390,11 @@ export function createRecoverableDispatcher(options: RecoveryOptions) {
 			run(event, "dispatch", signal),
 		retryDelivery: (event: PendingEvent, signal?: AbortSignal) =>
 			run(event, "retry", signal),
+		reconcile: (
+			event: PendingEvent,
+			signal?: AbortSignal,
+			scope?: Reconciliation,
+		) => run(event, "reconcile", signal, scope),
 		async confirm(
 			event: PendingEvent,
 			confirmation: Confirmation,

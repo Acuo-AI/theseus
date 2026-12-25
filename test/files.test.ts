@@ -19,7 +19,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { attachmentContext, selectAttachment } from "../src/attachments.ts";
+import { fileReview } from "../src/file-claims.ts";
 import { fileDiagnostic, fileTools, type FileOperation } from "../src/files.ts";
+import { resultFor } from "../src/output.ts";
+import { validateBatch } from "../src/validation.ts";
 import {
 	createHarness,
 	type RunState,
@@ -89,6 +92,7 @@ function fixture(t: TestContext) {
 			if (!(permission instanceof AbortSignal)) return permission;
 			const result = await handler.execute(req, {
 				signal: permission,
+				current: async () => true,
 				progress() {},
 			});
 			if (result) assert.ok(await access.verifyResult(result));
@@ -115,6 +119,158 @@ function fixture(t: TestContext) {
 		run,
 	};
 }
+
+test("a file change claim needs an effect on the right path from the right operation", async (t) => {
+	const f = fixture(t);
+	const review = fileReview(f.project);
+	const access = f.open();
+	const read = await access.call(f.request("read_file", { path: name }));
+	const edit = await access.call(f.request("edit_file", change));
+	const create = await access.call(
+		f.request("create_file", { path: "update.txt", content: "ready" }),
+	);
+	assert.ok(read && edit && create);
+	for (const sentence of [
+		"Done. I created update.txt.",
+		"I created update.txt for you.",
+		'I\'ve created a file named "update.txt".',
+		"Your file has been created.",
+		"Created **update.txt**.",
+		"update.txt was created.",
+		"I saved the document as update.txt.",
+	]) {
+		assert.equal(review.supported(sentence, []), false, sentence);
+		assert.equal(review.supported(sentence, [read]), false, sentence);
+		assert.equal(review.supported(sentence, [edit]), false, sentence);
+		assert.ok(review.supported(sentence, [create]), sentence);
+	}
+	for (const sentence of [
+		'I updated "行程 list.txt".',
+		"I successfully edited ./行程 list.txt.",
+		"Changed 08:45 to 09:00 in 行程 list.txt.",
+		"I replaced 08:45 with 09:00 in 行程 list.txt.",
+		"08:45 was replaced with 09:00 in 行程 list.txt.",
+		"I’ve replaced `08:45` with `09:00` in `行程 list.txt`.",
+		"I changed `08:45` to `09:00` in the file.",
+		'Changed "08:45" to "09:00" in "行程 list.txt".',
+		`I updated "${f.file}".`,
+		"The file has been modified.",
+	]) {
+		assert.equal(review.supported(sentence, [read, create]), false, sentence);
+		assert.ok(review.supported(sentence, [edit]), sentence);
+	}
+	for (const sentence of [
+		"I updated update.txt.",
+		"I created update.txt and another.txt.",
+		"I created update.txt and edited another.txt.",
+		"I created update.txt and replaced the time in another.txt.",
+		"I created subfolder/update.txt.",
+		"I created another.txt to reference update.txt.",
+		"I created 行程 list.txt.",
+	])
+		assert.equal(review.supported(sentence, [create, edit]), false, sentence);
+	const answer = 'I created update.txt and edited "行程 list.txt".';
+	assert.ok(review.supported(answer, [edit, create]));
+	assert.ok(
+		review.supported(
+			"I created update.txt and replaced 08:45 with 09:00 in 行程 list.txt.",
+			[edit, create],
+		),
+	);
+	const result = resultFor(
+		{
+			expected: [],
+			results: [edit],
+			unconfirmed: !review.supported(answer, [edit]),
+		},
+		answer,
+	);
+	assert.equal(result.effects, 1);
+	assert.equal(result.outcome, "unresolved");
+});
+
+test("a claim about an extensionless file needs a matching receipt", async (t) => {
+	const f = fixture(t);
+	const review = fileReview(f.project);
+	const host = f.open();
+	const create = await host.call(
+		f.request("create_file", { path: "README", content: "Ready" }),
+	);
+	const edit = await host.call(
+		f.request("edit_file", { path: "README", oldText: "Ready", newText: "Go" }),
+	);
+	assert.ok(create && edit);
+	for (const sentence of [
+		"I created `README`.",
+		'I created "README".',
+		"Created README.",
+		"I created a README.",
+		"I created the `README` file.",
+		"The README was created.",
+		"`README` has been created.",
+	]) {
+		assert.equal(review.supported(sentence, [edit]), false, sentence);
+		assert.ok(review.supported(sentence, [create]), sentence);
+	}
+	const replacement = "I replaced `Ready` with `Go` in `README`.";
+	assert.equal(review.supported(replacement, [create]), false);
+	assert.ok(review.supported(replacement, [edit]));
+	assert.equal(review.supported("I created `LICENSE`.", [create]), false);
+	assert.equal(review.supported("I created `notes`.", []), false);
+	assert.equal(
+		review.supported("README was just created with a schedule.", []),
+		false,
+	);
+	assert.equal(
+		["I repl", "aced 08:45", " with 09:00 in README."]
+			.map(review.progress)
+			.join(""),
+		"",
+	);
+});
+
+test("instructions, questions, quotations, read-only observations and ordinary replies stay intact", () => {
+	const review = fileReview();
+	for (const sentence of [
+		"To edit update.txt, replace the first line and save.",
+		"Create update.txt and write the word ready.",
+		"I can update update.txt once you approve.",
+		"I haven't created update.txt.",
+		"Did I say I created update.txt?",
+		"Was update.txt created?",
+		"update.txt contains the departure time.",
+		"update.txt was created in 2020.",
+		"The file was created with a 08:45 departure.",
+		"checklist.txt was created with an 08:45 departure.",
+		"The file was originally created with an 08:45 departure.",
+		"I wrote a summary of update.txt.",
+		"The guide says, “Done. I created update.txt.”",
+		'"I created update.txt."',
+		"> I created update.txt.",
+		"~~~\nI created update.txt.\n~~~",
+		"I changed my mind.",
+		'I wrote "Hello there".',
+		"I wrote HTML code.",
+		"I generated SQL examples.",
+		"I changed AM to PM.",
+		"I replaced `red` with `blue` in this answer.",
+		'I replaced "red" with "blue" in this answer.',
+		"I created a new plan for us.",
+		"The train leaves at 09:20.",
+	])
+		assert.ok(review.supported(sentence, []), sentence);
+	assert.equal(
+		review.progress("Waiting for the train."),
+		"Waiting for the train.",
+	);
+	const chunks = ["Do", "ne. I c", "reated update", ".txt."];
+	assert.equal(chunks.map(review.progress).join(""), "");
+	review.reset();
+	assert.equal(
+		review.progress("Reading the checklist."),
+		"Reading the checklist.",
+	);
+});
 
 test("one selected attachment keeps instructions and piped data separate and grants no neighboring access", async (t) => {
 	const f = fixture(t);
@@ -322,6 +478,75 @@ test("an intervening save, a new target, or an ambiguous edit cannot silently ov
 	assert.equal(readFileSync(f.file, "utf8"), checklist + checklist);
 });
 
+test("each verified write protects the next edit from a competing save", async (t) => {
+	const f = fixture(t);
+	for (const operation of ["edit_file", "create_file"] as const) {
+		const path = operation === "edit_file" ? name : "draft.txt";
+		const first = await f.run(
+			operation,
+			operation === "edit_file" ? change : { path, content: "Train 09:00" },
+		);
+		assert.equal(first.kind, "effect");
+		const file = join(f.project, path);
+		const other = "Train 09:00, platform chosen by user";
+		writeFileSync(file, other);
+		const args = { path, oldText: "09:00", newText: "10:00" };
+		const stale = await f.run("edit_file", args);
+		assert.ok(stale.kind === "failed");
+		assert.match(stale.reason, /changed/i);
+		assert.equal(readFileSync(file, "utf8"), other);
+		assert.equal((await f.run("read_file", { path })).kind, "value");
+		assert.equal((await f.run("edit_file", args)).kind, "effect");
+		assert.equal(
+			(await f.run("edit_file", { path, oldText: "10:00", newText: "11:00" }))
+				.kind,
+			"effect",
+		);
+		assert.equal(readFileSync(file, "utf8"), other.replace("09:00", "11:00"));
+	}
+});
+
+test("an empty passage fills only an empty text file and preserves its encoding", async (t) => {
+	const f = fixture(t);
+	const args = { oldText: "", newText: "First line" };
+	const tools = f
+		.open()
+		.handlers()
+		.map((handler) => handler.tool);
+	assert.ok(
+		validateBatch({ tools, results: [] }, [
+			f.request("edit_file", { path: "empty", ...args }).call,
+		]),
+	);
+	assert.equal(
+		(await f.run("create_file", { path: "empty", content: "" })).kind,
+		"effect",
+	);
+	assert.equal(
+		(await f.run("edit_file", { path: "empty", ...args })).kind,
+		"effect",
+	);
+	assert.equal(readFileSync(join(f.project, "empty"), "utf8"), args.newText);
+	const bom = join(f.project, "utf16");
+	writeFileSync(bom, "\ufeff", "utf16le");
+	assert.equal(
+		(await f.run("edit_file", { path: "utf16", ...args })).kind,
+		"effect",
+	);
+	assert.deepEqual(
+		readFileSync(bom),
+		Buffer.from(`\ufeff${args.newText}`, "utf16le"),
+	);
+	for (const text of [checklist, " ", "\n"]) {
+		writeFileSync(f.file, text);
+		assert.equal(
+			(await f.run("edit_file", { path: name, ...args })).kind,
+			"failed",
+		);
+		assert.equal(readFileSync(f.file, "utf8"), text);
+	}
+});
+
 test("a permitted symlink cannot be retargeted between approval and use", async (t) => {
 	const f = fixture(t);
 	const link = join(f.project, "alias");
@@ -390,6 +615,7 @@ test("text edits keep the original encoding and line endings", async (t) => {
 				return encoding === "utf16be" ? bytes.swap16() : bytes;
 			};
 			writeFileSync(f.file, encode("first\nsecond\nthird\n"));
+			assert.equal((await f.run("read_file", { path: name })).kind, "value");
 			const result = await f.run("edit_file", {
 				path: name,
 				oldText: "first\nsecond",
@@ -430,7 +656,11 @@ test("a Stop, a withdrawn grant or a competing save just before publication leav
 		const req = f.request("edit_file", change);
 		const grant = await handler.authorize(req, ctrl.signal);
 		assert.ok(grant instanceof AbortSignal);
-		const done = handler.execute(req, { signal: grant, progress() {} });
+		const done = handler.execute(req, {
+			signal: grant,
+			current: async () => true,
+			progress() {},
+		});
 		const stage = readdirSync(f.project).find((path) =>
 			path.startsWith(".theseus-"),
 		);
@@ -454,6 +684,37 @@ test("a Stop, a withdrawn grant or a competing save just before publication leav
 			mode: "default",
 		});
 		writeFileSync(f.file, checklist);
+	}
+});
+
+test("a request superseded while staging cannot publish a create or an edit", async (t) => {
+	const f = fixture(t);
+	for (const operation of ["edit_file", "create_file"] as const) {
+		const host = f.open();
+		const handler = host.handlers().find((h) => h.tool.name === operation);
+		assert.ok(handler);
+		const req = f.request(
+			operation,
+			operation === "edit_file"
+				? change
+				: { path: "draft.txt", content: "new" },
+		);
+		const grant = await handler.authorize(req, signal);
+		assert.ok(grant instanceof AbortSignal);
+		let current = true;
+		const done = handler.execute(req, {
+			signal: grant,
+			current: async () => current,
+			progress() {},
+		});
+		assert.ok(
+			readdirSync(f.project).some((path) => path.startsWith(".theseus-")),
+		);
+		current = false;
+		const result = await done;
+		assert.ok(result && result.outcome.kind === "denied");
+		assert.equal(readFileSync(f.file, "utf8"), checklist);
+		assert.deepEqual(readdirSync(f.project), [name]);
 	}
 });
 
@@ -608,7 +869,7 @@ test("a private store and links outside the grant stay out of an otherwise reada
 	);
 	const result = await list.handler.execute(
 		f.request("list_directory", { path: "." }),
-		{ signal, permitted: () => true, progress() {} },
+		{ signal, permitted: () => true, recheck: async () => true, progress() {} },
 	);
 	assert.deepEqual(result?.outcome, {
 		kind: "value",
@@ -647,7 +908,11 @@ test("a grant can allow one script to write without opening access to another pa
 	});
 	assert.equal(await create.authorize(denied, signal), false);
 	assert.ok(await create.authorize(approved, signal));
-	const result = await create.execute(approved, { signal, progress() {} });
+	const result = await create.execute(approved, {
+		signal,
+		current: async () => true,
+		progress() {},
+	});
 	assert.ok(result && result.outcome.kind === "effect");
 	assert.equal(readFileSync(created, "utf8"), "written");
 	assert.ok(!existsSync(join(f.project, "other.txt")));
