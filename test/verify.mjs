@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	copyFileSync,
+	cpSync,
 	existsSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmdirSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -137,6 +140,8 @@ function checkCommand(record) {
 	assert.equal(help.stderr, "");
 	assert.ok(help.stdout.includes(`Theseus ${record.version}\n`));
 	assert.match(help.stdout, /theseus --help/);
+	assert.match(help.stdout, /theseus demo .*--recovery .*--model/);
+	assert.match(help.stdout, /theseus resume notebook/);
 	assert.ok(!help.stdout.includes("\x1b"));
 	const invalid = invoke("unknown-command", "private-argument");
 	assert.ifError(invalid.error);
@@ -205,6 +210,26 @@ function install(record, step) {
 		assert.ok(!existsSync("node_modules/typescript"));
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
 		run("interrupt.mjs");
+		run("sessions.mjs");
+		run("notebook.mjs");
+		run("session-handoffs.mjs");
+		const project = mkdtempSync(resolve("other host "));
+		try {
+			writeFileSync(
+				join(project, "package.json"),
+				JSON.stringify({ private: true }),
+			);
+			cpSync(installed, join(project, installed), { recursive: true });
+			for (const file of ["session-host.mjs", "recovery-host.mjs"])
+				copyFileSync(file, join(project, file));
+			run(
+				"session-handoffs.mjs",
+				"installed",
+				join(project, "session-host.mjs"),
+			);
+		} finally {
+			rmSync(project, { recursive: true, force: true });
+		}
 		example("dispatch.mjs", "12");
 	}
 }
@@ -234,11 +259,17 @@ run(
 for (const script of ["calculator.mjs", "dispatch.mjs", "dsh.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
+run("assignments.mjs");
 example("orders.mjs", "Order 218 ships on May 12.");
 run("orders-host.mjs");
+run("pipeline.mjs");
+run("permissions-client.mjs");
 for (const script of ["host.mjs", "engine.mjs", "placement.mjs", "restart.mjs"])
 	run(script);
+run("terminal.mjs");
+run("model-client.mjs");
 run("reads.mjs");
+run("selection.mjs");
 run("mcp.mjs", resolve("mcp-server.mjs"));
 
 for (const [file, bytes] of manifests)

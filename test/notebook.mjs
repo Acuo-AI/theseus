@@ -23,12 +23,14 @@ const pair = ["Iris", "Moss"];
 const home = () => mkdtempSync(join(root, "home "));
 const directory = (user) => join(user, ".theseus", "notebook");
 
-async function run(user, args, expected, input = "", killAt) {
-	const child = spawn(process.execPath, [cli, ...args], {
-		cwd: args[0] === "demo" ? user : root,
+async function run(user, args, expected, input = "", { killAt, command } = {}) {
+	const [program, ...prefix] = command ?? [process.execPath, cli];
+	const child = spawn(program, [...prefix, ...args], {
+		cwd: command ? process.cwd() : args[0] === "demo" ? user : root,
 		timeout: 30000,
 		env: {
 			...process.env,
+			npm_command: undefined,
 			HOME: user,
 			USERPROFILE: user,
 			NOTEBOOK_FIXTURE_KEY: "fixture-only",
@@ -37,20 +39,26 @@ async function run(user, args, expected, input = "", killAt) {
 	const closed = once(child, "close");
 	const err = text(child.stderr);
 	let output = "";
+	let interrupted = false;
 	child.stdout.setEncoding("utf8");
 	child.stdout.on("data", (part) => {
 		output += part;
 		if (killAt && output.includes(killAt)) {
 			killAt = undefined;
-			child.kill("SIGKILL");
+			interrupted = child.kill("SIGKILL");
 		}
 	});
 	if (!killAt) child.stdin.end(input);
 	else if (input) child.stdin.write(input);
 	const [code, signal] = await closed;
 	const observed = output + (await err);
-	assert.equal(code, expected, observed);
-	if (expected === null) assert.equal(signal, "SIGKILL", observed);
+	if (expected === null) {
+		assert.ok(interrupted, observed);
+		assert.ok(
+			signal === "SIGKILL" || (process.platform === "win32" && code !== 0),
+			observed,
+		);
+	} else assert.equal(code, expected, observed);
 	assert.ok(!observed.includes("\x1b"));
 	assert.doesNotMatch(
 		observed,
@@ -65,6 +73,35 @@ function files(user) {
 		.filter((name) => /^[a-f0-9-]{36}\.sqlite$/.test(name))
 		.map((name) => join(path, name));
 }
+function session(user) {
+	const path = directory(user);
+	const folder = readdirSync(path, { withFileTypes: true }).find((entry) =>
+		entry.isDirectory(),
+	);
+	assert.ok(folder);
+	const db = new DatabaseSync(join(path, folder.name, "sessions.sqlite"), {
+		readOnly: true,
+	});
+	try {
+		const latest = db
+			.prepare("SELECT run,state FROM turns ORDER BY position DESC LIMIT 1")
+			.get();
+		const records = db
+			.prepare("SELECT record FROM journal WHERE run=? ORDER BY offset")
+			.all(latest.run);
+		const settings = db
+			.prepare("SELECT settings FROM requests WHERE run=?")
+			.get(latest.run);
+		return {
+			state: JSON.parse(latest.state),
+			entries: records.flatMap((row) => JSON.parse(row.record).entries),
+			settings: settings && JSON.parse(settings.settings),
+		};
+	} finally {
+		db.close();
+	}
+}
+
 function check(
 	user,
 	lines,
@@ -86,7 +123,11 @@ function check(
 		);
 		assert.deepEqual(
 			actual.map((row) => row.text),
-			lines,
+			lines.map((line) =>
+				line.isWellFormed()
+					? line
+					: new Uint8Array(Buffer.from(line, "utf16le")),
+			),
 		);
 		assert.deepEqual(
 			actual.map((row) => row.operation),
@@ -111,16 +152,34 @@ async function offline() {
 	await run(clean, ["demo", "--recovery", "missing", "--recovery", "saved"], 2);
 	await run(clean, ["demo", "--model", "unknown"], 3);
 	assert.equal(existsSync(directory(clean)), false);
-	assert.match(await run(clean, resume, 3), /theseus demo/);
+	assert.match(
+		await run(clean, resume, 3),
+		/Run theseus demo to start a notebook\./,
+	);
+	const local = home();
+	const launcher = (name, ...args) => ({
+		command:
+			process.platform === "win32"
+				? ["cmd.exe", "/d", "/c", `${name}.cmd`, ...args]
+				: [name, ...args],
+	});
+	const bin = launcher(join("node_modules", ".bin", "theseus"));
+	const npm = launcher("npm", "exec", "--offline", "--", "theseus");
+	assert.match(
+		await run(local, resume, 3, "", bin),
+		/Run npm exec --offline -- theseus demo to start a notebook\./,
+	);
+	assert.match(
+		await run(local, ["demo"], 6, allow, npm),
+		/Run npm exec --offline -- theseus resume notebook to continue\./,
+	);
+	assert.match(await run(local, resume, 0, "", npm), /Verified changes 2/);
+	check(local, pair);
 	for (const index of [0, 1]) {
 		const user = home();
-		await run(
-			user,
-			["demo"],
-			null,
-			index ? "yes\n" : "",
-			`Add "${pair[index]}"`,
-		);
+		await run(user, ["demo"], null, index ? "yes\n" : "", {
+			killAt: `Add "${pair[index]}"`,
+		});
 		check(user, pair.slice(0, index));
 		await run(user, resume, 4);
 		check(user, pair.slice(0, index));
@@ -142,9 +201,26 @@ async function offline() {
 		const args = mode === "saved" ? ["demo"] : ["demo", "--recovery", mode];
 		const first = await run(user, args, 6, allow);
 		assert.match(first, /Scripted notebook exercise/);
-		assert.match(first, /theseus resume notebook/);
+		assert.match(first, /Run theseus resume notebook to continue\./);
+		const saved = mode === "saved" ? 2 : 1;
+		assert.match(
+			first,
+			new RegExp(
+				`Attempts 2 +Saved receipts ${saved} +Repeated writes 0 +Lookups 0`,
+			),
+		);
+		assert.doesNotMatch(first, /Verified changes/);
 		assert.match(first, /Add "Iris".*\nAdd "Moss"/);
-		check(user, pair, mode === "saved" ? 2 : 1);
+		check(user, pair, saved);
+		const pending = session(user);
+		assert.deepEqual(
+			pending.entries.map((entry) => entry.kind),
+			["stored", "uncertain"],
+		);
+		assert.deepEqual(
+			pending.state.pending.map((call) => call.arguments.text),
+			pair,
+		);
 		if (mode === "missing") {
 			const unknown = await run(user, resume, 6, "unsure\n");
 			assert.match(unknown, /verified "Iris".*verify "Moss".*Was it added/);
@@ -153,6 +229,10 @@ async function offline() {
 				/Add "Iris"|Add "Moss"|I added Iris and Moss/,
 			);
 			check(user, pair, 1);
+			assert.deepEqual(
+				session(user).entries.map((entry) => entry.kind),
+				["stored", "waiting"],
+			);
 		}
 		const source =
 			mode === "missing"
@@ -165,6 +245,7 @@ async function offline() {
 		for (let delivery = 0; delivery < 2; delivery++) {
 			const result = await run(user, resume, 0, delivery ? "" : "yes\n");
 			assert.match(result, source);
+			assert.doesNotMatch(result, /Saved receipts/);
 			assert.match(result, /1\. "Iris"\n2\. "Moss"/);
 			assert.match(
 				result,
@@ -173,6 +254,23 @@ async function offline() {
 				),
 			);
 			check(user, pair, count, reads);
+			const completed = session(user);
+			assert.equal(completed.state.status, "answered");
+			assert.equal(completed.settings, undefined);
+			assert.deepEqual(
+				completed.entries.map((entry) => entry.kind),
+				["stored", mode === "missing" ? "confirmed" : "stored"],
+			);
+			assert.deepEqual(
+				completed.state.results.map((result) => result.outcome),
+				pair.map((text, i) =>
+					i === 1 && mode === "missing"
+						? { kind: "value", value: { confirmedBy: "user", occurred: true } }
+						: { kind: "effect", receipt: { text, line: i + 1 } },
+				),
+			);
+			if (delivery === 0)
+				console.log("Notebook", mode, result.trim().split("\n").at(-1));
 		}
 		const [prior] = files(user);
 		await run(user, ["demo"], 5, "no\n");
@@ -183,7 +281,7 @@ async function offline() {
 
 async function selectedModel() {
 	const requests = [];
-	let proposal;
+	let proposals;
 	let failAfterConfirmation = false;
 	const server = createServer(async (req, res) => {
 		const body = JSON.parse(await text(req));
@@ -196,13 +294,15 @@ async function selectedModel() {
 			res.destroy();
 			return;
 		}
-		const calls = proposal;
-		proposal = undefined;
+		const calls = proposals.shift();
+		const previous = body.messages.filter(
+			(message) => message.role === "tool",
+		).length;
 		const message = {
 			role: "assistant",
 			content: calls ? null : "My own model response.",
 			tool_calls: calls?.map((line, index) => ({
-				id: `write${index}`,
+				id: `write${index + previous}`,
 				type: "function",
 				function: { name: "append", arguments: JSON.stringify({ text: line }) },
 			})),
@@ -222,13 +322,18 @@ async function selectedModel() {
 		for (const [provider, lines, scenario] of [
 			["local", pair, "saved"],
 			["openai", pair, "missing"],
+			["local", pair, "negative"],
+			["openai", pair, "sequential"],
 			["local", undefined, "saved"],
 			["local", ["Iris", "Iris"], "saved"],
+			["local", ["Iris", "Iris"], "missing"],
+			["local", ["Iris", "Moss\ud800"], "saved"],
 			["local", ["Iris"], "saved"],
 			["local", pair, "denied"],
 		]) {
 			requests.length = 0;
-			proposal = lines;
+			const sequential = scenario === "sequential";
+			proposals = sequential ? lines.map((line) => [line]) : [lines];
 			const user = home();
 			const profile = join(user, ".theseus", "models.json");
 			mkdirSync(join(user, ".theseus"));
@@ -246,11 +351,13 @@ async function selectedModel() {
 				JSON.stringify({ selected: "sample", profiles: [chosen] }),
 			);
 			const args = ["demo", "--model", "sample"];
-			const missing = scenario === "missing";
+			const negative = scenario === "negative";
+			const missing = scenario === "missing" || negative;
 			const denied = scenario === "denied";
 			if (missing) args.push("--recovery", "missing");
+			if (sequential) args.push("--recovery", "lookup");
 			const lost = !denied && lines?.length === 2;
-			const status = denied ? 5 : lines === pair ? 0 : 1;
+			const status = denied ? 5 : lines === pair && !negative ? 0 : 1;
 			const first = await run(
 				user,
 				args,
@@ -261,13 +368,32 @@ async function selectedModel() {
 			if (lines) assert.match(first, /Add "Iris" to the notebook/);
 			const expected = denied ? [] : (lines ?? []);
 			const verified = missing ? 1 : expected.length;
-			check(user, expected, verified);
+			check(user, expected, sequential ? 1 : verified);
+			const before = session(user);
+			if (lost) {
+				assert.equal(before.settings.connection.model, chosen.model);
+				assert.equal(before.settings.connection.url, chosen.url);
+				assert.equal(before.settings.connection.provider, chosen.provider);
+			}
+			assert.doesNotMatch(JSON.stringify(before), /fixture-only/);
 			writeFileSync(profile, "broken");
 			if (missing) {
 				failAfterConfirmation = true;
-				const interrupted = await run(user, resume, 1, "yes\n");
-				assert.match(interrupted, /verify "Moss"/);
+				const interrupted = await run(
+					user,
+					resume,
+					1,
+					negative ? "no\n" : "yes\n",
+				);
+				if (lines[0] === lines[1])
+					assert.match(
+						interrupted,
+						/verified the first "Iris".*Was "Iris" added a second time\?/,
+					);
+				else assert.match(interrupted, /verify "Moss"/);
 				check(user, expected, verified);
+				assert.equal(session(user).entries[1].kind, "confirmed");
+				assert.equal(session(user).entries[1].occurred, !negative);
 			}
 			const answer = lost ? await run(user, resume, status) : first;
 			assert.match(answer, /My own model response/);
@@ -275,10 +401,24 @@ async function selectedModel() {
 			if (status === 1) assert.match(answer, /didn't complete/);
 			if (lines && lines[0] === lines[1])
 				assert.match(answer, /Repeated writes 1/);
-			check(user, expected, verified);
-			await run(user, resume, status, allow);
-			check(user, expected, verified);
-			assert.equal(requests.length, missing ? 3 : lines ? 2 : 1);
+			check(user, expected, verified, sequential ? 1 : 0);
+			assert.equal(session(user).settings, undefined);
+			const reopened = await run(user, resume, status, allow);
+			for (const output of [answer, reopened]) {
+				if (missing) {
+					assert.match(output, /Verified changes 1/);
+					assert.ok(
+						output.includes(
+							`You confirmed "${lines[1]}" ${negative ? "wasn't" : "was"} added${lines[0] === lines[1] ? " a second time" : ""}.`,
+						),
+						output,
+					);
+				}
+				if (lost)
+					assert.ok(output.includes(`2. ${JSON.stringify(lines[1])}`), output);
+			}
+			check(user, expected, verified, sequential ? 1 : 0);
+			assert.equal(requests.length, missing || sequential ? 3 : lines ? 2 : 1);
 			if (missing)
 				assert.deepEqual(requests[1].body.messages, requests[2].body.messages);
 			for (const { path, auth, body } of requests) {
@@ -288,6 +428,10 @@ async function selectedModel() {
 					provider === "openai" ? "Bearer fixture-only" : undefined,
 				);
 				assert.equal(body.model, "custom-id");
+				assert.equal(
+					body[provider === "local" ? "max_tokens" : "max_completion_tokens"],
+					1024,
+				);
 				assert.deepEqual(
 					body.tools.map((tool) => tool.function.name),
 					["append"],
@@ -298,20 +442,22 @@ async function selectedModel() {
 				);
 			}
 			if (lines) {
-				const results = requests[1].body.messages.filter(
-					(m) => m.role === "tool",
-				);
+				const results = requests
+					.at(-1)
+					.body.messages.filter((m) => m.role === "tool");
 				assert.deepEqual(
 					results.map((m) => m.tool_call_id),
 					lines.map((_, i) => `write${i}`),
 				);
-				if (!denied)
+				if (denied)
+					assert.ok(results.every((m) => m.content === "Permission denied"));
+				else
 					assert.deepEqual(
 						results.map((m) => JSON.parse(m.content)),
-						lines.map((text, index) =>
+						lines.map((_, index) =>
 							missing && index === 1
-								? { confirmedBy: "user", occurred: true }
-								: { text, line: index + 1 },
+								? { confirmedBy: "user", occurred: !negative }
+								: { kind: "effect" },
 						),
 					);
 			}

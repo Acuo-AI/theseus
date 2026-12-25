@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createToolSettings } from "../src/tool-settings.ts";
 import { openNotebook } from "../src/notebook.ts";
 import { openNotebookService } from "../src/notebook-service.ts";
 
@@ -146,3 +147,35 @@ for (const after of [0, 1]) {
 		}
 	});
 }
+
+test("Revoking access during a decision leaves the earlier line intact", async (t) => {
+	const folder = mkdtempSync(join(tmpdir(), "revoked "));
+	t.after(() => rmSync(folder, { recursive: true, force: true }));
+	const settings = createToolSettings({ project: folder, directory: folder });
+	const book = openNotebook(folder, { recovery: "saved" });
+	assert.ok(book);
+	try {
+		const result = await book.drive(({ call }) => {
+			if (call.arguments.text === "Moss")
+				settings.change("append", settings.read("append"), { mode: "revoke" });
+			return true;
+		}, signal);
+		assert.equal(result.kind, "denied");
+		assert.equal(book.inspect().attempts, 1);
+		assert.deepEqual(book.inspect().lines, ["Iris"]);
+	} finally {
+		book.close();
+	}
+	settings.change("append", settings.read("append"), { mode: "default" });
+	const again = openNotebook(folder);
+	assert.ok(again);
+	try {
+		assert.equal(
+			(await again.drive(() => assert.fail("Replayed denial"), signal)).kind,
+			"denied",
+		);
+		assert.deepEqual(again.inspect().lines, ["Iris"]);
+	} finally {
+		again.close();
+	}
+});

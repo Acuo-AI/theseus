@@ -1,16 +1,21 @@
 import { closeSync, constants, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { ToolResult } from "./index.js";
-import { connection, type Connection } from "./provider.ts";
 import type { ToolRequest } from "./tools.js";
 
 export interface Exercise {
 	recovery: "saved" | "lookup" | "missing";
-	connection?: Connection;
+	model?: string;
 }
 
 function operation({ runId, call }: ToolRequest) {
 	return JSON.stringify([runId, call.id, call.name, call.arguments]);
+}
+
+function lineText(text: unknown) {
+	return text instanceof Uint8Array
+		? Buffer.from(text).toString("utf16le")
+		: String(text);
 }
 
 function receipt(request: ToolRequest, line: number): ToolResult {
@@ -26,7 +31,7 @@ function settings(db: DatabaseSync, initial?: Exercise): Exercise {
 	db.exec("PRAGMA synchronous = FULL");
 	if (initial) {
 		db.exec(`
-			CREATE TABLE exercise (recovery TEXT NOT NULL, profile TEXT);
+			CREATE TABLE exercise (recovery TEXT NOT NULL, model TEXT);
 			CREATE TABLE attempts (operation TEXT NOT NULL);
 			CREATE TABLE lines (position INTEGER PRIMARY KEY, operation TEXT NOT NULL, text TEXT NOT NULL);
 			CREATE TABLE receipts (position INTEGER PRIMARY KEY, operation TEXT NOT NULL, source TEXT NOT NULL);
@@ -34,10 +39,10 @@ function settings(db: DatabaseSync, initial?: Exercise): Exercise {
 		`);
 		db.prepare("INSERT INTO exercise VALUES (?,?)").run(
 			initial.recovery,
-			initial.connection ? JSON.stringify(initial.connection) : null,
+			initial.model ?? null,
 		);
 	}
-	const row = db.prepare("SELECT recovery,profile FROM exercise").get();
+	const row = db.prepare("SELECT recovery,model FROM exercise").get();
 	if (
 		!row ||
 		(row.recovery !== "saved" &&
@@ -47,10 +52,7 @@ function settings(db: DatabaseSync, initial?: Exercise): Exercise {
 		throw new Error("Check the saved notebook.");
 	return {
 		recovery: row.recovery,
-		connection:
-			row.profile === null
-				? undefined
-				: connection(JSON.parse(String(row.profile))),
+		model: row.model === null ? undefined : String(row.model),
 	};
 }
 
@@ -84,21 +86,24 @@ export function openNotebookService(file: string, initial?: Exercise) {
 	function read(request: ToolRequest) {
 		const saved = db
 			.prepare(
-				"SELECT position FROM receipts WHERE operation=? ORDER BY position LIMIT 1",
+				"SELECT position,text FROM receipts JOIN lines USING(position,operation) WHERE operation=? ORDER BY position LIMIT 1",
 			)
 			.get(operation(request));
-		if (saved) return receipt(request, Number(saved.position));
+		if (saved && lineText(saved.text) === request.call.arguments.text)
+			return receipt(request, Number(saved.position));
 	}
 
 	function append(request: ToolRequest, signal: AbortSignal) {
 		signal.throwIfAborted();
 		const key = operation(request);
+		const text = String(request.call.arguments.text);
 		db.prepare("INSERT INTO attempts VALUES (?)").run(key);
 		return write(() => {
 			const line = Number(
 				db
 					.prepare("INSERT INTO lines(operation,text) VALUES (?,?)")
-					.run(key, String(request.call.arguments.text)).lastInsertRowid,
+					.run(key, text.isWellFormed() ? text : Buffer.from(text, "utf16le"))
+					.lastInsertRowid,
 			);
 			if (line !== 2 || exercise.recovery === "saved")
 				db.prepare("INSERT INTO receipts VALUES (?,?,'saved')").run(line, key);
@@ -123,7 +128,7 @@ export function openNotebookService(file: string, initial?: Exercise) {
 		const lines = db
 			.prepare("SELECT text FROM lines ORDER BY position")
 			.all()
-			.map((row) => String(row.text));
+			.map((row) => lineText(row.text));
 		const counts = db
 			.prepare(`
 			SELECT (SELECT count(*) FROM attempts) AS attempts,

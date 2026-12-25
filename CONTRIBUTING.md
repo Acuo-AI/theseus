@@ -23,6 +23,34 @@ Keep `bin.theseus` in the package manifest and lockfile in sync. The [archive bu
 
 Run `mise run test` to install in a path with spaces. The [consumer](test/verify.mjs) checks the POSIX link or Windows shims, captures help and an invalid command with a clean profile, then imports the library entries with redirected input. Check the version and exit status after the first install, the runtime-only install, the disposable upgrade and rollback. Keep the `-test-upgrade` archive separate from release builds.
 
+The [pipeline test](test/pipeline.mjs) starts the installed command with separate input and output streams. On Linux and macOS it uses Python 3's standard `pty` module to supply a real terminal for stdin. Run `mise run check` and compare the command's exit status, parsed records and effect count with the [test host's ledger](test/pipeline-host.mjs). Keep the [script interface](README.md#run-a-request-from-a-script) compatible with the independent consumer. Include missing approval, a refusal, a preauthorized action, a lost response and a late effect after Stop. Reopen each saved conversation and check what a follow-up would see. Fail the next results commit, cancellation commit and host shutdown separately. Verify that earlier effects still count exactly once.
+
+### Notebook recovery
+
+Run `mise run test`. The [notebook tests](test/notebook.test.ts) reopen the service and the journal independently. The [installed exercise](test/notebook.mjs) uses the runtime-only install and a fresh home for each case. Compare line contents, attempts, receipts and lookups after each interruption. Check that a saved confirmation stays separate from a service receipt after the model connection drops. The loopback servers for both routes should see ordered tool outcomes without any receipt details or notebook history.
+
+Try the [walkthrough](README.md#recover-an-interrupted-notebook-reply) in the installed preview. Use Ctrl+C at the first approval, then in a fresh demo at the second. Expect zero lines, then just Iris. Reopen a completed exercise and check that the counts stay put. With a host selected, verify that a conversation named `notebook` still opens with `theseus resume notebook --host ./orders.mjs`.
+
+### Interactive changes
+
+Add slash commands and keyboard shortcuts together in [the terminal](src/terminal.ts). Each action receives the terminal, its arguments and a signal for Ctrl+C. Use `present` for choices and `show` for a message. This keeps help, keyboard controls and plain rendering in sync.
+
+Run `mise run test`. The [installed terminal checks](test/terminal.mjs) drive the command in a clean home with an offline host, including a slow answer, approval, a stopped write and a follow-up after a restart. On Linux and macOS, Python 3 also drives a [pseudo-terminal](test/terminal.py) using only its standard library. It resizes during a multiline paste, pages through long approvals and conversation lists at 30 by 7 and 18 by 5, then checks the saved terminal mode after Ctrl+C and exit.
+
+For a manual check in the installed preview, run `npm exec --offline -- theseus --host ./orders.mjs`. Ask for the ship date, start a new conversation and reopen the first one. Try “Hold order 218” and press Esc. Continue with Enter. Press Esc and Ctrl+D, reopen with `npm exec --offline -- theseus resume --host ./orders.mjs` and verify the same order needs a decision. Decline the hold. Repeat at 52 and 51 columns and with `NO_COLOR=1`. Only the wider window should have a five-line mark. The current selection must remain visible in plain text and the shell should retain its original colors on exit.
+
+Check an untitled order field alongside credentials marked `writeOnly` through `$ref` and `allOf`. Hold an order, then leave a second order pending with Esc. Repeat with a different action on the first order. Compare the saved activity with the two receipts. Verify both actions and order numbers in the picker, Tab preview and reopened conversation. Check that credentials, handler names and receipt data stay out of those views and every script format. Change a handler between discovery and dispatch. Verify that the live permission check still rejects a mismatch. Repeat with a title and an empty description, then leave the decision open and continue after a restart. Stop before and after the first write with both dispatchers. Confirm that a late report from the ordinary dispatcher stays unconfirmed until the harness accepts it. With a multiline draft, page through every reply in both directions and verify the submitted message matches the draft.
+
+### Tool visibility and consent
+
+Use the [installed permission checks](test/permissions-client.mjs) to compare model requests with the [order service's](test/permissions-host.mjs) attempt and change counts. Hide a tool, reopen the menu and confirm the next model request omits it. Revoke access from a second terminal while the first is waiting after **Allow once**. Check for zero attempts, including after reopening the conversation. Restore the host's permission and compare the approved hold with the service receipt. Repeat after Stop and a lost reply. Check the saved conversation for the actual outcome and keep credentials and grants out of every display.
+
+Run `mise run test` for the installed checks, the real terminal on Linux and macOS, and the [dispatcher tests](test/permissions.test.ts). Change the handler, arguments, target and grant during authorization. Exercise both dispatchers and keep a missing reply distinct from a refusal.
+
+## Model connections
+
+Run `mise run test`. The [installed CLI checks](test/model-client.mjs) use local HTTP servers for both routes. Compare the request bodies with the configured model IDs, tool arguments, verified results and subsequent conversation. Start a hold in a pipeline, replace the saved connection, resume the pending operation in the terminal and decline it. The original endpoint must receive the denial. The next question must use the new selection. Check both the terminal and saved history for false success claims. Keep credentials, private reasoning and raw error bodies out of the output. The [connection guide](docs/models.md) includes separate live checks for developers with their own accounts.
+
 ## Run interface changes
 
 Use `mise run test` to exercise the source and the installed archive. The package test compiles a consumer against the shipped declarations. It compares local events and saved state with a worker that uses a different engine and restarts for each command. The cases include a plain reply, a calculation and a denied request. Run `mise exec -- node examples/calculator.mjs` after building to try the local handoff.
@@ -45,6 +73,18 @@ Run `mise exec -- node examples/dispatch.mjs` after building to exercise the loc
 
 Keep the model's proposal separate from permission, execution and result verification. Test a malformed second call before any effects, revoke access while authorization is pending and stop a delayed handler both before and after a write. Verify that a lost or invalid reply leaves earlier results intact. Keep private values, raw errors and receipts out of traces.
 
+## Tool selection
+
+Run `mise run test` to replay [the installed selection cases](test/selection.mjs) with and without selection. Both engines use the same local and separate-process [service](test/selection-host.mjs). The service records attempts, assignments and writes independently. Reversing tool order and reordering argument keys must preserve the result.
+
+Compare the model's proposals with the calls the harness saved. Then compare the calls with service attempts and the ordered results accepted by the harness. A denial is an accepted result with no execution. A failed sensor read needs a new observation. Check that a repeated question can use a current value, a changed or expired value requires a read and a revoked grant cannot supply an answer. A background handoff needs the full assignment and a verified receipt. An inline search supplies neither.
+
+Request a group together and one member at a time. Have the model choose the next member from DSH messages alone. Repeat an observation before asking for the next one. For known targets, propose discovery by itself and check that it never reaches the service.
+
+For a partially known group, mix discovery with a reading in both orders. Supply a current reading and check that only discovery and the missing reads run. Put a write between two requests for the same observation, first in one batch and then in separate turns. Check authorization and receipt order, including refusal and a pause for approval. Expiring an earlier value must refresh only that reading and leave the write count unchanged.
+
+Restart the harness before and after accepting the last result. Change a pending or reused target or remove the checkpoint's engine name and verify the run rejects it before another handoff. Expire the first value while the second call runs. Revoke a grant during dispatch, the final store read and answer correction. Verify that only affected calls need fresh authorization, a denial never restores the earlier value and superseded readings stay out of the next model input. Keep a reading stale across attempts and check that the run ends without claiming its value.
+
 ## Check supported answers
 
 Run `mise run test`. The [installed answer cases](test/answers.mjs) compare the saved candidate with the actual reply for both engines. Check the read-only time with a supplied document and with a verified lookup. Neither needs a user retry. Denying the switch must leave the attempt count at zero even after a second false claim. Verify the success case against the host ledger. A missing reply must keep the original pending call.
@@ -56,6 +96,44 @@ To compare with a build predating the answer policy, copy the fixture to its ins
 Run `mise exec -- node examples/recovery.mjs` after building. The recovery tests cover permission changes, stale evidence, Stop and concurrent delivery. `mise run test` also runs [the restart cases](test/restart.mjs) through the installed package with the DSH engine. The fixture uses one writer per file and exits at specific handoffs. Production journal implementations need atomic durable writes. The real process exits cover a local handler and a separate host.
 
 Check the independent notebook history as well as the model's answer. Iris and Moss require exactly two attempts and two effects across all restarts. Saved receipts need no service reads. A missing receipt may require one lookup. If there's no proof, keep Iris and ask about Moss. A user decision must survive another restart and stay separate from the receipts. Stop after Iris must leave one line.
+
+### Assignment changes
+
+Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and DSH, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
+
+Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.
+
+Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. A rejected reply must leave Moss unresolved and Iris verified. After an inconclusive lookup, interrupt a plain resume at `resumed`, suspend and resume again. The service should still show one lookup and no user retries.
+
+Race the late receipt against several user retries and an error rechecking Iris. Keep the receipt, error and retry count. Expire a stored receipt and an already accepted result, then retry with fresh proof from local storage or the service. Check for one retry in the original batch, two total writes, an unchanged prior checkpoint and one corrected answer after verification.
+
+Finish the original worker during a service lookup. Check which receipt survives when both verify, when one expires and when the worker loses its reply. While waiting for Moss, expire Iris's receipt, interrupt resume and check Iris again. The service should still show one lookup for Moss. Retry on either side of a released reservation and check that only the newly authorized write runs.
+
+Delay or lose the correction acknowledgement with a handler waiting to write. Check the native cancellation signal, the saved assignment and the actual notebook. Reject a save before and after an invocation. Reload the original checkpoint and check that a completed write needs no further grant.
+
+Retry Moss while Iris has expired. Check the service and journal before restoring Iris. The retry must count once and a plain resume must reuse any proof it found. Run this in shared and separate batches. Delay the original reply through several retries, then check that a late failure and a valid receipt survive together. Try a rejected receipt save and a successful one whose acknowledgement is lost.
+
+Save a failure or denial before and after a verified receipt for the same call. Check both orders with the worker finishing during a retry. Pause at `resumed`, while saving the request for proof and at `progress`. Let the receipt arrive, expire or change. A late receipt should clear the request. No calls or answer based on expired proof should reach the host. Check the service log and the retry count even when a lookup rejects.
+
+Let a failure prompt a second append. Restore the original receipt while saving calls or the answer, during authorization, before the write and after a restart. Check that the old approval and answer are stale and the corrected request can finish. Repeat with another append already completed in the interrupted batch. Preserve that receipt, grant the remaining work separately and check the final line count after one more correction.
+
+Hold the journal acknowledgement while another worker checks its signal before writing. Correct the request again before the unused replacement call runs. Test a verified receipt arriving before and after acceptance of a user decision. Check that the original decision survives alongside the service proof. Expire a trail fact while drafting, saving and checking delivery. Keep any remaining verified facts.
+
+Pause tool selection while checking a trail fact, preparing an answer and correcting an unsupported draft. Cancel or correct the assignment. Check that the paused callback receives cancellation and the old answer cannot become current.
+
+Interrupt a replacement batch with a read before a completed append and again before an untouched append. Expire the read before resume, while answering and before delivery. Verify that the next append runs once, any completed receipt survives another correction and the answer uses only current facts. Hold a cancellation or suspension acknowledgement while a handler waits to write. Check the service ledger before and after releasing it. Reject the save and verify that the prior request can recover.
+
+Repeat with the read accepted in its own batch. Expire it while authorizing the next action, during a suspension and after the answer is saved. Check both engines with and without a late receipt. Keep the accepted call in the journal and leave its expired value out of the answer.
+
+## Session changes
+
+Run `mise run test` to exercise [installed session storage](test/sessions.mjs) in temporary directories. The test opens two conversations with the same title and restarts real workers at the notebook handoffs. Check the service ledger for two attempts and two lines after recovery. Only Iris should appear if access to Moss is denied or the user stops before it runs.
+
+Cover a second process trying to resume the same session, a missing journal, a failed commit and an incompatible checkpoint. Check that a copy can recover while the original remains readable. For host-owned storage, interrupt after the host commits its answer and before the session sees it. Reopen from the original store and verify that the local conversation records the answer once.
+
+The [handoff tests](test/session-handoffs.mjs) use each pairing of session and host storage. Stop before dispatch, during a reservation and after a write. Advance a copy of the untouched journal with delivery retries. Even a higher revision must preserve evidence for each call in a partial batch. Check that a worker interrupted while releasing an unused reservation can finish the release and ask permission again. Compare a rejected first save with a committed save whose acknowledgement was lost. Close and reopen using the same adapters to check that the old worker released them.
+
+The installed test also loads a [host](test/session-host.mjs) from a second project with its own copy of the package. Remove its journal after a write, then put back the copy from before dispatch. Both attempts to resume must stop. Restore the original journal and check that the notebook still contains Iris exactly once.
 
 ## MCP changes
 
@@ -81,11 +159,11 @@ Compare the messages and tool outcomes that cross the host boundary. The adapter
 
 To reproduce the private preview, use a fresh checkout of the reviewed revision. Run the [README setup](README.md#run-the-examples), then `mise run archive` and `mise run preview`. The latter prints a new folder and two integrity values. Check the first against the archive output. Copy only that folder to a clean location outside the checkout and [verify both files](README.md#try-the-standalone-preview) with the values printed by the builder. Retain the original package and lockfile together with the corresponding tarball. Never ship the second build as an update.
 
-The Linux build supplies one copy of the project to all three verification jobs. Each runs it before checkout, then checks the source separately. Inspect the log for the actual platform, Node and npm versions, both artifact digests, effect counts and restored pin. A change in either digest requires verifying those bytes again. The consumer uses its own compiler, MCP server and child processes. They stay out of the npm archive. The package test corrupts each file in turn and checks that verification stops before install.
+The Linux build supplies the two SHA-512 values to all three verification jobs. Each runner checks the source, rebuilds both archives and verifies them outside the checkout against those values. Only the digests pass between jobs. CI keeps the preview off the public downloads page. Inspect the log for the actual platform, Node and npm versions, both artifact digests, effect counts and restored pin. A change in either digest requires verifying those bytes again. The consumer uses its own compiler, MCP server and child processes. They stay out of the npm archive. The package test corrupts each file in turn and checks that verification stops before install.
 
 Keep the [compatibility notes](README.md#compatibility) and [engine notices](THIRD-PARTY-NOTICES.md) current. The preview exercises scripted runs with protocol 1. Compare the default loop, DSH and the replacement engine against the same host record. Check that late replies cannot move a cancelled run forward. Report only the test counts and fixture outputs. Leave credentials, run data and checkpoint contents out of diagnostics.
 
-The checkout stays private. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry points, their type declarations, package metadata, README, license and engine notices. The package test installs the real archive offline in a fresh directory. It uses the locked runtime dependencies cached by the project install and checks the installed bytes, lockfile, declarations, integrity and example output.
+The repository is public. Use descriptive branch names and Conventional Commits. Leave issue keys and tracker links out of branch names, commits, pull requests and tracked files. The package stays private until publication is approved. For a release, update the version in `package.json` and `package-lock.json` together in a pull request. Run `mise run ci` and `mise run archive` from the reviewed revision. The archive contains only the compiled entry points, their type declarations, package metadata, README, connection guide, license and engine notices. The package test installs the real archive offline in a fresh directory. It uses the locked runtime dependencies cached by the project install and checks the installed bytes, lockfile, declarations, integrity and example output.
 
 Only publish after release approval. Verify ownership of the npm scope and check the name, version and SHA-512 integrity of the exact archive before uploading it. After publication compare the registry's `dist.integrity` with the recorded value. Keep the previous consumer version and lockfile available for rollback. Theseus releases do not bump the application version.
 
