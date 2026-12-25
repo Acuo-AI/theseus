@@ -3,12 +3,14 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	copyFileSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
 import { pack, type Archive } from "./pack.ts";
+import { readme } from "./readme.ts";
 
 function read(file: string) {
 	return JSON.parse(readFileSync(file, "utf8"));
@@ -81,6 +83,16 @@ export function preparePreview(directory: string) {
 		dependencies: source.dependencies,
 		devDependencies,
 	});
+	writeFileSync(join(directory, "README.md"), readme("preview"));
+	mkdirSync(join(directory, "docs"), { recursive: true });
+	for (const file of [
+		"LICENSE",
+		"THIRD-PARTY-NOTICES.md",
+		"docs/models.md",
+		"docs/inspection.md",
+		"docs/first-launch.svg",
+	])
+		copyFileSync(file, join(directory, file));
 	for (const file of [
 		"examples/calculator.mjs",
 		"examples/collect.mjs",
@@ -110,6 +122,13 @@ export function preparePreview(directory: string) {
 		"test/model-setup.mjs",
 		"test/notebook.mjs",
 		"test/orders-host.mjs",
+		"test/preview-history.mjs",
+		"test/preview-orders-app.mjs",
+		"test/preview-orders-host.mjs",
+		"test/preview-orders.mjs",
+		"test/preview-terminal.mjs",
+		"test/preview-terminal.py",
+		"test/preview-usage.mjs",
 		"test/permissions-client.mjs",
 		"test/permissions-host.mjs",
 		"test/pipeline-host.mjs",

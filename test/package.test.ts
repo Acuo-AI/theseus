@@ -3,20 +3,75 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
 	appendFileSync,
 	copyFileSync,
+	existsSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { executableArchive } from "../scripts/pack.ts";
 import { preparePreview } from "../scripts/preview.ts";
+import { readme } from "../scripts/readme.ts";
 
 function readJSON(path: string) {
 	return JSON.parse(readFileSync(path, "utf8"));
+}
+
+function checkGuide(directory: string, target: "preview" | "package") {
+	const guide = readFileSync(join(directory, "README.md"), "utf8");
+	assert.equal(guide, readme(target));
+	assert.doesNotMatch(
+		guide,
+		/\.github\/assets|<picture>|(?:examples|test)\/|mise (?:exec|run)/,
+	);
+	const links = new Set(
+		Array.from(guide.matchAll(/\[[^\]\n]*\]\(([^)\s]+)\)/g), ([, url]) => url),
+	);
+	for (const link of links) {
+		if (link.startsWith("https://") || link.startsWith("http://")) continue;
+		const [file, fragment] = link.split("#");
+		const path = join(directory, file || "README.md");
+		assert.ok(existsSync(path), link);
+		if (fragment === undefined) continue;
+		const page = file ? readFileSync(path, "utf8") : guide;
+		const headings = Array.from(page.matchAll(/^#+ (.+)$/gm), ([, title]) =>
+			title.toLowerCase().replaceAll(" ", "-"),
+		);
+		assert.ok(headings.includes(fragment), link);
+	}
+	for (const asset of [
+		"docs/first-launch.svg",
+		"docs/models.md",
+		"docs/inspection.md",
+		"LICENSE",
+		"THIRD-PARTY-NOTICES.md",
+	]) {
+		assert.ok(links.has(asset), asset);
+		assert.deepEqual(readFileSync(join(directory, asset)), readFileSync(asset));
+	}
+	for (const [, path] of readFileSync("README.md", "utf8").matchAll(
+		/\]\(((?:examples|test)\/[^)]+)\)/g,
+	)) {
+		const file = basename(path);
+		assert.equal(links.has(file), target === "preview", file);
+		if (target === "package") assert.ok(guide.includes(`\`${file}\``), file);
+		else
+			assert.deepEqual(readFileSync(join(directory, file)), readFileSync(path));
+	}
+}
+
+function privatePreview(directory: string) {
+	if (process.platform === "win32") return preparePreview(directory);
+	const mask = process.umask(0o077);
+	try {
+		return preparePreview(directory);
+	} finally {
+		process.umask(mask);
+	}
 }
 
 test("a clean consumer installs the licensed release by name", (t) => {
@@ -35,7 +90,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		assert.equal(lock.packages[""][field], source[field]);
 	}
 
-	const { original, upgrade } = preparePreview(consumer);
+	const { original, upgrade } = privatePreview(consumer);
+	checkGuide(consumer, "preview");
 	assert.equal(original.name, source.name);
 	assert.equal(original.version, source.version);
 	assert.notEqual(original.version, upgrade.version);
@@ -138,11 +194,12 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	];
 	for (const artifact of [original, upgrade]) {
 		assert.deepEqual(artifact.files.map((file) => file.path).sort(), files);
-		const executable = artifact.files.find(
-			(file) => file.path === source.bin.theseus,
-		);
-		assert.ok(executable);
-		assert.equal(executable.mode, 0o755);
+		for (const file of artifact.files)
+			assert.equal(
+				file.mode & 0o777,
+				file.path === source.bin.theseus ? 0o755 : 0o644,
+				file.path,
+			);
 	}
 
 	const bytes = readFileSync(join(consumer, original.filename));
@@ -168,6 +225,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		const bytes = readFileSync(archive);
 		appendFileSync(archive, "mismatch");
 		assert.throws(verify, /Archive integrity mismatch/);
+		assert.equal(existsSync(join(consumer, "node_modules")), false);
 		writeFileSync(archive, bytes);
 	}
 	const originalPackage = readFileSync(join(consumer, "package.json"));
@@ -186,7 +244,10 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.deepEqual(manifest.bin, source.bin);
 	assert.deepEqual(manifest.exports, source.exports);
 	assert.deepEqual(manifest.dependencies, source.dependencies);
-	for (const file of files.filter((f) => f !== "package.json")) {
+	checkGuide(installed, "package");
+	for (const file of files.filter(
+		(f) => f !== "package.json" && f !== "README.md",
+	)) {
 		assert.deepEqual(readFileSync(join(installed, file)), readFileSync(file));
 	}
 	const incomplete = join(consumer, "incomplete installation.mjs");

@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { readme } from "./readme.ts";
 
 const source = JSON.parse(readFileSync("package.json", "utf8"));
 const { name, license, description, type, bin, exports, dependencies } = source;
@@ -53,14 +54,20 @@ export function pack(
 	try {
 		mkdirSync(join(staging, ".build"));
 		mkdirSync(join(staging, "docs"));
-		for (const file of [...source.files, "LICENSE", "README.md"]) {
-			copyFileSync(file, join(staging, file));
+		for (const file of [...source.files, "LICENSE"]) {
+			const staged = join(staging, file);
+			copyFileSync(file, staged);
+			chmodSync(staged, file === bin.theseus ? 0o755 : 0o644);
 		}
-		chmodSync(join(staging, bin.theseus), 0o755);
+		const guide = join(staging, "README.md");
+		writeFileSync(guide, readme("package"));
+		chmodSync(guide, 0o644);
+		const manifest = join(staging, "package.json");
 		writeFileSync(
-			join(staging, "package.json"),
+			manifest,
 			`${JSON.stringify({ name, version, license, description, type, bin, exports, dependencies }, null, 2)}\n`,
 		);
+		chmodSync(manifest, 0o644);
 		const npmPack = (...args: string[]): Archive => {
 			const metadata = execFileSync(
 				process.execPath,

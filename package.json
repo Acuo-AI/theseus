@@ -1,6 +1,6 @@
 {
 	"name": "@acuo/theseus",
-	"version": "0.1.0-preview.1",
+	"version": "0.1.0-preview.2",
 	"license": "Apache-2.0",
 	"description": "Standalone TypeScript harness for running agents inside an application or on its own.",
 	"private": true,

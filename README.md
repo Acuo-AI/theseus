@@ -7,7 +7,7 @@
 
 Theseus is a portable TypeScript interface for running an agent in a script or behind an application. You provide the model, available tools, session store and result verification. A caller can change the engine without changing how it handles tool requests or verifies outcomes.
 
-Try the [offline notebook](#recover-an-interrupted-notebook-reply) or [connect a local or hosted model](docs/models.md) from the terminal. Use your own tool handoff or let Theseus call a local function or an application that controls a resource.
+Have the [standalone preview](#try-the-standalone-preview)? Open it in a new folder and [start Theseus](#open-theseus). Try the [offline notebook](#recover-an-interrupted-notebook-reply) or [connect a local or hosted model](docs/models.md). Then [run a request from a script](#run-a-request-from-a-script) and [use the same host in your app](#use-the-same-host-from-a-terminal-or-an-app).
 
 ## Run the examples
 
@@ -30,14 +30,14 @@ The [recovery example](examples/recovery.mjs) saves two receipts, drops the seco
 
 ## Install the local command
 
-Put the verified private archive in an empty project and run these commands on Linux, macOS or Windows.
+Use Node.js 24.20.0 and npm 11.19.0. If you've already [verified the preview folder](#try-the-standalone-preview), the command is installed there. For a separate project, put the verified second preview archive next to your package manifest and run these commands in that project.
 
 ```sh
-npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.1.tgz
+npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz
 npm exec --offline -- theseus --help
 ```
 
-The local command uses the same package as `import "@acuo/theseus"`. To run it directly, use `./node_modules/.bin/theseus --help` on Linux or macOS and `.\node_modules\.bin\theseus.cmd --help` on Windows.
+If your shell says `command not found: theseus`, start it from the project with `npm exec --offline -- theseus`. A local install puts the executable in the project's `node_modules/.bin`. The command uses the same package as `import "@acuo/theseus"`. To run it directly, use `./node_modules/.bin/theseus --help` on Linux or macOS and `.\node_modules\.bin\theseus.cmd --help` on Windows.
 
 Help prints the installed version and available commands without opening a session or loading credentials. Unsupported commands print usage on standard error and exit with status 2. If startup fails, check the installation and restore the pinned package with `npm ci --ignore-scripts`.
 
@@ -309,31 +309,37 @@ Theseus saves visibility and permission choices separately for each project fold
 
 ## Try the standalone preview
 
-The private preview includes a small npm project and two local archives. The first is the build to evaluate. The second uses the same code with a version ending in `-test-upgrade` for the upgrade test. Neither needs a registry account.
+Use a fresh copy of the private preview folder outside any checkout. It includes a small npm project with its own lockfile, two archives and the orders example. Use the full `sha512-` values from the builder for `ORIGINAL_INTEGRITY` and `UPGRADE_INTEGRITY`. Keep their order. A filename alone can't identify the second preview. The first preview used that same filename for a disposable test.
 
-Use a fresh copy of the preview folder outside any checkout. From that folder run the following command, replacing both quoted values with the complete `sha512-` strings supplied by the builder, in order.
+The project installs the second preview and checks its library and command together. The other archive ends in `-test-upgrade`. It only exercises an update. The `previous` directory contains the original first preview and both of its manifests for the separate rollback check.
 
 ```sh
-npm --ignore-scripts run verify -- "ORIGINAL_INTEGRITY" "UPGRADE_INTEGRITY"
+npm --ignore-scripts run verify -- "ORIGINAL_INTEGRITY" "UPGRADE_INTEGRITY" ./previous
+npm exec --offline -- theseus --help
+npm exec --offline -- theseus
 ```
 
-The first install fetches the public dependencies pinned in the lockfile. With those already cached, add `--offline` before `run`. The verifier checks the archives before installing, compiles the consumer with its own TypeScript and tests both local and delegated work. It reinstalls the first version without development tools, upgrades to the second version, then restores the original manifests and runs a clean install. It replaces the test project's `node_modules` each time.
+The verifier checks the archives before installing. The first install fetches the public packages pinned in the lockfile. If they're cached, add `--offline` before `run`. Linux and macOS also need Python 3 for the keyboard tests. Each install replaces the test project's `node_modules`. Verification finishes with the second preview installed. If you're testing a source build without a first preview folder, omit `./previous` to skip that comparison.
 
-Expect `red kite`, sums of `12` and exactly two writes for Iris and Moss. Denial, revocation before execution and Stop before dispatch leave the notebook empty. With a missing receipt, the host can verify Moss with one lookup. Without proof the worker asks about Moss alone. The test server records one stamp for the successful MCP call. The final version and integrity must match the first pair.
+Open the folder printed at the end of verification for command output, keyboard captures and `comparison.json`. The recorded usage comes from local fixtures, including a summary and a restart. Check the version and integrity against the builder. The orders example should give May 12 for the ship date, one hold for each approval and zero for a refusal or a revoked grant. The rollback check resumes three interrupted notebooks on copies. Expect six writes in six attempts.
+
+Use the default **Try Theseus without a model** to see an interrupted notebook reply, then [resume it](#recover-an-interrupted-notebook-reply). To try your own model, choose **Connect a model** and follow the [connection guide](docs/models.md). To try your app's workflow before connecting anything, choose **Open an existing project**, enter `./orders.mjs` and ask “When does order 218 ship?” [Run the same question from a script](#run-a-request-from-a-script), then [import the same host](#use-the-same-host-from-a-terminal-or-an-app).
 
 ### Compatibility
 
-The tested combination is Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. The DSH packages use 0.2.2-rc.5 with Cordis 4.1.0. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
+The preview targets Node.js 24.20.0 with npm 11.19.0 on Linux, macOS and Windows. The Linux and macOS comparisons use a pseudoterminal. Windows checks the installed command shims and simulates interactive console input. The local and hosted model checks use loopback servers with scripted replies. Use ES modules and run protocol 1. The consumer checks the declarations with TypeScript 6.0.3 and Node types 24.19.5. The DSH packages use 0.2.2-rc.5 with Cordis 4.1.0. The MCP client and test server use 2.6.0 and negotiate 2025-11-25 over stdio. See `preview.json` for the exact dependency versions and the lockfile for the full tree. Other combinations and live services haven't been qualified by these examples.
 
 ### Embed or remove the package
 
-In a private test application, keep the verified archive alongside the application manifests. Install the first build with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.1.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
+In a private test application, keep the verified archive alongside the application manifests. Install the second preview with `npm install --ignore-scripts --save-exact ./acuo-theseus-0.1.0-preview.2.tgz`. Import by package name. Keep the caller's existing model and permission checks and supply them through the adapters below. Omit `engine` for the default loop or choose an engine when starting a run. The host checks permission again where the resource is used. It owns credentials, the journal and the independent record of what happened.
 
-For diagnostics, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
+Start with `npm exec --offline -- theseus doctor` to [check the setup](#check-setup). For an unconfirmed operation, use the dispatch trace's call position and outcome. Keep arguments, receipts, credentials and checkpoints out of logs. A missing reply alone can't establish whether an effect happened.
 
 To upgrade, keep the previous two manifests and matching archive, verify the replacement and repeat the install with its filename. To roll back, restore both manifests and the previous archive and run `npm ci --ignore-scripts`.
 
-Keep both [model settings files](docs/models.md#switch-between-versions) in `~/.theseus`. The previous CLI uses your last compatible selection. Check it with `/model` before sending a message. Connections that need the newer CLI are available again when you upgrade.
+The first preview can reopen the shared protocol 1 notebook records in this check. It has no CLI. Keep the second preview and its saved sessions available for any CLI work that still needs review.
+
+If you switch between CLI builds, keep both [model settings files](docs/models.md#switch-between-versions) in `~/.theseus`. An earlier CLI without the provider picker uses your last compatible selection. Check it with `/model` before sending a message. Connections that need the newer CLI are available again when you upgrade.
 
 To remove Theseus, finish or reconcile pending operations through the original engine, switch the caller back to its previous adapter and run `npm uninstall @acuo/theseus`. Keep the host's receipts and saved state. A file dependency works for this private test. Dependabot needs a version source available to the consuming application.
 
@@ -491,24 +497,37 @@ Run `mise exec -- node examples/orders.mjs` after building. It prints `Order 218
 
 Give each tool a public description. If it's blank, Theseus looks for a title or description on the argument schema. The prompt uses the same tool definitions the harness received at the start of the request. It uses the titles or field names of declared scalar arguments to identify the target. Mark sensitive fields with `writeOnly: true` and keep credentials out of descriptions and public values. Theseus checks local references and matching schema branches before showing or saving those fields. A confirmed change keeps its public description and target together so the conversation picker can distinguish different actions on the same order.
 
-From the standalone preview folder, an app can import its host directly.
+Save this as `app.mjs` next to `orders.mjs` in the verified preview folder. It imports the host and supplies its own approval prompt. No CLI process is involved.
 
 ```js
+import { createInterface } from "node:readline/promises";
 import { createHost } from "./orders.mjs";
 import { runHost } from "@acuo/theseus/host";
 
-const approve = async ({ call }, signal) => {
-  signal.throwIfAborted();
-  return call.name === "hold" && call.arguments.order === 218;
-};
-const host = await createHost({ approve });
+async function approve({ call }, signal) {
+  if (call.name !== "hold") return false;
+  const form = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const choice = await form.question(`Hold order ${call.arguments.order}? [yes/no] `, { signal });
+    return choice.trim() === "yes";
+  } finally {
+    form.close();
+  }
+}
+
+const host = createHost({ approve });
 const result = await runHost(host, {
-  kind: "start", runId: "hold", input: "Hold order 218."
+  kind: "start", runId: "order", input: process.argv[2]
 });
 if (result.kind === "candidate") console.log(result.text);
 ```
 
-That example approves the scripted hold. In an app, show the proposed operation to the person deciding and return their choice. The host checks its own permission before acting and verifies each reply against the order records. Changing the callback can't grant access the host denied. The host records a denial if access is revoked while the journal saves the attempt. Revoking access after the change leaves its receipt intact.
+```sh
+node app.mjs "When does order 218 ship?"
+node app.mjs "Put order 218 on hold"
+```
+
+The first command prints `Order 218 ships on May 12.` The second asks you to approve the hold. Enter `yes` to allow it. Each invocation uses a fresh in-memory example. For an app that needs to recover work, use a durable store, journal and service receipts with a unique ID for each request. The host checks its own permission before acting and verifies each reply against the order records. Changing the callback can't grant access the host denied. The host records a denial if access is revoked while the journal saves the attempt. Revoking access after the change leaves its receipt intact.
 
 A terminal can load the same factory from a path the developer selected. Replace the direct import and factory call with the following.
 
