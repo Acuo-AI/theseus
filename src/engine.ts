@@ -9,10 +9,12 @@ import {
 	messages,
 	planSummary,
 	restore,
+	visibleMessages,
 } from "./engine-history.ts";
 import type {
 	Engine,
 	Model,
+	ModelContext,
 	ModelMessage,
 	ModelReply,
 	Proposal,
@@ -21,18 +23,78 @@ import type {
 	Turn,
 } from "./index.js";
 
-export type EngineOptions = { contextTokens: number; outputTokens: number };
+type Budget = { contextTokens: number; outputTokens: number };
+type Context = Pick<ModelContext, "history" | "temporary"> & {
+	instructions?: string;
+};
+export type EngineOptions = Budget & {
+	context?(turn: Turn, signal: AbortSignal): Context | Promise<Context>;
+};
+
+export function modelMessages(
+	turn: Pick<Turn, "results">,
+	{
+		messages,
+		history,
+		temporary,
+		purpose,
+	}: Pick<ModelContext, "messages" | "history" | "temporary" | "purpose">,
+) {
+	const result = structuredClone(messages);
+	const effects = new Set(
+		turn.results
+			.filter(({ outcome }) => outcome.kind === "effect")
+			.map(({ call }) => call.id),
+	);
+	for (const message of result) {
+		delete message.reasoning;
+		if (
+			message.role === "tool" &&
+			message.callId &&
+			effects.has(message.callId)
+		)
+			message.content = JSON.stringify({ kind: "effect" });
+	}
+	if (purpose === "compaction") return result;
+	let start = 0;
+	while (result[start]?.role === "system") start++;
+	if (history?.length) {
+		result.splice(start, 0, ...structuredClone(history));
+		const used = new Set<string>();
+		const aliases = new Map<string, string>();
+		let next = 1;
+		for (const message of result) {
+			for (const call of message.calls ?? []) {
+				const original = call.id;
+				while (used.has(call.id)) call.id = `call_${next++}`;
+				used.add(call.id);
+				aliases.set(original, call.id);
+			}
+			if (message.callId)
+				message.callId = aliases.get(message.callId) ?? message.callId;
+		}
+	}
+	for (const content of temporary ?? []) result.push({ role: "user", content });
+	return result;
+}
 
 function request(
 	turn: Turn,
 	model: Model,
 	signal: AbortSignal,
-	budget: EngineOptions,
+	budget: Budget,
 	messages: ModelMessage[],
 	tools: Tool[],
 	compact: boolean,
+	context?: Context,
 ) {
 	signal.throwIfAborted();
+	const keep = new Set(
+		turn.results
+			.filter(({ outcome }) => outcome.kind !== "value")
+			.map(({ call }) => call.id),
+	);
+	messages = visibleMessages(messages, turn.tools, keep);
 	const active = new Set(messages.map((m) => m.callId));
 	const projected = structuredClone({
 		...turn,
@@ -46,6 +108,10 @@ function request(
 	return model(projected, signal, {
 		...budget,
 		messages,
+		...(context?.history && {
+			history: visibleMessages(context.history, turn.tools),
+		}),
+		...(context?.temporary && { temporary: context.temporary }),
 		purpose: compact ? "compaction" : "conversation",
 		toolChoice: compact ? "none" : "auto",
 	});
@@ -177,6 +243,7 @@ async function* conversation(
 export function createEngine({
 	contextTokens,
 	outputTokens,
+	context,
 }: EngineOptions): Engine {
 	ensure(
 		Number.isSafeInteger(contextTokens) &&
@@ -194,10 +261,31 @@ export function createEngine({
 			active.throwIfAborted();
 			const { history, pending } = restore(turn, session.checkpoint);
 			appendResults(history, pending, turn.results);
+			const original = turn;
+			let supplied: Context | undefined;
+			async function refresh() {
+				if (!context) return;
+				supplied = structuredClone(
+					await context(structuredClone(original), active),
+				);
+				active.throwIfAborted();
+				turn = {
+					...original,
+					instructions: supplied.instructions ?? original.instructions,
+				};
+			}
+			if (context) await refresh();
 			for (let pass = 0; pass < 2; pass++) {
-				const plan = planSummary(history, turn, contextTokens, outputTokens);
+				const plan = planSummary(
+					history,
+					turn,
+					contextTokens,
+					outputTokens,
+					supplied,
+				);
 				if (!plan) break;
 				plan.messages.push({ role: "user", content: instruction });
+				const before = turn.instructions;
 				let summary: string;
 				try {
 					const replies = request(
@@ -212,9 +300,11 @@ export function createEngine({
 					summary = await summaryText(replies, active);
 				} catch {
 					active.throwIfAborted();
+					if (context) await refresh();
 					break;
 				}
-				if (!plan.replace(summary)) break;
+				if (context) await refresh();
+				if (before !== turn.instructions || !plan.replace(summary)) break;
 			}
 			begin(history, turn, outputTokens);
 			const reply = yield* conversation(
@@ -227,6 +317,7 @@ export function createEngine({
 						messages(history, turn),
 						turn.tools,
 						false,
+						supplied,
 					),
 				active,
 				stop,

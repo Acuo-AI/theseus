@@ -208,6 +208,12 @@ Selection chooses a read. A missing fact can require another lookup. Summary req
 
 ## Engine changes
 
+The [installed history check](test/stable-history.mjs) runs during `mise run test`. To compare with preview 3, install a fresh copy of each standalone consumer with `npm ci --offline --ignore-scripts`. Copy the check into the new consumer and run `node stable-history.mjs /path/to/previous/consumer` there. It seeds a conversation with the older package and runs each path on separate copies. Both local and hosted routes use loopback fixtures.
+
+Check the answer and the notebook’s single write before comparing the requests. Each row counts matching messages and tool definitions from the start of the preceding request. Look for the first change at the reminder, edited instructions, withdrawn read and summary. Reopening after acceptance should produce the same requests. The reported token counts come from the fixture. A null means no count was recorded. Elapsed time includes local storage and loopback traffic. None of these observations measures a live cache or a price.
+
+The [retained evidence check](test/retained-evidence.mjs) uses two identical questions and answers with different shipment dates in the tool results. It checks manual and automatic compaction, the provider’s fallback and reopening a saved conversation. The later date should survive with the retained exchange. Neither date should enter a summary request. Reordering connection fields should keep the result available. Changing a field or revoking access should remove it.
+
 Run `mise exec -- node examples/engine.mjs` after building. The [engine tests](test/engine.test.ts) check scripted requests, tool order, interruption, errors and summaries. The [installed comparison](test/engine-comparison.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
 
 The CLI and model host use `createEngine` through [connections](src/connections.ts). Use `@acuo/theseus/engine` and `EngineOptions` in consumers. Keep the earlier entry point as a re-export through preview 3. The [installed TypeScript consumer](test/consumer.mts) checks both imports.

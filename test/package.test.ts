@@ -259,6 +259,13 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		originalLock,
 	);
 	const installed = join(consumer, "node_modules", source.name);
+	for (const history of ["stable-history.mjs", "retained-evidence.mjs"]) {
+		copyFileSync(join("test", history), join(consumer, history));
+		execFileSync(process.execPath, [history], {
+			cwd: consumer,
+			stdio: "inherit",
+		});
+	}
 	const manifest = readJSON(join(installed, "package.json"));
 	assert.deepEqual(manifest.bin, source.bin);
 	assert.deepEqual(manifest.exports, source.exports);

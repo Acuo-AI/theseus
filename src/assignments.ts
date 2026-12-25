@@ -14,6 +14,7 @@ import {
 	type Model,
 	type ModelContext,
 	type RunState,
+	type Tool,
 	type ToolResult,
 	type Turn,
 } from "./index.ts";
@@ -57,7 +58,9 @@ export interface AssignmentOptions extends Omit<Adapters, "model" | "store"> {
 		context?: ModelContext,
 	): ReturnType<Model>;
 	applies(request: ToolRequest, input: string): Awaitable<boolean>;
-	recovery?: Omit<RecoveryOptions, "store" | "verifyResult">;
+	recovery?: Omit<RecoveryOptions, "store" | "verifyResult"> & {
+		mayShowResult?(definition: Tool): boolean;
+	};
 }
 
 export type AssignmentCommand =
@@ -180,11 +183,21 @@ function checkRecord(record: AssignmentState, id: string) {
 function withEvidence(
 	context: ModelContext | undefined,
 	evidence: ToolResult[],
+	tools: Tool[],
+	mayShowResult?: (definition: Tool) => boolean,
 ) {
 	if (!context || !evidence.length || context.purpose !== "conversation")
 		return context;
+	if (mayShowResult) {
+		evidence = evidence.filter(
+			({ call, outcome }) =>
+				outcome.kind !== "value" ||
+				tools.some((tool) => tool.name === call.name && mayShowResult(tool)),
+		);
+		if (!evidence.length) return context;
+	}
 	const messages = context.messages.slice();
-	const index = messages.findLastIndex((m) => m.role === "user");
+	const index = messages.findIndex((m) => m.role === "user");
 	messages.splice(index < 0 ? messages.length : index, 0, {
 		role: "user",
 		content:
@@ -204,6 +217,7 @@ function assignmentEngine(
 	engine: Engine | undefined,
 	local: AbortSignal,
 	restored: number,
+	mayShowResult?: (definition: Tool) => boolean,
 ) {
 	if (!engine) return;
 	const continued: Engine = (turn, model, signal, session) => {
@@ -216,7 +230,7 @@ function assignmentEngine(
 				model(
 					{ ...next, results: [...prior, ...next.results] },
 					active,
-					withEvidence(context, prior),
+					withEvidence(context, prior, next.tools, mayShowResult),
 				),
 			combined,
 			session,
@@ -1176,7 +1190,12 @@ export function createAssignment(options: AssignmentOptions) {
 			...adapters,
 			engine: reviewDelivery
 				? refresh
-				: assignmentEngine(adapters.engine, controller.signal, visible.length),
+				: assignmentEngine(
+						adapters.engine,
+						controller.signal,
+						visible.length,
+						recovery?.mayShowResult,
+					),
 			answers: checkedAnswers,
 			store: {
 				async load(id) {
@@ -1287,7 +1306,12 @@ export function createAssignment(options: AssignmentOptions) {
 						evidence: structuredClone(previousEvidence()),
 					},
 					AbortSignal.any([signal, controller.signal]),
-					withEvidence(context, previousEvidence()),
+					withEvidence(
+						context,
+						previousEvidence(),
+						turn.tools,
+						recovery?.mayShowResult,
+					),
 				);
 			},
 		});

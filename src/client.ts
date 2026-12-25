@@ -12,6 +12,7 @@ import {
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { compactConversation, compactionMessages } from "./compaction.ts";
+import { visibleMessages } from "./engine-history.ts";
 import {
 	loadHost,
 	type Host,
@@ -267,19 +268,32 @@ export async function clientHost(
 				let summary: Compaction | undefined;
 				const driver = modelDriver(selected, {
 					history: session.modelHistory(),
+					async requestHistory(tools, signal) {
+						if (!managed) return session.modelHistory();
+						return session.requestHistory(
+							{
+								tools,
+								connection: selected.connection,
+								verifyResult: managed.canReplay,
+							},
+							signal,
+						);
+					},
 					context,
 					onUsage(value) {
 						reportUsage(value);
 						onUsage?.(value);
 					},
 					guard,
-					async compactHistory(limit, signal) {
+					async compactHistory(limit, signal, historyTokens, evidence) {
 						if (!summary) return;
 						const result = await compactConversation(
 							session,
 							summary,
 							signal,
 							limit,
+							historyTokens,
+							evidence,
 						);
 						signal.throwIfAborted();
 						reportCompaction(result, onCompaction);
@@ -293,13 +307,31 @@ export async function clientHost(
 			bind?.(selected, guard.inspect, driver.preflight, (next) => {
 				driver = prepare(next);
 			});
-			const model: Model = (turn, ...args) => {
-				if (!managed) return driver.model(turn, ...args);
-				const visible = new Set(
+			const model: Model = (turn, signal, context) => {
+				if (!managed) return driver.model(turn, signal, context);
+				const visibleNames = new Set(
 					managed.handlers().map(({ tool }) => tool.name),
 				);
-				const tools = turn.tools.filter((tool) => visible.has(tool.name));
-				return driver.model({ ...turn, tools }, ...args);
+				const tools = turn.tools.filter(({ name }) => visibleNames.has(name));
+				const permitted = tools.filter(managed.mayShowResult);
+				if (permitted.length === turn.tools.length) {
+					if (context) session.recordModel(turn.runId, context);
+					return driver.model(turn, signal, context);
+				}
+				const results = turn.results.filter(
+					({ outcome, call }) =>
+						outcome.kind !== "value" ||
+						permitted.some((tool) => tool.name === call.name),
+				);
+				const keep = new Set(results.map(({ call }) => call.id));
+				const visible = context && {
+					...context,
+					messages: visibleMessages(context.messages, permitted, keep),
+					history:
+						context.history && visibleMessages(context.history, permitted),
+				};
+				if (visible) session.recordModel(turn.runId, visible);
+				return driver.model({ ...turn, tools, results }, signal, visible);
 			};
 			return {
 				model: measuredConnection(model),

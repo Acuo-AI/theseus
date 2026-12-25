@@ -73,6 +73,8 @@ export type ModelMessage = {
 };
 export type ModelContext = {
 	messages: ModelMessage[];
+	history?: ModelMessage[];
+	temporary?: string[];
 	purpose: "conversation" | "compaction";
 	toolChoice: "auto" | "none";
 	contextTokens: number;
