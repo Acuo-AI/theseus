@@ -1,3 +1,10 @@
+import {
+	checkDeliveries,
+	type Deliverable,
+	type DeliveryCheck,
+	type DeliveryEvidence,
+} from "./deliverables.ts";
+export type { Deliverable, DeliveryEvidence } from "./deliverables.ts";
 import { activeInspection, measuredModel } from "./inspection.ts";
 import { isDeepStrictEqual } from "node:util";
 
@@ -47,6 +54,7 @@ export type RunState = Turn &
 		status: "running" | "waiting" | "suspended" | "cancelled" | "answered";
 		pending: ToolCall[];
 		candidate?: string;
+		deliveries?: DeliveryCheck[];
 		checkpoint?: Json;
 	};
 type Awaitable<T> = T | Promise<T>;
@@ -102,6 +110,7 @@ export interface Engine {
 export type FactSource =
 	{ document: string; value: string } | { callId: string; path?: string[] };
 export type AnswerSubject =
+	| Deliverable
 	| { kind: "fact"; label: string; sources: FactSource[] }
 	| { kind: "action"; label: string; callId?: string };
 export type AnswerClaim =
@@ -111,12 +120,18 @@ export type AnswerClaim =
 				| "conflict"
 				| "missing"
 				| "completed"
+				| "draft"
 				| "failed"
 				| "denied"
 				| "unconfirmed";
 			label: string;
 	  };
 export interface AnswerPolicy {
+	inspectDelivery?(
+		target: Deliverable,
+		turn: Turn,
+		signal: AbortSignal,
+	): Awaitable<DeliveryEvidence | undefined>;
 	subjects(turn: Turn): AnswerSubject[];
 	claims(text: string, turn: Turn): AnswerClaim[] | undefined;
 	correct?(
@@ -382,7 +397,10 @@ function factValue(source: FactSource, results: ToolResult[]) {
 		return String(value);
 }
 
-function establish(subject: AnswerSubject, results: ToolResult[]): AnswerClaim {
+function establish(
+	subject: Exclude<AnswerSubject, Deliverable>,
+	results: ToolResult[],
+): AnswerClaim {
 	const { label } = subject;
 	requireValid(identifier(label), "Name the subject of the answer");
 	if (subject.kind === "action") {
@@ -416,6 +434,8 @@ function describeClaim(claim: AnswerClaim) {
 			return `The sources disagree about ${subject}.`;
 		case "missing":
 			return `I can’t determine ${subject}.`;
+		case "draft":
+			return `I verified a draft. I can’t confirm the request to ${label}.`;
 		case "completed":
 			return `The request to ${label} succeeded.`;
 		case "denied":
@@ -433,10 +453,19 @@ async function reconcile(
 	draft: string,
 	signal: AbortSignal,
 ) {
-	const evidence = policy
-		.subjects(copy(turn))
-		.map((s) => establish(s, turn.results));
-	if (!evidence.length) return draft;
+	const subjects = structuredClone(policy.subjects(copy(turn)));
+	if (!subjects.length) return { text: draft, deliveries: [] };
+	let deliveries = await checkDeliveries(policy, subjects, turn, signal);
+	function checked() {
+		let index = 0;
+		return subjects.map(
+			(s): AnswerClaim =>
+				s.kind === "deliverable"
+					? { kind: deliveries[index++].verdict, label: s.label }
+					: establish(s, turn.results),
+		);
+	}
+	let evidence = checked();
 	function supported(text: string) {
 		try {
 			const claims = policy.claims(text, copy(turn));
@@ -455,11 +484,11 @@ async function reconcile(
 		}
 	}
 	const observation = activeInspection();
-	const uncertain = evidence.find(
-		({ kind }) =>
-			kind === "conflict" || kind === "missing" || kind === "unconfirmed",
-	)?.kind;
 	function describe(result: "supported" | "corrected" | "fallback") {
+		const uncertain = evidence.find(
+			({ kind }) =>
+				kind === "conflict" || kind === "missing" || kind === "unconfirmed",
+		)?.kind;
 		observation?.evidence(
 			uncertain === "conflict" ||
 				uncertain === "missing" ||
@@ -470,26 +499,31 @@ async function reconcile(
 	}
 	if (supported(draft)) {
 		describe("supported");
-		return draft;
+		return { text: draft, deliveries };
 	}
 	if (policy.correct) {
 		signal.throwIfAborted();
+		let revised: string | undefined;
 		try {
 			const correct = () =>
 				policy.correct?.(copy({ turn, draft, evidence }), signal);
-			const revised = observation
+			revised = observation
 				? await observation.correct(correct, signal)
 				: await correct();
-			if (typeof revised === "string" && revised.trim() && supported(revised)) {
-				describe("corrected");
-				return revised;
-			}
 		} catch {
 			signal.throwIfAborted();
 		}
+		if (deliveries.length) {
+			deliveries = await checkDeliveries(policy, subjects, turn, signal);
+			evidence = checked();
+		}
+		if (typeof revised === "string" && revised.trim() && supported(revised)) {
+			describe("corrected");
+			return { text: revised, deliveries };
+		}
 	}
 	describe("fallback");
-	return evidence.map(describeClaim).join(" ");
+	return { text: evidence.map(describeClaim).join(" "), deliveries };
 }
 
 function finish(
@@ -643,13 +677,14 @@ export function createHarness({
 					if (!(await current(state)) || signal.aborted) return;
 					continue;
 				}
+				let deliveries: DeliveryCheck[] = [];
 				if (
 					answers &&
 					!session.candidateAccess?.aborted &&
 					proposal.kind === "candidate" &&
 					typeof proposal.text === "string"
 				) {
-					proposal.text = await reconcile(
+					const answer = await reconcile(
 						answers,
 						{
 							version,
@@ -662,11 +697,14 @@ export function createHarness({
 						proposal.text,
 						signal,
 					);
+					proposal.text = answer.text;
+					deliveries = answer.deliveries;
 					if (signal.aborted || !(await current(state))) return;
 				}
 				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
 					continue;
 				const [next, update] = finish(state, proposal);
+				if (deliveries.length) next.deliveries = deliveries;
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;
 				else delete next.checkpoint;

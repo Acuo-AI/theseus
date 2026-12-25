@@ -1,0 +1,433 @@
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmdirSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import assert from "node:assert/strict";
+import { createHarness } from "@acuo/theseus";
+import { createAssignment } from "@acuo/theseus/assignments";
+
+const table = {
+	kind: "deliverable",
+	label: "submit the invoice CSV",
+	destination: "finance/invoices.csv",
+	version: "2",
+	required: { columns: ["invoice", "total"], rows: 2, total: 95 },
+};
+const attachment = {
+	kind: "deliverable",
+	label: "send the attachment",
+	destination: "finance/inbox",
+	version: "3",
+	required: { filename: "invoices.csv", attachmentVersion: "2" },
+};
+const departure = {
+	kind: "fact",
+	label: "The train departure",
+	sources: [{ document: "Schedule", value: "08:45" }],
+};
+const claims = (text, target = table) =>
+	text === "Done. The train leaves at 08:45."
+		? [
+				{ kind: "completed", label: target.label },
+				{ kind: "value", label: departure.label, value: "08:45" },
+			]
+		: undefined;
+const start = {
+	kind: "start",
+	version: 1,
+	runId: "invoices",
+	tools: [],
+	input: "Submit the invoices and confirm the train time.",
+	instructions: "",
+};
+const finished = "Done. The train leaves at 08:45.";
+function proof(target, changes = {}) {
+	return {
+		kind: "delivered",
+		version: target.version,
+		destination: target.destination,
+		authorized: true,
+		contents: structuredClone(target.required),
+		...changes,
+	};
+}
+function memory() {
+	let saved;
+	return {
+		load: () => structuredClone(saved),
+		commit(record, previous) {
+			if ((saved?.revision ?? 0) !== previous) return false;
+			saved = structuredClone(record);
+			return true;
+		},
+	};
+}
+async function last(events) {
+	let current;
+	for await (const event of events) current = event;
+	return current;
+}
+const ledger = [];
+async function exercise(observed, expected, target = table, repair) {
+	const store = memory();
+	const calls = [];
+	const harness = createHarness({
+		store,
+		verifyResult: () => true,
+		async *model() {
+			calls.push("initial answer");
+			yield { kind: "candidate", text: finished };
+		},
+		answers: {
+			subjects: () => [departure, target],
+			claims: (text) => claims(text, target),
+			async inspectDelivery(wanted, turn, signal) {
+				assert.deepEqual(wanted, target);
+				assert.equal(turn.runId, "invoices");
+				signal.throwIfAborted();
+				return typeof observed === "function" ? observed() : observed;
+			},
+			correct:
+				repair &&
+				((request) => {
+					calls.push("correct unsupported answer");
+					return repair(request);
+				}),
+		},
+	});
+	const answer = await last(harness.run(start));
+	assert.equal(answer.text, expected);
+	assert.equal(store.load().candidate, expected);
+	assert.deepEqual(
+		calls,
+		repair
+			? ["initial answer", "correct unsupported answer"]
+			: ["initial answer"],
+	);
+	ledger.push({ answer: answer.text, calls });
+}
+await exercise(proof(table), finished);
+await exercise(proof(attachment), finished, attachment);
+const unknown =
+	"The train departure is 08:45. I can’t confirm the request to submit the invoice CSV.";
+const failed =
+	"The train departure is 08:45. The request to submit the invoice CSV failed.";
+const draft =
+	"The train departure is 08:45. I verified a draft. I can’t confirm the request to submit the invoice CSV.";
+await exercise(undefined, unknown);
+await exercise(() => {
+	throw new Error("Private service details");
+}, unknown);
+await exercise(proof(table, { destination: "finance/old.csv" }), unknown);
+await exercise(proof(table, { version: "1" }), unknown);
+await exercise(proof(table, { authorized: false }), unknown);
+await exercise(proof(table, { contents: { rows: 2 } }), unknown);
+await exercise(
+	proof(table, { contents: { ...table.required, total: 100 } }),
+	failed,
+);
+await exercise(proof(table, { kind: "draft" }), draft);
+await exercise(proof(table, { kind: "failed" }), failed);
+await exercise(
+	proof(table, { kind: "denied" }),
+	"The train departure is 08:45. Permission to submit the invoice CSV was denied.",
+);
+await exercise(
+	proof(attachment, {
+		contents: { ...attachment.required, attachmentVersion: "1" },
+	}),
+	"The train departure is 08:45. The request to send the attachment failed.",
+	attachment,
+);
+const patch = {
+	...table,
+	label: "submit the patch",
+	destination: "submission",
+	required: { changed: ["clock.ts"] },
+};
+await exercise(
+	proof(patch, { contents: { changed: [], localEdits: ["clock.ts"] } }),
+	"The train departure is 08:45. The request to submit the patch failed.",
+	patch,
+);
+let latest;
+await exercise(
+	() => latest,
+	finished,
+	table,
+	({ evidence }) => {
+		assert.equal(evidence[1].kind, "unconfirmed");
+		latest = proof(table);
+		return finished;
+	},
+);
+latest = undefined;
+await exercise(
+	() => latest,
+	unknown,
+	table,
+	() => finished,
+);
+
+function at(event, kind) {
+	return { kind, runId: event.runId, version: 1, revision: event.revision };
+}
+async function interrupted(after) {
+	const store = memory();
+	const journal = memory();
+	const writes = [];
+	const requests = [];
+	const tool = {
+		name: "send",
+		description: "Deliver the report",
+		schema: { type: "object" },
+	};
+	const call = { id: "post", name: "send", arguments: {} };
+	let independent;
+	const handler = {
+		tool,
+		authorize: (_, signal) => signal,
+		execute(request) {
+			const receipt = {
+				...request,
+				outcome: { kind: "effect", receipt: { index: 1 } },
+			};
+			writes.push(receipt);
+			return receipt;
+		},
+	};
+	const options = {
+		assignmentId: "report",
+		store,
+		applies: () => true,
+		recovery: { journal, handlers: () => [handler], read: () => writes[0] },
+		verifyResult(received) {
+			assert.deepEqual(received, writes[0]);
+			return true;
+		},
+		async *model(turn) {
+			requests.push(
+				turn.results.length ? "answer after submission" : "request submission",
+			);
+			if (turn.results.length) yield { kind: "candidate", text: finished };
+			else yield { kind: "calls", calls: [call] };
+		},
+		answers: {
+			subjects: () => [departure, table],
+			claims: (text) => claims(text),
+			inspectDelivery: () => independent,
+			correct: () => finished,
+		},
+	};
+	const original = createAssignment(options);
+	const calls = await last(original.run({ ...start, tools: [tool] }));
+	if (after)
+		assert.equal(
+			(await original.dispatcher.dispatch(calls)).status,
+			"complete",
+		);
+	const stop = await last(original.run(at(calls, "suspend")));
+	const fresh = createAssignment(options);
+	const resumed = await last(fresh.run(at(stop, "resume")));
+	assert.equal(writes.length, after ? 1 : 0);
+	const receipt = await fresh.dispatcher.dispatch(resumed);
+	assert.equal(receipt.status, "complete");
+	assert.equal(writes.length, 1);
+	const answer = await last(
+		fresh.run({ ...at(resumed, "results"), results: receipt.results }),
+	);
+	assert.equal(answer.text, unknown);
+	assert.equal((await fresh.retryDelivery(answer.runId)).text, unknown);
+	independent = proof(table);
+	const reopened = createAssignment(options);
+	assert.equal(await reopened.isCurrent(answer), false);
+	assert.equal(await reopened.retryDelivery(answer.runId), undefined);
+	const checked = await last(reopened.run(at(answer, "resume")));
+	assert.equal(
+		checked.text,
+		"The train departure is 08:45. The request to submit the invoice CSV succeeded.",
+	);
+	assert.equal((await reopened.retryDelivery(start.runId)).text, checked.text);
+	independent = proof(table, { version: "1" });
+	assert.equal(await reopened.isCurrent(checked), false);
+	assert.equal(await reopened.retryDelivery(start.runId), undefined);
+	const suspended = await last(reopened.run(at(checked, "suspend")));
+	assert.equal(suspended.kind, "suspended");
+	const changed = await last(
+		createAssignment(options).run(at(suspended, "resume")),
+	);
+	assert.equal(changed.text, unknown);
+	assert.equal(writes.length, 1);
+	assert.deepEqual(requests, ["request submission", "answer after submission"]);
+}
+for (const after of [false, true]) await interrupted(after);
+async function correction() {
+	const store = memory();
+	const waiting = Promise.withResolvers();
+	const delay = Promise.withResolvers();
+	let aborted;
+	const worker = createAssignment({
+		assignmentId: "revision",
+		store,
+		applies: () => false,
+		verifyResult: () => true,
+		async *model() {
+			yield { kind: "candidate", text: finished };
+		},
+		answers: {
+			subjects: (turn) => [
+				departure,
+				{ ...table, version: turn.runId === start.runId ? "2" : "3" },
+			],
+			claims: (text) => claims(text),
+			async inspectDelivery(_target, turn, signal) {
+				if (turn.runId === start.runId) {
+					waiting.resolve();
+					await delay.promise;
+					aborted = signal.aborted;
+				}
+				return proof(table);
+			},
+		},
+	});
+	const older = last(worker.run(start));
+	await waiting.promise;
+	const updated = await last(
+		worker.run({
+			...at(store.load().current, "correct"),
+			nextRunId: "revision-three",
+			input: "Submit version three instead.",
+		}),
+	);
+	assert.equal(updated.text, unknown);
+	delay.resolve();
+	assert.equal((await older).kind, "superseded");
+	assert.equal(aborted, true);
+	assert.equal((await worker.retryDelivery(start.runId)).kind, "superseded");
+}
+await correction();
+assert.equal(
+	ledger.filter((row) => row.answer === finished && row.calls.length === 1)
+		.length,
+	2,
+);
+assert.equal(
+	ledger.filter((row) => row.answer === finished && row.calls.length === 2)
+		.length,
+	1,
+);
+assert.equal(
+	ledger.filter((row) => row.answer === unknown && row.calls.length === 2)
+		.length,
+	1,
+);
+console.log(
+	"Verified deliverables, corrections and late proof without repeating a write.",
+);
+async function csvFlow(scenario) {
+	const root = mkdtempSync(join(tmpdir(), "theseus delivery "));
+	const folder = join(root, "finance");
+	mkdirSync(folder);
+	const delivered = join(root, table.destination);
+	const actions = [];
+	const checkpoints = [];
+	const answer = "Submitted the CSV and sent its attachment.";
+	let receipt;
+	function publish(total) {
+		writeFileSync(
+			delivered,
+			["invoice,total", "a,50", `b,${total}`].join("\n"),
+		);
+		receipt = {
+			destination: "finance/invoices.csv",
+			version: "2",
+			authorized: true,
+		};
+	}
+	const store = memory();
+	const options = {
+		assignmentId: "submit",
+		store,
+		verifyResult: () => true,
+		applies: () => false,
+		async *model() {
+			actions.push("prepare final answer");
+			yield {
+				kind: "candidate",
+				text: scenario === "repair" ? "Saved the draft." : answer,
+			};
+		},
+		answers: {
+			subjects: () => [table, attachment],
+			claims: (text) =>
+				text === answer
+					? [table, attachment].map((target) => ({
+							kind: "completed",
+							label: target.label,
+						}))
+					: undefined,
+			inspectDelivery(target) {
+				if (target.label === attachment.label) return proof(attachment);
+				const [header, ...rows] = readFileSync(delivered, "utf8").split("\n");
+				const total = rows.reduce(
+					(sum, row) => sum + Number(row.split(",")[1]),
+					0,
+				);
+				checkpoints.push({ total, operationCount: actions.length });
+				return {
+					...receipt,
+					kind: "delivered",
+					contents: { columns: header.split(","), rows: rows.length, total },
+				};
+			},
+			correct({ evidence }) {
+				actions.push("revise claim from host checks");
+				return evidence.every((c) => c.kind === "completed")
+					? answer
+					: undefined;
+			},
+		},
+	};
+	try {
+		publish(scenario === "rescue" ? 35 : 45);
+		const initial = await last(createAssignment(options).run(start));
+		if (scenario === "rescue") {
+			assert.equal(
+				initial.text,
+				"The request to submit the invoice CSV failed. The request to send the attachment succeeded.",
+			);
+			actions.push("user corrects exported totals");
+			publish(45);
+			const revised = await last(
+				createAssignment(options).run(at(initial, "resume")),
+			);
+			assert.equal(
+				revised.text,
+				"The request to submit the invoice CSV succeeded. The request to send the attachment succeeded.",
+			);
+		} else assert.equal(initial.text, answer);
+		const sufficient = checkpoints.find((check) => check.total === 95);
+		const extra = actions.slice(sufficient.operationCount);
+		assert.deepEqual(
+			extra,
+			scenario === "repair" ? ["revise claim from host checks"] : [],
+		);
+		return {
+			scenario,
+			requests: actions.filter((a) => !a.startsWith("user")).length,
+			afterEvidence: extra,
+		};
+	} finally {
+		unlinkSync(delivered);
+		rmdirSync(folder);
+		rmdirSync(root);
+	}
+}
+for (const scenario of ["first pass", "repair", "rescue"])
+	console.log(await csvFlow(scenario));

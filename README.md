@@ -483,6 +483,26 @@ Use trusted document values or point to a verified read with `{ callId, path: ["
 
 The caller owns the interpretation of the request and the draft. Return every requested subject and every claim, including extra assertions of success. Return `undefined` from `claims` for text you cannot fully interpret. An empty subject list leaves this answer unchecked. If the claims match, the original wording survives. Otherwise the optional `correct({ turn, draft, evidence }, signal)` can propose revised text using the same facts. Theseus checks that text again. If correction fails or is absent, it saves an answer built from the supported facts and any remaining uncertainty. The [installed cases](test/answers.mjs) show both paths.
 
+### Check a deliverable
+
+A receipt for creating a file can prove the write. To verify what was submitted, include a `deliverable` in `answers.subjects(turn)`. Derive the target from the active request. For example, an invoice export might require the following facts.
+
+```js
+const report = {
+  kind: "deliverable",
+  label: "submit the invoice CSV",
+  destination: "finance/invoices.csv",
+  version: "2",
+  required: { columns: ["invoice", "total"], rows: 2, total: 95 }
+};
+```
+
+Implement `answers.inspectDelivery(target, turn, signal)` on the trusted host. Read the actual submitted version and its authorization record independently. Return the observed `destination`, `version`, `kind` (`draft` or `delivered`), `authorized` and `contents`. Compute the contents from the submitted data. Copying the expected fields from the request would accept an incorrect file. For a confirmed refusal or failure, return the matching destination and version with `kind` set to `denied` or `failed`. Return `undefined` if you can't check. This callback can run repeatedly. Never write, send or repair an artifact in it.
+
+Theseus compares every required field, including nested values. Only a matching authorized delivery supports a `completed` claim. An exact draft supports `draft`. Wrong contents fail the check. A different version or destination, missing evidence or an unavailable check leaves the outcome unconfirmed. Use a separate label for each requested deliverable and identify every claim in `answers.claims`. A correction receives the checked claims, and Theseus checks again before accepting the revised answer.
+
+Keep `deliveries` in the saved run and `reviewDelivery` on the assignment. They preserve the requested checks and allow a fresh result after an interruption. Keep sensitive material out of the requested fields. Use a version or content digest when that is sufficient. Reopen an assignment with the same answer policy. If a receipt arrives late or the file changes, `isCurrent` rejects the stale answer and `retryDelivery` returns no answer. Resume the assignment at its current revision to review the evidence again without submitting the artifact again. The [installed comparison](test/deliverables.mjs) checks a real CSV, a stale attachment, a draft, an empty patch and an interrupted submission.
+
 ### Tools and ownership
 
 Supply the tools the model may request, each with a name, description and argument schema. A call has a unique `id`, a `name` and an `arguments` object. If you handle calls manually, validate each argument object against its schema and check current permission at execution time, including after a restart. Only the caller can authorize an operation. It retains the receipts for any effects.

@@ -1,3 +1,4 @@
+import { checkDeliveries } from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
 	createHarness,
@@ -36,6 +37,7 @@ export type AssignmentState = {
 		checkpoint?: RunState["checkpoint"];
 	};
 	restored?: number;
+	reviewDelivery?: true;
 	replaced?: RunState["pending"];
 };
 export interface AssignmentStore {
@@ -302,6 +304,43 @@ export function createAssignment(options: AssignmentOptions) {
 		if (saved?.current.runId === runId) return saved.current;
 	}
 
+	async function currentDelivery(saved: AssignmentState) {
+		const {
+			deliveries,
+			version,
+			runId,
+			input,
+			instructions,
+			tools,
+			results,
+			revision,
+		} = saved.current;
+		if (!deliveries) return true;
+		const policy = adapters.answers;
+		if (!policy || !deliveries.length) return false;
+		const turn = {
+			version,
+			runId,
+			input,
+			instructions,
+			tools,
+			results: saved.proposal?.retained ?? results,
+		};
+		const signal = active.controller.signal;
+		try {
+			const subjects = structuredClone(policy.subjects(structuredClone(turn)));
+			const checked = await checkDeliveries(policy, subjects, turn, signal);
+			return (
+				isDeepStrictEqual(deliveries, checked) &&
+				(await current(runId))?.revision === revision
+			);
+		} catch (error) {
+			if (signal.aborted || (await current(runId))?.revision !== revision)
+				return false;
+			throw error;
+		}
+	}
+
 	async function isCurrent(
 		event: AssignmentEvent | Delivery,
 		verified?: (previous: ToolResult[]) => void,
@@ -367,7 +406,10 @@ export function createAssignment(options: AssignmentOptions) {
 		if (saved && !(await validProposal(saved))) return false;
 		if (
 			(event.kind === "candidate" || event.kind === "saved") &&
-			(state.status !== "answered" || state.candidate !== event.text)
+			(state.status !== "answered" ||
+				state.candidate !== event.text ||
+				!saved ||
+				!(await currentDelivery(saved)))
 		)
 			return false;
 		if (typeof verified === "function" && saved?.previous.length) {
@@ -408,7 +450,8 @@ export function createAssignment(options: AssignmentOptions) {
 		if (
 			status === "answered" &&
 			typeof candidate === "string" &&
-			(await validProposal(saved))
+			(await validProposal(saved)) &&
+			(await currentDelivery(saved))
 		)
 			return {
 				...position(saved.current),
@@ -889,6 +932,7 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		suspend = false,
 		retry?: ToolRequest,
+		reviewDelivery = false,
 	): AsyncGenerator<AssignmentEvent, void> {
 		const prior = saved.current;
 		const next: RunState = {
@@ -901,6 +945,7 @@ export function createAssignment(options: AssignmentOptions) {
 			revision: saved.revision + 1,
 			current: next,
 			previous: saved.previous,
+			...(reviewDelivery ? { reviewDelivery: true } : {}),
 			...(saved.restored ? { restored: saved.restored } : {}),
 		};
 		let retained: ToolResult[] = [];
@@ -923,6 +968,7 @@ export function createAssignment(options: AssignmentOptions) {
 		}
 		if (!updated.unresolved) {
 			delete next.candidate;
+			delete next.deliveries;
 			delete next.checkpoint;
 			next.pending = [];
 			if (prior.results.length || retained.length) {
@@ -983,6 +1029,14 @@ export function createAssignment(options: AssignmentOptions) {
 					!(await validProposal(original))))
 		) {
 			yield* rewind(original, command.kind === "suspend");
+			return;
+		}
+		if (
+			original?.current.status === "answered" &&
+			(command.kind === "resume" || command.kind === "suspend") &&
+			!(await currentDelivery(original))
+		) {
+			yield* rewind(original, command.kind === "suspend", undefined, true);
 			return;
 		}
 		if (command.kind === "retryReceipt") {
@@ -1046,7 +1100,7 @@ export function createAssignment(options: AssignmentOptions) {
 		];
 		let rebuild = false;
 		if (
-			original?.previous.length &&
+			(original?.previous.length || original?.restored) &&
 			(action.kind === "resume" || action.kind === "results")
 		) {
 			const { current } = original;
@@ -1085,24 +1139,37 @@ export function createAssignment(options: AssignmentOptions) {
 			return true;
 		}
 		const { answers } = adapters;
+		const reviewDelivery =
+			original?.reviewDelivery && original.current.runId === runId;
+		const refresh: Engine = async function* () {
+			yield { kind: "candidate", text: "I can’t confirm delivery." };
+		};
 		const worker = createHarness({
 			...adapters,
-			engine: assignmentEngine(
-				adapters.engine,
-				controller.signal,
-				visible.length,
-			),
-			answers: answers?.correct
-				? {
-						subjects: (turn) => answers.subjects(turn),
-						claims: (text, turn) => answers.claims(text, turn),
-						correct: (request, signal) =>
-							answers.correct?.(
-								request,
-								AbortSignal.any([signal, controller.signal]),
-							),
-					}
-				: answers,
+			engine: reviewDelivery
+				? refresh
+				: assignmentEngine(adapters.engine, controller.signal, visible.length),
+			answers: answers && {
+				subjects: (turn) => answers.subjects(turn),
+				claims: (text, turn) =>
+					reviewDelivery ? undefined : answers.claims(text, turn),
+				inspectDelivery:
+					answers.inspectDelivery &&
+					((target, turn, signal) =>
+						answers.inspectDelivery?.(
+							target,
+							turn,
+							AbortSignal.any([signal, controller.signal]),
+						)),
+				correct:
+					!reviewDelivery && answers.correct
+						? (request, signal) =>
+								answers.correct?.(
+									request,
+									AbortSignal.any([signal, controller.signal]),
+								)
+						: undefined,
+			},
 			store: {
 				async load(id) {
 					const state = await current(id);
@@ -1165,10 +1232,14 @@ export function createAssignment(options: AssignmentOptions) {
 						if (saved?.current.checkpoint !== undefined)
 							proposal.checkpoint = saved.current.checkpoint;
 					}
-					const state = {
+					const state: AssignmentState = {
 						assignmentId,
 						revision: revision + 1,
 						current: next,
+						...(reviewDelivery &&
+						(next.status === "running" || next.status === "suspended")
+							? { reviewDelivery: true }
+							: {}),
 						...(previous && prefix.length ? { restored: prefix.length } : {}),
 						...(previous &&
 						saved?.replaced &&
@@ -1230,6 +1301,11 @@ export function createAssignment(options: AssignmentOptions) {
 					yield* rewind(saved);
 					return;
 				}
+				if (event.kind === "candidate" && !(await currentDelivery(saved))) {
+					if ((await current(runId))?.revision !== modelRevision) break;
+					yield* rewind(saved, !!reviewDelivery, undefined, true);
+					return;
+				}
 				const inspect = inspection(saved, controller.signal);
 				const requested =
 					command.kind === "retryReceipt" && event.kind === "resumed"
@@ -1241,7 +1317,7 @@ export function createAssignment(options: AssignmentOptions) {
 				yield { ...event, assignmentId };
 				if (
 					saved.current.status !== "running" ||
-					!saved.previous.length ||
+					(!saved.previous.length && !saved.restored) ||
 					(await current(runId))?.revision !== modelRevision
 				)
 					continue;

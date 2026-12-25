@@ -230,7 +230,10 @@ function install(record, step) {
 	console.log(step, record.name, record.version, record.integrity);
 	installs.push({ step, ...record, ...checkCommand(record) });
 	example("collect.mjs", "red kite");
-	if (step === "original") run("answers.mjs");
+	if (step === "original") {
+		run("answers.mjs");
+		run("deliverables.mjs");
+	}
 	if (runtimeOnly) {
 		assert.ok(!existsSync("node_modules/typescript"));
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));

@@ -68,6 +68,8 @@
 		".build/files.js",
 		".build/host.d.ts",
 		".build/host.js",
+		".build/deliverables.d.ts",
+		".build/deliverables.js",
 		".build/index.d.ts",
 		".build/index.js",
 		".build/inspection-command.js",
