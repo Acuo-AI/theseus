@@ -15,6 +15,7 @@ import {
 	type Usage,
 } from "./provider.ts";
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
+import type { Attachment } from "./attachments.js";
 import { fileTools, projectRead } from "./files.ts";
 import { fileReview } from "./file-claims.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
@@ -310,6 +311,7 @@ export async function perform({
 	input,
 	replacePrompt,
 	context,
+	attachments,
 	approve,
 	signal,
 	onEvent,
@@ -324,6 +326,7 @@ export async function perform({
 	input?: string;
 	replacePrompt?: boolean;
 	context?: string;
+	attachments?: readonly Attachment[];
 	approve: Decision;
 }) {
 	signal?.throwIfAborted();
@@ -406,6 +409,8 @@ export async function perform({
 						checked,
 						replacePrompt,
 					);
+		if (files && input !== undefined)
+			for (const file of attachments ?? []) file.remember(request.runId);
 		if (request.kind === "resume") {
 			const state = await session.current(host);
 			if (state) {

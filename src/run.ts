@@ -215,11 +215,9 @@ export async function run(args: string[]) {
 		const request = inputFor(options.prompt, pipe);
 		if (!request) return fail("invalid");
 		signal.throwIfAborted();
-		const context = attachmentContext(
-			options.attach?.map((path) => selectAttachment(options, path)) ?? [],
-			request.context,
-			signal,
-		);
+		const attachments =
+			options.attach?.map((path) => selectAttachment(options, path)) ?? [];
+		const context = attachmentContext(attachments, request.context, signal);
 		const { openConversation, perform, SetupError, ConnectionError } =
 			await import("./client.ts");
 		const view = observe(evidence, format);
@@ -234,6 +232,7 @@ export async function run(args: string[]) {
 					signal,
 					input: request.input,
 					context,
+					attachments,
 					approve: () => undefined,
 					evidence,
 					onDispatch: view.dispatch,

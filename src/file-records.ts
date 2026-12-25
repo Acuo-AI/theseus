@@ -43,6 +43,12 @@ export function fileRecords(root: string, directory: string) {
 				);
 				CREATE INDEX IF NOT EXISTS file_paths ON operations(path);
 				CREATE INDEX IF NOT EXISTS file_targets ON operations(target);
+				CREATE TABLE IF NOT EXISTS selections (
+					id TEXT PRIMARY KEY,
+					target TEXT,
+					version TEXT NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS selected_targets ON selections(target);
 			`);
 			return action(db);
 		} finally {
@@ -62,6 +68,50 @@ export function fileRecords(root: string, directory: string) {
 				]),
 			),
 		] as const;
+	}
+
+	function resource(runId: string, path: string) {
+		return digest(JSON.stringify([root, runId, path]));
+	}
+
+	function proposalId(keys: ReturnType<typeof key>) {
+		return digest(JSON.stringify(keys));
+	}
+
+	function selectionVersion(file: FileTarget | FileError) {
+		return digest(
+			JSON.stringify(
+				file instanceof FileError
+					? [file.message]
+					: [file.target, file.parent, file.stamp],
+			),
+		);
+	}
+
+	function remember(
+		id: string,
+		target: string | null,
+		file: FileTarget | FileError,
+	) {
+		use((db) =>
+			db
+				.prepare(
+					"INSERT OR IGNORE INTO selections(id,target,version) VALUES(?,?,?)",
+				)
+				.run(id, target, selectionVersion(file)),
+		);
+	}
+
+	function attach(runId: string, path: string, file: FileTarget) {
+		remember(
+			resource(runId, resolve(root, path)),
+			resource(runId, file.target),
+			file,
+		);
+	}
+
+	function propose(request: ToolRequest, file: FileTarget | FileError) {
+		remember(proposalId(key(request)), null, file);
 	}
 
 	function read(request: ToolRequest): ToolResult | undefined {
@@ -85,10 +135,9 @@ export function fileRecords(root: string, directory: string) {
 	) {
 		const keys = key(request);
 		const { call, runId } = request;
-		const resource = (path: string) =>
-			digest(JSON.stringify([root, runId, path]));
-		const path = resource(resolve(root, String(call.arguments.path)));
-		const target = file instanceof FileError ? null : resource(file.target);
+		const path = resource(runId, resolve(root, String(call.arguments.path)));
+		const target =
+			file instanceof FileError ? null : resource(runId, file.target);
 		const snapshot = (subject: FileTarget | FileError) =>
 			subject instanceof FileError
 				? null
@@ -99,22 +148,32 @@ export function fileRecords(root: string, directory: string) {
 				.run(...keys),
 		);
 		if (!acquired.changes) return read(request);
-		const last =
-			call.name === "edit_file" && target
-				? use((db) =>
-						db
-							.prepare(`
-			SELECT snapshot FROM operations
-			WHERE (path=? OR target=?) AND json_extract(outcome,'$.kind') IN ('value','effect')
-			ORDER BY rowid DESC LIMIT 1
-		`)
-							.get(path, target),
+		const changed =
+			(call.name === "edit_file" || call.name === "create_file") &&
+			use((db) => {
+				const version = selectionVersion(file);
+				const proposed = db
+					.prepare("SELECT version FROM selections WHERE id=?")
+					.get(proposalId(keys));
+				if (proposed && proposed.version !== version) return true;
+				if (call.name !== "edit_file" || !target) return false;
+				const last = db
+					.prepare(`
+					SELECT snapshot FROM operations
+					WHERE (path=? OR target=?) AND json_extract(outcome,'$.kind') IN ('value','effect')
+					ORDER BY rowid DESC LIMIT 1
+				`)
+					.get(path, target);
+				if (last?.snapshot) return last.snapshot !== snapshot(file);
+				return !!db
+					.prepare(
+						"SELECT 1 FROM selections WHERE (id=? OR target=?) AND version<>? LIMIT 1",
 					)
-				: undefined;
-		const { outcome, verified }: FileResult =
-			last?.snapshot && last.snapshot !== snapshot(file)
-				? { outcome: { kind: "failed", reason: errors.changed } }
-				: await action();
+					.get(path, target, version);
+			});
+		const { outcome, verified }: FileResult = changed
+			? { outcome: { kind: "failed", reason: errors.changed } }
+			: await action();
 		const saved = use((db) =>
 			db
 				.prepare(
@@ -133,6 +192,8 @@ export function fileRecords(root: string, directory: string) {
 	}
 	return {
 		read,
+		attach,
+		propose,
 		perform,
 		verifyResult: (result: ToolResult) =>
 			isDeepStrictEqual(read(result), result),

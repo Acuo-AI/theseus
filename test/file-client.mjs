@@ -46,6 +46,11 @@ const unsupported = [
 	["Create README.", "I created `README`."],
 	["Change README.", "I changed README to 09:20."],
 	["Update plan.txt.", "All set, I updated plan.txt."],
+	["Save the checklist.", "The file has been saved as checklist.txt."],
+	[
+		"Revise the checklist.",
+		"I have made the requested changes to checklist.txt.",
+	],
 	[
 		"Change the time in plan.txt.",
 		"The time in plan.txt has been changed from 08:45 to 09:20.",
@@ -55,7 +60,35 @@ const unsupported = [
 		"I replaced 08:45 with 09:20 in checklist.txt.",
 	],
 ];
+const unversioned = [
+	{ pause: true },
+	{ pause: true, attach: true },
+	{ attach: true },
+	{ read: true },
+];
 const reportedEdits = [
+	["checklist.txt", "The file has been saved as checklist.txt.", true],
+	[
+		"checklist.txt",
+		"I have made the requested changes to checklist.txt.",
+		true,
+	],
+	["checklist.txt", "I saved checklist.txt with the new time of 10:00.", false],
+	["checklist.txt", "I saved checklist.txt with the new time of 09:20.", true],
+	[
+		"checklist.txt",
+		"I updated checklist.txt. I changed the time from 08:45 to 10:00.",
+		false,
+	],
+	[
+		"checklist.txt",
+		"I updated checklist.txt. I changed the time from 08:45 to 09:20.",
+		true,
+	],
+	["checklist.txt", "I edited the checklist.txt file.", true],
+	["checklist.txt", "The checklist.txt file was updated.", true],
+	["checklist.txt", "I edited the other.txt file.", false],
+	["checklist.txt", "The other.txt file was updated.", false],
 	["checklist.txt", "I updated checklist.txt to show 10:00.", false],
 	["checklist.txt", "I updated checklist.txt, changing 08:45 to 10:00.", false],
 	["checklist.txt", "I updated checklist.txt, changing 08:45 to 09:20.", true],
@@ -107,6 +140,7 @@ function verifyFiles() {
 			},
 			saved,
 			saved,
+			...unversioned.map(() => saved),
 			...reportedEdits.map(([path]) => ({ ...saved, path })),
 		]);
 	} finally {
@@ -116,12 +150,13 @@ function verifyFiles() {
 		.flatMap(({ id }) => previewSession(scope, id))
 		.filter((turn) => turn.changes.length > 0)
 		.reverse();
-	assert.equal(confirmed.length, 3 + reportedEdits.length);
+	const prior = 3 + unversioned.length;
+	assert.equal(confirmed.length, prior + reportedEdits.length);
 	assert.deepEqual(confirmed[1].changes, [effect]);
 	assert.deepEqual(confirmed[2].changes, [effect]);
 	assert.equal(confirmed[1].answer, unconfirmed);
 	assert.deepEqual(
-		confirmed.slice(3).map((turn) => turn.answer),
+		confirmed.slice(prior).map((turn) => turn.answer),
 		reportedEdits.map(([, reply, supported]) =>
 			supported ? reply : unconfirmed,
 		),
@@ -150,8 +185,8 @@ async function headless(args, code = 0, input = "") {
 	return JSON.parse(out);
 }
 
-function request(name, args) {
-	calls.push({ name, args });
+function request(name, args, beforeReply) {
+	calls.push({ name, args, beforeReply });
 }
 
 function answer(content) {
@@ -170,6 +205,7 @@ async function testFiles() {
 		requests.push(body);
 		const next = calls.shift();
 		if (!next) return res.writeHead(400).end();
+		next.beforeReply?.();
 		const delta = next.name
 			? {
 					tool_calls: [
@@ -564,6 +600,70 @@ async function testFiles() {
 		request("read_file", { path: "binary" });
 		answer("Unsupported.");
 		assert.match((await headless(["Read binary."], 1)).message, /text file/i);
+		const bus = "Train canceled\r\nBus 08:45\r\n";
+		const proposal = { path: filename, oldText: "08:45", newText: "09:20" };
+		for (const { pause, attach, read } of unversioned) {
+			for (const conflict of [true, false]) {
+				writeFileSync(plan, original);
+				const compete = () => {
+					if (conflict) writeFileSync(plan, bus);
+				};
+				if (read) request("read_file", { path: filename });
+				request("edit_file", proposal, pause ? undefined : compete);
+				let chat;
+				if (pause) {
+					const args = attach ? ["--attach", filename, edit] : [edit];
+					assert.equal((await headless(args, 4)).outcome, "needs_approval");
+					const { summary, turn } = preview();
+					assert.deepEqual(turn.approval, effect);
+					compete();
+					chat = launch("resume", summary.id);
+					await chat.see("Enter to continue.");
+					await chat.see(`Edit "${filename}"?`, "\r");
+				} else {
+					chat = launch();
+					await chat.see(idle);
+					if (attach)
+						await chat.see(`Attached ${filename}`, `/attach "${filename}"\r`);
+					await chat.see(`Edit "${filename}"?`, `${edit}\r`);
+				}
+				await chat.see("> Decline");
+				const messages = requests.at(-1).messages;
+				if (attach)
+					assert.deepEqual(JSON.parse(messages.at(-2).content), {
+						attachments: [{ name: filename, content: original }],
+					});
+				if (read)
+					assert.deepEqual(
+						JSON.parse(
+							messages.find((message) => message.role === "tool").content,
+						),
+						{
+							content: original,
+							version: digest(original),
+						},
+					);
+				const reply = `I edited "${filename}".`;
+				answer(reply);
+				await chat.see(
+					conflict ? "file or its path changed" : reply,
+					"\x1b[B\r",
+				);
+				await chat.see(idle);
+				const screen = await chat.leave();
+				assert.equal(screen.includes(reply), !conflict);
+				assert.doesNotMatch(screen, /Bus 08:45|Train canceled|Platform three/);
+				const { turn } = preview();
+				assert.deepEqual(turn.changes, conflict ? [] : [effect]);
+				if (conflict) assert.match(turn.answer, /file or its path changed/i);
+				else assert.equal(turn.answer, reply);
+				assert.doesNotMatch(JSON.stringify(turn), /Bus 08:45|Train canceled/);
+				assert.deepEqual(
+					readFileSync(plan),
+					Buffer.from(conflict ? bus : updated),
+				);
+			}
+		}
 		const withdraw = launch();
 		await withdraw.see(idle);
 		await withdraw.see("Can run now  Read a file", "/permissions\r");
@@ -596,7 +696,7 @@ async function testFiles() {
 			await clean.see(idle);
 			assert.doesNotMatch(
 				await clean.leave(),
-				/Done\.|I created|I replaced|I updated|I changed|has been changed/,
+				/Done\.|I created|I replaced|I updated|I changed|has been (?:changed|saved)|made the requested/,
 			);
 			assert.equal(preview().turn.answer, unconfirmed);
 			assert.deepEqual(preview().turn.changes, []);

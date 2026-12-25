@@ -187,7 +187,9 @@ export function fileTools({
 			handler: {
 				tool: definition(name),
 				authorize(request, signal) {
-					selection(request);
+					const target = selection(request);
+					if (name === "edit_file" || name === "create_file")
+						records.propose(request, target);
 					return signal;
 				},
 				execute(request, context) {

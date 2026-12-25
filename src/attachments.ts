@@ -1,19 +1,26 @@
 import { basename } from "node:path";
+import { fileRecords } from "./file-records.ts";
 import {
 	errors,
 	failure,
 	FileError,
 	fileSpace,
+	inside,
 	textContent,
 	type FileScope,
 } from "./file-paths.ts";
 
 export function selectAttachment(scope: FileScope, path: string) {
 	try {
-		const target = fileSpace(scope).locate(path, "select");
+		const space = fileSpace(scope);
+		const target = space.locate(path, "select");
 		if (target.type !== "file") throw new FileError(errors.file);
 		return {
 			name: basename(path),
+			remember(runId: string) {
+				if (inside(space.root, target.target))
+					fileRecords(space.root, space.directory).attach(runId, path, target);
+			},
 			read() {
 				try {
 					return textContent(target.read()).text;

@@ -9,13 +9,28 @@ const operations = {
 		"updated",
 		"changed",
 		"modified",
+		"revised",
+		"adjusted",
+		"corrected",
+		"rewrote",
+		"rewritten",
+		"set",
 		"appended",
 		"replaced",
 	],
 	either: ["wrote", "written", "saved", "added"],
 };
-const verbs = Object.values(operations).flat();
-const markers = [...verbs, "done"];
+const completionVerbs = [
+	"made",
+	"applied",
+	"implemented",
+	"completed",
+	"finished",
+	"performed",
+];
+const verbs = [...Object.values(operations).flat(), ...completionVerbs];
+const states = ["complete", "done"];
+const markers = [...verbs, ...states];
 const completion = new RegExp(`\\b(?:${markers.join("|")})\\b`, "i");
 const action = `(${verbs.join("|")})`;
 const separator = new RegExp(
@@ -28,21 +43,27 @@ const active = new RegExp(
 		"\\s+(.+)$",
 	"i",
 );
+const resultAction = `(${markers.join("|")})(?=[.!]|$|\\s+(?:successfully|as|with|from|to|for|under)\\b)(.*)$`;
 const passive = new RegExp(
-	"^(.+?)\\s+(?:has been|was|is|have been|were)\\s+(?:(?:just|now|successfully)\\s+)*" +
-		action +
-		"(?=[.!]|$|\\s+(?:successfully|as requested|with|from|to|for)\\b)(.*)$",
+	"^(.+?)\\s+(?:has been|was|is|have been|were|are)\\s+(?:(?:just|now|successfully)\\s+)*" +
+		resultAction,
 	"i",
 );
+const fragment = new RegExp(`^(.+?)\\s+${resultAction}`, "i");
 const history =
 	/\b(?:was|were)\s+(?:created|generated|written|saved)\s+with\b/i;
 const file =
 	/^(?:(?:a|an|the|your|new|requested|existing|updated)\s+)*(?:file|document)(?=$|[\s:])(?:\s+(?:called|named)(?=$|[\s:]))?[\s:]*/i;
 
+const editReport =
+	/^(?:(?:a|an|the|all|your|my|our|requested|necessary|new|following|proposed)\s+)*(?:changes?|edits?|updates?|revisions?|modifications?|corrections?)\b.*?\s+(?:to|in|on|for)\s+(.+)$/i;
+const destination =
+	/^(?:(?:(?:the|a|your|new|updated)\s+)*(?:file|document|it)\s+)?(?:as|to|under)\s+(.+)$/i;
+const followup =
+	/^(it|(?:the|your|this|that)\s+[\p{L} ]+?)\s+((?:now|shows|reads|says|is)\s+.+)$/iu;
 const locationPhrase =
 	/\s+(?:in|inside|within)\s+(.+?)(?=\s+(?:from|to|with|so|now)\s+|$)/i;
-const changesText = /^(?:changed|replaced|edited|updated|modified)$/;
-const exchange = /^(?:changed|replaced)$/;
+const exchange = /^(?:changed|replaced|set)$/;
 const quotedText =
 	/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'[^'\n]*'|\x60[^\x60\n]*\x60/g;
 const number = /(?<![\w.:])[-+]?\d+(?:(?::\d{2}){1,2}|\.\d+)?(?!\w|[.:]\d)/g;
@@ -61,13 +82,26 @@ type Replacement = { before?: string; after: string };
 type Claim = { target: string; verb: string; change?: Replacement };
 type KnownPath = (path: string) => boolean;
 
-function namePrefix(phrase: string, known: KnownPath) {
-	if (known(phrase)) return "";
+function nameLabel(phrase: string, labeled: boolean) {
 	const label = file.exec(phrase)?.[0];
 	if (label) {
 		const preposition = /^(?:as|to|in)\s+/i.exec(phrase.slice(label.length));
 		return label + (preposition?.[0] ?? "");
 	}
+	const article =
+		/^(?:the|a|an|your)\s+(?:(?:new|updated|requested|edited|revised|existing)\s+)*/i.exec(
+			phrase,
+		)?.[0];
+	return article && (labeled || !phrase.slice(article.length).includes(" "))
+		? article
+		: "";
+}
+
+function namePrefix(phrase: string, known: KnownPath, labeled: boolean) {
+	if (known(phrase)) return "";
+	const label = nameLabel(phrase, labeled);
+	if (label && (file.test(phrase) || known(phrase.slice(label.length))))
+		return label;
 	const reference =
 		/^(?:a|an|the|your)\s+.+?\s+(?:of|about|using|for)\s+/i.exec(phrase);
 	if (reference) return reference[0];
@@ -79,17 +113,22 @@ function namePrefix(phrase: string, known: KnownPath) {
 		(/^(?:[Tt]he|[Aa]n?|[Yy]our)\s+\p{Ll}/u.test(phrase) ||
 			explicitValue.exec(location[1])?.[0] === location[1] ||
 			transition.test(location[1]))
-	)
-		return location[0];
-	return "";
+	) {
+		const target = phrase.slice(location[0].length);
+		return location[0] + (known(target) ? "" : nameLabel(target, labeled));
+	}
+	return label;
 }
 
 function groupNames(object: string, known: KnownPath) {
 	return object.replace(
 		pathPhrase,
-		(match, separator: string, phrase: string) => {
+		(match, separator: string, phrase: string, index: number) => {
 			if (/https?:\/\//i.test(phrase)) return match;
-			const prefix = namePrefix(phrase, known);
+			const labeled = /^\s+(?:file|document)\b/i.test(
+				object.slice(index + match.length),
+			);
+			const prefix = namePrefix(phrase, known, labeled);
 			const path = phrase.slice(prefix.length);
 			return separator + prefix + path.replaceAll(" ", "\0");
 		},
@@ -100,14 +139,15 @@ function targetOf(clean: string, verb: string, known: KnownPath) {
 	const complete = literal(clean);
 	if (known(complete)) return complete;
 	const location = locationPhrase.exec(clean)?.[1];
-	const subject = changesText.test(verb)
+	const subject = operations.edit_file.includes(verb)
 		? clean.split(/\s+(?:from|to|with|so|now)\s+/i, 1)[0]
 		: clean;
 	const labels = subject.split(/\s+(?:to|in|inside|within|into|at|as)\s+/i);
 	if (location && operations.edit_file.includes(verb)) labels.unshift(location);
-	const direct = /^(?:created|generated|edited|saved|updated|modified)$/.test(
-		verb,
-	);
+	const direct =
+		operations.create_file.includes(verb) ||
+		verb === "saved" ||
+		(operations.edit_file.includes(verb) && !exchange.test(verb));
 	let implicit: string | undefined;
 	for (const phrase of labels) {
 		const exact = literal(phrase);
@@ -122,7 +162,7 @@ function targetOf(clean: string, verb: string, known: KnownPath) {
 			continue;
 		}
 		const title = label.replace(
-			/^(?:(?:a|an|the|your|new|requested|existing)\s+)+/i,
+			/^(?:(?:a|an|the|your|new|updated|requested|edited|revised|existing)\s+)+/i,
 			"",
 		);
 		const titlePath = literal(title);
@@ -131,9 +171,9 @@ function targetOf(clean: string, verb: string, known: KnownPath) {
 		const bare = bareName.exec(title)?.[0];
 		const plain =
 			/^[^<>"'“”‘’\x60,!?\n]+?\.[\p{L}][\p{L}\p{N}_-]*(?=\s|$|[,!])/u.exec(
-				label,
+				title,
 			)?.[0];
-		const path = quoted ?? plain ?? bare ?? label.split(/\s+/, 1)[0];
+		const path = quoted ?? plain ?? bare ?? title.split(/\s+/, 1)[0];
 		if (
 			!path ||
 			/https?:\/\//i.test(path) ||
@@ -173,7 +213,6 @@ function replacement(
 	verb: string,
 	target?: string,
 ): Replacement | undefined {
-	if (!changesText.test(verb)) return;
 	const text = object
 		.replace(locationPhrase, "")
 		.replace(/\s+(?:as requested|for you|successfully)$/i, "");
@@ -197,13 +236,20 @@ function replacement(
 			before: literal(explicitValue.exec(pair[1])?.[0] ?? pair[1]),
 			after,
 		};
-	if (explicit || (!/\s/.test(value) && !/^[a-z]+$/.test(value)))
+	if (
+		explicit ||
+		(operations.edit_file.includes(verb) &&
+			!/\s/.test(value) &&
+			!/^[a-z]+$/.test(value))
+	)
 		return { after };
 }
 
 function matchesReplacement(call: ToolCall, change?: Replacement) {
 	if (!change) return true;
-	const { oldText, newText } = call.arguments;
+	const creating = call.name === "create_file";
+	const oldText = creating ? "" : call.arguments.oldText;
+	const newText = creating ? call.arguments.content : call.arguments.newText;
 	if (typeof oldText !== "string" || typeof newText !== "string") return false;
 	const { before, after } = change;
 	if (before === undefined) {
@@ -220,9 +266,14 @@ function matchesReplacement(call: ToolCall, change?: Replacement) {
 	);
 }
 
-function reportedOperation(clause: string) {
+function reportedOperation(clause: string, continuing: boolean) {
 	const statement = clause.trim().replace(/^[-*]\s+/, "");
-	if (!statement || statement.endsWith("?")) return;
+	if (
+		!statement ||
+		statement.endsWith("?") ||
+		/^(?:if|when|whether|before|after|until|how)\s/i.test(statement)
+	)
+		return;
 	const first = active.exec(statement);
 	if (
 		!first &&
@@ -230,10 +281,40 @@ function reportedOperation(clause: string) {
 		!/\b(?:as requested|successfully|for you)\b/i.test(statement)
 	)
 		return;
-	const second = first ? undefined : passive.exec(statement);
+	if (first && /^set\s/i.test(statement)) return;
+	const indirect = first ? undefined : passive.exec(statement);
+	const summary = first || indirect ? undefined : fragment.exec(statement);
+	const second = indirect ?? summary;
 	const verb = (first?.[1] ?? second?.[2])?.toLowerCase();
 	const object = first?.[2] ?? (second && second[1] + second[3]);
-	if (verb && object) return { verb, object };
+	if (!verb || !object) {
+		const reference = continuing && followup.exec(statement);
+		if (!reference || !explicitValue.test(reference[2])) return;
+		const [, subject, result] = reference;
+		if (
+			/^is\s+(?!now\s)/i.test(result) &&
+			!/\b(?:it|file|document|new|updated|revised|changed)\b/i.test(subject)
+		)
+			return;
+		return { verb: "edited", object: result };
+	}
+	const edits = editReport.exec(object)?.[1];
+	if (summary) {
+		const subject = summary[1];
+		if (/\b(?:never|not)\b|n['’]t\b/i.test(subject)) return;
+		if (
+			!edits &&
+			!file.test(subject) &&
+			!bareName.test(subject) &&
+			!/\.\p{L}[\p{L}\p{N}_-]*["'”’\x60]?$/u.test(subject)
+		)
+			return;
+	}
+	if (completionVerbs.includes(verb) || states.includes(verb))
+		return edits ? { verb: "edited", object: edits } : undefined;
+	if (verb === "saved")
+		return { verb, object: edits ?? destination.exec(object)?.[1] ?? object };
+	return { verb, object };
 }
 
 function claims(text: string, known: KnownPath) {
@@ -243,10 +324,11 @@ function claims(text: string, known: KnownPath) {
 		.replaceAll("**", "")
 		.split(/\n|(?<=[.!?])\s+/);
 	const claimed: Claim[] = [];
+	let targets: Claim[] = [];
 	for (const sentence of sentences) {
-		let targets: Claim[] = [];
+		let related = false;
 		for (const clause of sentence.split(separator)) {
-			const operation = reportedOperation(clause);
+			const operation = reportedOperation(clause, targets.length > 0);
 			if (!operation) continue;
 			const { verb, object } = operation;
 			let listing = false;
@@ -258,6 +340,7 @@ function claims(text: string, known: KnownPath) {
 				const target = targetOf(clean, verb, known);
 				const change = replacement(clean, verb, target);
 				if (target !== undefined) {
+					related = true;
 					if (!listing) targets = [];
 					const claim = { target, verb };
 					targets.push(claim);
@@ -265,14 +348,13 @@ function claims(text: string, known: KnownPath) {
 					listing = true;
 				}
 				if (change && (target !== undefined || !locationPhrase.test(clean))) {
-					for (const previous of targets) {
-						if (changesText.test(previous.verb))
-							claimed.push({ ...previous, change });
-					}
+					for (const previous of targets) claimed.push({ ...previous, change });
+					related = true;
 					listing = false;
 				}
 			}
 		}
+		if (!related) targets = [];
 	}
 	return claimed;
 }

@@ -440,6 +440,7 @@ export class Terminal {
 				session,
 				input,
 				context,
+				attachments,
 				replacePrompt: this.replaceable && input !== undefined,
 				signal,
 				approve: (request, access, target) => {
