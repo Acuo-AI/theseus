@@ -1,5 +1,7 @@
 import { addAbortSignal } from "node:stream";
-import { text } from "node:stream/consumers";
+import { buffer } from "node:stream/consumers";
+import { attachmentContext, selectAttachment } from "./attachments.ts";
+import { FileError, textContent } from "./file-paths.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
 	approvalLabel,
@@ -209,10 +211,13 @@ export async function run(args: string[]) {
 	try {
 		const pipe = process.stdin.isTTY
 			? ""
-			: await text(addAbortSignal(signal, process.stdin));
+			: textContent(await buffer(addAbortSignal(signal, process.stdin))).text;
 		const request = inputFor(options.prompt, pipe);
 		if (!request) return fail("invalid");
 		signal.throwIfAborted();
+		const attachments =
+			options.attach?.map((path) => selectAttachment(options, path)) ?? [];
+		const context = attachmentContext(attachments, request.context, signal);
 		const { openConversation, perform, SetupError, ConnectionError } =
 			await import("./client.ts");
 		const view = observe(evidence, format);
@@ -226,7 +231,8 @@ export async function run(args: string[]) {
 					session,
 					signal,
 					input: request.input,
-					context: request.context,
+					context,
+					attachments,
 					approve: () => undefined,
 					evidence,
 					onDispatch: view.dispatch,
@@ -251,7 +257,9 @@ export async function run(args: string[]) {
 		} finally {
 			session?.close();
 		}
-	} catch {
+	} catch (error) {
+		if (!signal.aborted && error instanceof FileError)
+			return fail("failed", error.message);
 		return fail(signal.aborted ? "cancelled" : "failed");
 	} finally {
 		process.removeListener("SIGINT", stop);

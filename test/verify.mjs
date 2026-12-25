@@ -275,10 +275,18 @@ run("mcp.mjs", resolve("mcp-server.mjs"));
 for (const [file, bytes] of manifests)
 	assert.deepEqual(readFileSync(file), bytes);
 install(original, "pinned");
+const files = mkdtempSync(resolve("file workspace "));
 try {
-	runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
-	install(upgrade, "updated");
+	run("file-client.mjs", files);
+	try {
+		runNpm("install", "--offline", "--save-exact", `./${upgrade.filename}`);
+		install(upgrade, "updated");
+		run("file-client.mjs", files, "updated");
+	} finally {
+		for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+	}
+	install(original, "restored");
+	run("file-client.mjs", files, "restored");
 } finally {
-	for (const [file, bytes] of manifests) writeFileSync(file, bytes);
+	rmSync(files, { recursive: true, force: true });
 }
-install(original, "restored");

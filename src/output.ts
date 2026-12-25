@@ -4,13 +4,21 @@ import {
 	stripVTControlCharacters,
 } from "node:util";
 import { approvalFields } from "./approval.ts";
+import { fileDiagnostic, fileTitle } from "./files.ts";
 import type { Tool, ToolCall, ToolResult } from "./index.js";
 import type { ApprovalLabel } from "./sessions.js";
 
-export type RunSettings = { host?: string; model?: string; prompt?: string };
+export type RunSettings = {
+	host?: string;
+	model?: string;
+	project?: string;
+	attach?: string[];
+	prompt?: string;
+};
 export type Format = "text" | "json" | "jsonl";
 type Inspect = (value: unknown) => void;
 export type Evidence = {
+	unconfirmed?: boolean;
 	tools?: Tool[];
 	inspect?: Inspect;
 	results: ToolResult[];
@@ -93,7 +101,12 @@ export function approvalLabel(
 ): ApprovalLabel | undefined {
 	if (!tool) return;
 	const description =
-		[tool.description, tool.schema.title, tool.schema.description]
+		[
+			fileTitle(tool),
+			tool.description,
+			tool.schema.title,
+			tool.schema.description,
+		]
 			.map((value) =>
 				typeof value === "string" ? labelText(value, inspect, true) : undefined,
 			)
@@ -161,6 +174,8 @@ export function parseRun(args: string[]): {
 			options: {
 				host: { type: "string" },
 				model: { type: "string" },
+				project: { type: "string" },
+				attach: { type: "string", multiple: true },
 				format: { type: "string" },
 			},
 			allowPositionals: true,
@@ -169,7 +184,11 @@ export function parseRun(args: string[]): {
 		const names = new Set<string>();
 		for (const token of tokens) {
 			if (token.kind !== "option") continue;
-			if (names.has(token.name) || !token.value?.trim()) invalid = true;
+			if (
+				(token.name !== "attach" && names.has(token.name)) ||
+				!token.value?.trim()
+			)
+				invalid = true;
 			names.add(token.name);
 		}
 		if (
@@ -181,6 +200,8 @@ export function parseRun(args: string[]): {
 		const options: RunSettings = {};
 		if (values.host) options.host = values.host;
 		if (values.model) options.model = values.model;
+		if (values.project) options.project = values.project;
+		if (values.attach) options.attach = values.attach;
 		if (positionals.length) options.prompt = positionals[0];
 		return { format, options };
 	} catch {
@@ -197,7 +218,7 @@ export function inputFor(prompt: string | undefined, pipe: string) {
 }
 
 export function resultFor(
-	{ results, expected }: Evidence,
+	{ results, expected, unconfirmed }: Evidence,
 	answer?: string,
 	stop?: Exclude<Outcome, "answered">,
 	diagnostic?: string,
@@ -220,7 +241,7 @@ export function resultFor(
 			? "denied"
 			: results.some((r) => r.outcome.kind === "failed")
 				? "failed"
-				: missing
+				: missing || unconfirmed
 					? "unresolved"
 					: answer === undefined
 						? "failed"
@@ -230,7 +251,12 @@ export function resultFor(
 			type: "result",
 			outcome: status,
 			effects,
-			message: diagnostic ?? messages[status],
+			message:
+				diagnostic ??
+				(status === "failed"
+					? results.map(fileDiagnostic).find(Boolean)
+					: undefined) ??
+				messages[status],
 		};
 	return {
 		type: "result",

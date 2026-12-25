@@ -14,7 +14,10 @@ import {
 	protect,
 	type Usage,
 } from "./provider.ts";
-import { resultFor, toolTitle, type Evidence } from "./output.ts";
+import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
+import type { Attachment } from "./attachments.js";
+import { fileActivity, fileTools, projectRead } from "./files.ts";
+import { fileReview } from "./file-claims.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
 import {
@@ -68,9 +71,16 @@ function standaloneTools(
 	session: Conversation,
 	approve: Decision,
 ) {
-	const settings = createToolSettings(scope(options));
+	const settings = createToolSettings({
+		...scope(options),
+		askInitially: options.tools ? undefined : projectRead,
+	});
 	const tools =
-		options.tools?.({ project: options.project, settings, approve }) ?? [];
+		options.tools?.({ project: options.project, settings, approve }) ??
+		fileTools({
+			project: options.project,
+			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
+		});
 	return createToolAccess({
 		store: session.store,
 		journal: session.journal,
@@ -301,6 +311,7 @@ export async function perform({
 	input,
 	replacePrompt,
 	context,
+	attachments,
 	approve,
 	signal,
 	onEvent,
@@ -315,6 +326,7 @@ export async function perform({
 	input?: string;
 	replacePrompt?: boolean;
 	context?: string;
+	attachments?: readonly Attachment[];
 	approve: Decision;
 }) {
 	signal?.throwIfAborted();
@@ -358,8 +370,15 @@ export async function perform({
 			active = selection;
 		},
 	);
+	const activity =
+		selected.host || selected.tools
+			? undefined
+			: fileActivity({ project: selected.project });
+	const files = activity && fileReview(selected.project, activity);
 	function checked(text: string, results = evidence.results) {
-		const answer = resultFor({ results, expected: evidence.expected }, text);
+		if (files && !files.supported(publicText(text), results))
+			evidence.unconfirmed = true;
+		const answer = resultFor({ ...evidence, results }, text);
 		return answer.outcome === "answered" ? answer.answer : answer.message;
 	}
 	let delegated = false;
@@ -393,6 +412,8 @@ export async function perform({
 						checked,
 						replacePrompt,
 					);
+		if (files && input !== undefined)
+			for (const file of attachments ?? []) file.remember(request.runId);
 		if (request.kind === "resume") {
 			const state = await session.current(host);
 			if (state) {
@@ -406,11 +427,18 @@ export async function perform({
 			onDispatch,
 			async onEvent(event) {
 				if (event.kind === "candidate") event.text = checked(event.text);
-				if (
-					event.kind === "progress" &&
-					resultFor(evidence, "").outcome !== "answered"
-				)
-					return;
+				if (event.kind === "calls" || event.kind === "resumed") {
+					activity?.propose(
+						event.runId,
+						event.kind === "calls" ? event.calls : event.pending,
+					);
+					files?.reset();
+				}
+				if (event.kind === "progress") {
+					if (resultFor(evidence, "").outcome !== "answered") return;
+					if (files) event.text = files.progress(publicText(event.text));
+					if (!event.text) return;
+				}
 				session.observe(event);
 				if (event.kind === "accepted") {
 					const results = structuredClone(event.results);

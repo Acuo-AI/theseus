@@ -691,6 +691,8 @@ try {
 	mode = "list";
 	await small.see("099 0123456789ab", "Remember my list.\r");
 	await small.see(idle);
+	const available = observed.at(-1).body.tools;
+	assert.ok(available.length);
 	mode = "text";
 	await small.see(
 		"The next request will use tiny.",
@@ -698,6 +700,14 @@ try {
 	);
 	await small.see(idle);
 	const start = observed.length;
+	await small.see("The request exceeds the context window", "Recall it.\r");
+	await small.see(idle);
+	assert.equal(observed.length, start);
+	small.send("\x03");
+	for (const index of available.keys()) {
+		await small.see("Choose a tool to show or hide", "/tools\r");
+		await small.see(idle, `${"\x1b[B".repeat(index)}\r`);
+	}
 	await small.see("local confirmed.", "Recall it.\r");
 	await small.see(idle);
 	const sent = observed.length;
@@ -723,6 +733,7 @@ try {
 	assert.ok(observed.length > start + 1);
 	for (const { body } of observed.slice(start)) {
 		assert.equal(body.max_tokens, 32);
+		assert.equal(body.tools, undefined);
 		assert.ok(
 			body.messages.reduce(
 				(sum, m) => sum + 8 + Math.ceil(m.content.length / 4),

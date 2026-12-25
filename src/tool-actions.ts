@@ -2,6 +2,7 @@ import type { ToolChoice } from "./permissions.js";
 import type { Preference } from "./tool-settings.js";
 
 type Shell = {
+	options?: { host?: string; tools?: unknown };
 	present(
 		title: string,
 		choices: string[],
@@ -49,7 +50,12 @@ function configure(
 	if (status !== "revoked") choices.push(["Revoke access", "revoke"]);
 	if (status !== "ask") choices.push(["Ask every time", "ask"]);
 	if (tool.policy === "allowed" && status !== "allowed")
-		choices.push(["Use the host's permission", "default"]);
+		choices.push([
+			shell.options && !shell.options.host && !shell.options.tools
+				? "Allow in this project"
+				: "Use the host's permission",
+			"default",
+		]);
 	shell.present(
 		`${labels[status]}  ${title}`,
 		choices.map(([label]) => label),

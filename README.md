@@ -87,6 +87,27 @@ After you [save a connection](docs/models.md), run `npm exec --offline -- theseu
 
 Review each proposed line before approving it. The model might skip a line, change it or ask to write it twice. Compare its actual reply with the notebook. The interrupted request continues with its original connection when you resume.
 
+## Work with files
+
+In chat, type `/attach train checklist.txt` and press Enter. Then ask “When does the train leave?” You can paste the path after typing `/attach `. Repeat the command to add another file. Ctrl+C clears the draft and its attachments. Each attachment gives the selected model or host the file's name and text for this request. Only attach files you're willing to share with that connection. An attachment grants no further access to the file or its folder.
+
+For a script, use `--attach` once per file. Paths are relative to the project folder, which defaults to the current directory. If you select a project through a symbolic link, its files, permissions and conversations all use the folder the link points to. You can also select a file by absolute path. With a prompt, piped text and attachments go in context separately from your question. Hosts receive JSON with an `attachments` array of `name` and `content` pairs and an optional `stdin` string.
+
+```sh
+npm exec --offline -- theseus run --project ./trip --attach "train checklist.txt" "When does the train leave?"
+npm exec --offline -- theseus run --project ./trip --format json "Summarize the files in this directory."
+```
+
+The second command lets a saved model request project files. By default each request needs your approval. To allow unattended reads, open `npm exec --offline -- theseus --project ./trip`, enter `/permissions` and choose **Allow in this project** separately for **List a folder**, **Inspect a file or folder** and **Read a file**. These choices apply to the whole project, including hidden files. Use **Ask every time** or **Revoke access** to change them. A custom host supplies its own tools and access rules.
+
+Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
+
+Theseus checks the version of a project file you attached, read, created or edited during the request. When several changes arrive together, Theseus remembers every proposed file before the first approval, even if you close the terminal. Consecutive edits to one file can build on a verified change. If someone saves the file in the meantime, ask Theseus to read it again and propose a new edit. If a read and an edit arrive together, the model hasn't seen the new text yet. Check the new text before approving another change, even if the passage you want to replace still matches.
+
+If a reply says both attachments changed, Theseus checks for a confirmed edit to each file. It also checks the final value after successive edits. If you changed 08:45 to 09:20 and then to 10:00, a reply that still gives 09:20 as the new time is marked unconfirmed. Both edits stay in your history.
+
+The standalone command checks explicit English claims like “I created update.txt” against verified changes for that request. An unsupported claim returns `unresolved`. Check the saved changes or the script's `effects` count for confirmation. Short replies like “Done” don't identify a file. Keep `~/.theseus` private. Saved requests can include attached text, and `files.sqlite` keeps file version checks, attachment identifiers, edit positions, read results and receipts for recovery.
+
 ## Run a request from a script
 
 To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
@@ -137,6 +158,7 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 | Command | Key | Action |
 | --- | --- | --- |
 | `/model` | | Choose a connection or enter `/model add` with the [connection settings](docs/models.md). |
+| `/attach path` | | Attach a text file to the next request. |
 | `/tools` | | Show or hide tools for the next request. |
 | `/permissions` | | Check access, require approval or revoke permission. |
 | `/new` | Ctrl+N | Start another conversation and keep this one. |

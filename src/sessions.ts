@@ -1,15 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-	closeSync,
-	existsSync,
-	mkdirSync,
-	openSync,
-	realpathSync,
-} from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { projectRoot } from "./file-paths.ts";
 import { protocolVersion } from "./index.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -76,9 +71,7 @@ function check(value: unknown, message: string): asserts value {
 function folder({ directory, project, host }: SessionScope) {
 	const home = directory ?? join(homedir(), ".theseus", "sessions");
 	const key = createHash("sha256")
-		.update(
-			JSON.stringify([realpathSync(project ?? process.cwd()), host ?? null]),
-		)
+		.update(JSON.stringify([projectRoot(project), host ?? null]))
 		.digest("hex");
 	return join(home, key);
 }

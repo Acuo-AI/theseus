@@ -47,6 +47,16 @@ Use the [installed permission checks](test/permissions-client.mjs) to compare mo
 
 Run `mise run test` for the installed checks, the real terminal on Linux and macOS, and the [dispatcher tests](test/permissions.test.ts). Change the handler, arguments, target and grant during authorization. Exercise both dispatchers and keep a missing reply distinct from a refusal.
 
+### Files and attachments
+
+Run `mise run test` with the [file tests](test/files.test.ts) and [installed checks](test/file-client.mjs). Use temporary folders and the scripted connection. Compare what the model receives with the selected files, then check the saved conversation and actual bytes. Exercise out-of-project links and a competing save after each read, create and edit. Keep the old passage in the competing version. Fill an empty file, then try the same replacement in a nonempty file. Stop, revoke permission or change the saved request while the write is staged. Verify the original bytes and check for leftover temporary files. Check the receipts after a lost reply, an upgrade and a rollback.
+
+Open a project by its real path and through a directory link. Confirm that the files, permissions and conversations agree. On POSIX include a link followed by `..` in the project path.
+
+Compare a read-only answer about when a file was created with a claim that the model just created an extensionless file or replaced a passage. Test a reply that names the correct file and gives the wrong replacement. Verify the actual edit remains in the file and the saved conversation flags the discrepancy.
+
+When changing the approval prompt, verify the exact path, old text and replacement in the decision. Keep the text out of session previews. Test a reply claiming a change with no calls and with an approved write to a different file. Check streamed output and saved answers as well as the final result.
+
 ## Model connections
 
 Run `mise run test`. The [installed CLI checks](test/model-client.mjs) use local HTTP servers for both routes. Compare the request bodies with the configured model IDs, tool arguments, verified results and subsequent conversation. Start a hold in a pipeline, replace the saved connection, resume the pending operation in the terminal and decline it. The original endpoint must receive the denial. The next question must use the new selection. Check both the terminal and saved history for false success claims. Keep credentials, private reasoning and raw error bodies out of the output. The [connection guide](docs/models.md) includes separate live checks for developers with their own accounts.

@@ -1,15 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	mkdirSync,
-	openSync,
-	realpathSync,
-} from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { projectRoot } from "./file-paths.ts";
 import type { Json } from "./index.js";
 import type { ToolRequest } from "./tools.js";
 
@@ -18,7 +12,12 @@ export type Preference = {
 	mode: "default" | "ask" | "revoke";
 };
 type Saved = Preference & { revision: string };
-type Scope = { directory?: string; project?: string; host?: string };
+type Scope = {
+	directory?: string;
+	project?: string;
+	host?: string;
+	askInitially?(name: string): boolean;
+};
 
 function ordered(value: Json): Json {
 	if (!value || typeof value !== "object") return value;
@@ -34,9 +33,10 @@ export function createToolSettings({
 	directory = join(homedir(), ".theseus"),
 	project = process.cwd(),
 	host,
+	askInitially,
 }: Scope = {}) {
 	const file = join(directory, "permissions.sqlite");
-	const owner = [realpathSync(project), host ?? null];
+	const owner = [projectRoot(project), host ?? null];
 	const key = (...values: unknown[]) =>
 		createHash("sha256")
 			.update(JSON.stringify([owner, ...values]))
@@ -82,7 +82,12 @@ export function createToolSettings({
 				.prepare("SELECT visible,mode,revision FROM preferences WHERE tool=?")
 				.get(key(name)),
 		);
-		if (!row) return { visible: true, mode: "default", revision: "" };
+		if (!row)
+			return {
+				visible: true,
+				mode: askInitially?.(name) ? "ask" : "default",
+				revision: "",
+			};
 		if (
 			(row.mode !== "ask" && row.mode !== "revoke" && row.mode !== "default") ||
 			(row.visible !== 0 && row.visible !== 1) ||

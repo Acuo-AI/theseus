@@ -12,6 +12,12 @@ import {
 } from "./client.ts";
 import type { HostResult } from "./host.js";
 import { modelAction } from "./connections.ts";
+import {
+	attachmentContext,
+	selectAttachment,
+	type Attachment,
+} from "./attachments.ts";
+import { FileError } from "./file-paths.ts";
 import { toolActions } from "./tool-actions.ts";
 import { observe } from "./run.ts";
 import {
@@ -47,6 +53,11 @@ export interface Action {
 const commands: Action[] = [
 	modelAction(undefined, hostModels),
 	...toolActions<Terminal>(toolInventory),
+	{
+		name: "/attach",
+		help: "Attach a text file to the next message. Include the path after /attach.",
+		run: (shell, path) => shell.attach(path),
+	},
 	{
 		name: "/new",
 		key: "Ctrl+N",
@@ -175,6 +186,8 @@ export class Terminal {
 	session?: Conversation;
 	private menu?: Menu;
 	private transcript: string[] = [];
+	private attachments: Attachment[] = [];
+	private pastedPath?: string;
 	private work: string[] = [];
 	private notice = "";
 	private pending = false;
@@ -220,6 +233,11 @@ export class Terminal {
 				transcript: [
 					...this.transcript,
 					...this.work,
+					...(this.attachments.length
+						? [
+								`Attached ${this.attachments.map((file) => publicText(file.name)).join(", ")}`,
+							]
+						: []),
 					...(this.notice ? [this.notice] : []),
 				],
 				footer,
@@ -258,7 +276,10 @@ export class Terminal {
 		const failed = (error: unknown) => {
 			if (controller.signal.aborted) return;
 			if (!this.session) throw error;
-			this.notice = error instanceof SetupError ? error.message : unavailable;
+			this.notice =
+				error instanceof SetupError || error instanceof FileError
+					? error.message
+					: unavailable;
 		};
 		try {
 			const task = run(controller.signal);
@@ -286,7 +307,7 @@ export class Terminal {
 				"Arrows, Home, End  Move within your message.",
 				"Page Up, Page Down  Read the transcript or approval details.",
 				"Tab  Preview a conversation before opening it.",
-				"Ctrl+C  Stop work or clear your message.",
+				"Ctrl+C  Stop work or clear your message and attachments.",
 				"Ctrl+D  Exit with any suspended work saved.",
 			].join("\n"),
 			[],
@@ -304,6 +325,20 @@ export class Terminal {
 		this.replaceable = this.pending && session.canReplacePrompt();
 	}
 
+	attach(path: string) {
+		if (this.pending && !this.replaceable)
+			return this.show("Continue the unfinished request or use /new first.");
+		if (!path) return this.show("Type /attach followed by a file path.");
+		if (
+			path.length > 1 &&
+			(path.startsWith('"') || path.startsWith("'")) &&
+			path.endsWith(path[0])
+		)
+			path = path.slice(1, -1);
+		this.attachments.push(selectAttachment(this.options, path));
+		this.notice = "";
+	}
+
 	open(id?: string) {
 		if (id && this.session?.id === id) return;
 		const next = openConversation(this.options, { id });
@@ -315,6 +350,8 @@ export class Terminal {
 		}
 		this.session?.close();
 		this.session = next;
+		this.attachments = [];
+		this.pastedPath = undefined;
 		this.editor.take();
 		this.notice = "";
 		this.scroll = 0;
@@ -392,13 +429,18 @@ export class Terminal {
 		const evidence: Evidence = { results: [], expected: [] };
 		const view = observe(evidence);
 		let completed: HostResult | undefined;
+		const attachments = this.attachments;
+		this.attachments = [];
 		try {
+			const context = attachmentContext(attachments, undefined, signal);
 			completed = await perform({
 				evidence,
 				onDispatch: view.dispatch,
 				options: this.options,
 				session,
 				input,
+				context,
+				attachments,
 				replacePrompt: this.replaceable && input !== undefined,
 				signal,
 				approve: (request, access, target) => {
@@ -426,15 +468,20 @@ export class Terminal {
 				},
 			});
 		} catch (error) {
+			if (error instanceof FileError && input) this.editor.insert(input, true);
 			if (
 				error instanceof ConnectionError &&
 				error.code === "context" &&
 				input &&
 				(!session.pendingSettings() || session.canReplacePrompt())
-			)
+			) {
 				this.editor.insert(input, true);
+				this.attachments = attachments;
+			}
 			this.notice =
-				error instanceof SetupError || error instanceof ConnectionError
+				error instanceof SetupError ||
+				error instanceof ConnectionError ||
+				error instanceof FileError
 					? error.message
 					: signal.aborted
 						? "Check the saved request before trying again."
@@ -499,10 +546,17 @@ export class Terminal {
 			if (key === "Ctrl+D") return this.exit(0);
 			const action = this.actions.find((action) => action.key === key);
 			if (action) return this.invoke((signal) => action.run(this, "", signal));
-			else if (key === "Ctrl+C") this.editor.take();
-			else if (key === "Enter") {
-				if (this.pending && !this.editor.text) return this.send();
-				const { text, pasted } = this.editor;
+			else if (key === "Ctrl+C") {
+				this.editor.take();
+				this.attachments = [];
+				this.pastedPath = undefined;
+				this.notice = "";
+			} else if (key === "Enter") {
+				if (this.pending && !this.editor.text && !this.attachments.length)
+					return this.send();
+				const { text } = this.editor;
+				const pasted = this.editor.pasted && this.pastedPath !== text;
+				this.pastedPath = undefined;
 				if (
 					this.pending &&
 					!this.replaceable &&
@@ -525,6 +579,13 @@ export class Terminal {
 			} else {
 				this.scroll = 0;
 				this.notice = "";
+				this.pastedPath =
+					key === "Paste" &&
+					!this.editor.pasted &&
+					/^\/attach\s+$/.test(this.editor.text) &&
+					this.editor.caret === this.editor.text.length
+						? this.editor.text + text
+						: undefined;
 				if (text) this.editor.insert(text, key === "Paste");
 				else
 					this.editor.edit(key, Math.max(1, (this.output.columns || 80) - 2));

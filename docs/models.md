@@ -72,7 +72,7 @@ The default context window is 8,192 tokens with 1,024 reserved for output. Set `
 | A model isn't found | Check the exact ID and the API base URL. A saved name such as `local` can differ from the model ID. |
 | The model can't call a tool | Check that the model and server support streamed function calls and that the host offers the tool. |
 | Tool arguments are invalid | Theseus checks the entire proposal before running any tools. It rejects numbers that would round to a different value. If the tool accepts text, quote large IDs. Correct the request or the endpoint and resume to retry. |
-| The request exceeds the context window | Shorten the draft or piped input, or select a larger window. If the request won't fit with its history, the terminal keeps your unsent draft editable. |
+| The request exceeds the context window | Shorten the draft or piped input, hide unused tools with `/tools` or choose a larger window. The terminal keeps your unsent draft and attachments. Ctrl+C clears both. |
 | A reply reaches the token limit | Use `/model add` with the same name, endpoint, model ID and credential reference to adjust the token budgets. Press Enter to retry. If no tool work has started, you can also type a shorter request in the same conversation. |
 | A stream ends early | Check the connection. Check any completed actions before retrying an interrupted request. |
 
