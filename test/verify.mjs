@@ -140,6 +140,7 @@ function checkCommand(record) {
 	assert.equal(help.stderr, "");
 	assert.ok(help.stdout.includes(`Theseus ${record.version}\n`));
 	assert.match(help.stdout, /theseus --help/);
+	assert.match(help.stdout, /theseus inspect --last/);
 	assert.match(help.stdout, /theseus demo .*--recovery .*--model/);
 	assert.match(help.stdout, /theseus resume notebook/);
 	assert.ok(!help.stdout.includes("\x1b"));
@@ -212,6 +213,7 @@ function install(record, step) {
 		run("interrupt.mjs");
 		run("sessions.mjs");
 		run("notebook.mjs");
+		run("inspection.mjs");
 		run("session-handoffs.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {

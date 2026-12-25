@@ -10,6 +10,13 @@ const commands: CliCommand[] = [
 		run: async (args) => (await import("./terminal.ts")).terminal(args, false),
 	},
 	{
+		name: "inspect",
+		usage: "inspect --last [--project folder | notebook]",
+		summary: "Show the last request's results, timing and usage.",
+		run: async (args) =>
+			(await import("./inspection-command.ts")).inspectCommand(args),
+	},
+	{
 		name: "demo",
 		usage: "demo [--recovery saved|lookup|missing] [--model name]",
 		summary: "Try the notebook offline or with a saved model.",

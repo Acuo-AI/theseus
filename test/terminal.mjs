@@ -436,10 +436,14 @@ const savedHold = runScript("text");
 runScript("json");
 writeFileSync(join(scripts, "ship"), "");
 const savedShip = runScript("jsonl");
-const [folder] = readdirSync(scope.directory);
-const activity = new DatabaseSync(
-	join(scope.directory, folder, "sessions.sqlite"),
-);
+function sessionDatabase(directory) {
+	const files = readdirSync(directory)
+		.map((folder) => join(directory, folder, "sessions.sqlite"))
+		.filter((file) => existsSync(file));
+	assert.equal(files.length, 1);
+	return files[0];
+}
+const activity = new DatabaseSync(sessionDatabase(scope.directory));
 try {
 	const rows = activity
 		.prepare("SELECT session,approval,changes FROM activity")
@@ -511,11 +515,9 @@ function profile(...flags) {
 	function last() {
 		const [{ id }] = listSessions(selection);
 		const turns = previewSession(selection, id);
-		const [folder] = readdirSync(selection.directory);
-		const db = new DatabaseSync(
-			join(selection.directory, folder, "sessions.sqlite"),
-			{ readOnly: true },
-		);
+		const db = new DatabaseSync(sessionDatabase(selection.directory), {
+			readOnly: true,
+		});
 		try {
 			const rows = db
 				.prepare(

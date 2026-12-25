@@ -28,6 +28,12 @@ export function branding(env: NodeJS.ProcessEnv) {
 	);
 }
 
+export function reportText(text: string) {
+	if (!process.stdout.isTTY || !branding(process.env)) return text;
+	const [headline, ...body] = text.split("\n");
+	return [yellow + headline + reset, ...body].join("\n");
+}
+
 export function logo(columns: number, color: boolean) {
 	return columns < 52 ? ["Theseus"] : color ? colorMark : plainMark;
 }

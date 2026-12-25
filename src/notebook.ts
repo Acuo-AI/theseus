@@ -2,7 +2,8 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createModelHost, modelDriver } from "./connections.ts";
-import { runHost } from "./host.ts";
+import { recordRun } from "./inspection-store.ts";
+import { reportUsage } from "./inspection.ts";
 import { connection, ConnectionError, type Connection } from "./provider.ts";
 import type { Model, RunState, ToolResult } from "./index.js";
 import { openNotebookService, type Exercise } from "./notebook-service.ts";
@@ -79,6 +80,18 @@ type Result =
 			confirm(occurred: boolean): Promise<boolean>;
 	  };
 
+function complete(results: ToolResult[], model?: string) {
+	return (
+		results.length === names.length &&
+		results.every(
+			({ call, outcome }, i) =>
+				call.arguments.text === names[i] &&
+				(outcome.kind === "effect" ||
+					(outcome.kind === "value" && (!model || confirmed(outcome)))),
+		)
+	);
+}
+
 function finished(state: RunState, model?: string): Result {
 	const { results } = state;
 	const reply: { answer: string; confirmation?: string } = {
@@ -95,15 +108,10 @@ function finished(state: RunState, model?: string): Result {
 	}
 	if (results.some((r) => r.outcome.kind === "denied"))
 		return { kind: "denied", ...reply };
-	const complete =
-		results.length === names.length &&
-		results.every(
-			({ call, outcome }, i) =>
-				call.arguments.text === names[i] &&
-				(outcome.kind === "effect" ||
-					(outcome.kind === "value" && (!model || confirmed(outcome)))),
-		);
-	return { kind: complete ? "answered" : "incomplete", ...reply };
+	return {
+		kind: complete(results, model) ? "answered" : "incomplete",
+		...reply,
+	};
 }
 
 export function openNotebook(
@@ -136,7 +144,7 @@ export function openNotebook(
 		const selected =
 			initial?.connection ?? connection(session.pendingSettings()?.connection);
 		if (selected.name !== name) throw new ConnectionError("setup");
-		return modelDriver({ connection: selected });
+		return modelDriver({ connection: selected }, { onUsage: reportUsage });
 	}
 
 	async function verified(result: ToolResult) {
@@ -227,10 +235,26 @@ export function openNotebook(
 					model: service.exercise.model,
 					connection: initial?.connection,
 				});
-		const result = await runHost(host, request, {
-			signal,
-			onEvent: session.observe,
-		});
+		const result = await recordRun(
+			{ ...scope, session: session.id },
+			host,
+			request,
+			{
+				notebook(results) {
+					const { lines, repeats } = service.inspect();
+					return {
+						lines: lines.length,
+						repeats,
+						complete: complete(
+							[...(current?.results ?? []), ...results],
+							service.exercise.model,
+						),
+					};
+				},
+				signal,
+				onEvent: session.observe,
+			},
+		);
 		if (result.kind === "candidate") {
 			const state = await session.current();
 			if (state?.status === "answered")

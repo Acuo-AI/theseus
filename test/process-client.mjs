@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
 	copyFileSync,
@@ -189,10 +189,27 @@ async function run(input, code = 0, format = "json", route = hosted) {
 	return { messages, final };
 }
 
+function inspect() {
+	const report = execFileSync(process.execPath, [cli, "inspect", "--last"], {
+		...options,
+		encoding: "utf8",
+	});
+	safe(report);
+	assert.doesNotMatch(
+		report,
+		/stdout|stderr|task\.cjs|warning|literal|first line|second line/,
+	);
+	return report;
+}
+
 async function scripts() {
 	const echo = await run("echo");
 	assert.equal(echo.outcome, "answered");
 	assert.equal(echo.effects, 0);
+	const completed = inspect();
+	assert.match(completed, /1 attempt {2}0 reads {2}0 verified writes/);
+	assert.match(completed, /command completed/);
+	assert.equal(inspect(), completed);
 	assert.deepEqual(echo.commands, [
 		{
 			exitCode: 0,
@@ -230,6 +247,9 @@ async function scripts() {
 	assert.equal(partial.outcome, "failed");
 	assert.equal(partial.message, "The command exited with code 7.");
 	assert.equal(partial.effects, 1);
+	const changed = inspect();
+	assert.match(changed, /The request failed/);
+	assert.match(changed, /1 verified write/);
 	assert.equal(partial.commands[0].exitCode, 7);
 	assert.equal(readFileSync(join(cwd, "partial.change"), "utf8"), "one\n");
 	assert.equal(preview(true).turn.changes.length, 1);

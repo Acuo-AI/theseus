@@ -25,6 +25,10 @@ Run `mise run test` to install in a path with spaces. The [consumer](test/verify
 
 The [pipeline test](test/pipeline.mjs) starts the installed command with separate input and output streams. On Linux and macOS it uses Python 3's standard `pty` module to supply a real terminal for stdin. Run `mise run check` and compare the command's exit status, parsed records and effect count with the [test host's ledger](test/pipeline-host.mjs). Keep the [script interface](README.md#run-a-request-from-a-script) compatible with the independent consumer. Include missing approval, a refusal, a preauthorized action, a lost response and a late effect after Stop. Reopen each saved conversation and check what a follow-up would see. Fail the next results commit, cancellation commit and host shutdown separately. Verify that earlier effects still count exactly once.
 
+### Request inspection
+
+Run `mise run test`. The [timing tests](test/inspection.test.ts) vary each wait separately. Compare the [installed CLI](test/inspection.mjs) with the [host ledger](test/inspection-host.mjs) and the actual notebook. Check that the two inspection paths agree, the conversation counts summaries and failed attempts once, and private inputs and receipts stay out of both the saved measurements and their display.
+
 ### Notebook recovery
 
 Run `mise run test`. The [notebook tests](test/notebook.test.ts) reopen the service and the journal independently. The [installed exercise](test/notebook.mjs) uses the runtime-only install and a fresh home for each case. Compare line contents, attempts, receipts and lookups after each interruption. Check that a saved confirmation stays separate from a service receipt after the model connection drops. The loopback servers for both routes should see ordered tool outcomes without any receipt details or notebook history.

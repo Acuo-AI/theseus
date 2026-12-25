@@ -1,7 +1,23 @@
+import {
+	recordRun,
+	type InspectionOwner,
+	savePreparation,
+} from "./inspection-store.ts";
+import {
+	Inspection,
+	measuredConnection,
+	measuredModel,
+	reportUsage,
+} from "./inspection.ts";
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { compactConversation, compactionMessages } from "./compaction.ts";
-import { loadHost, runHost, type Host, type RunOptions } from "./host.ts";
+import {
+	loadHost,
+	type Host,
+	type RunOptions,
+	type HostResult,
+} from "./host.ts";
 import {
 	connections,
 	createModelHost,
@@ -252,7 +268,10 @@ export async function clientHost(
 				const driver = modelDriver(selected, {
 					history: session.modelHistory(),
 					context,
-					onUsage,
+					onUsage(value) {
+						reportUsage(value);
+						onUsage?.(value);
+					},
 					guard,
 					async compactHistory(limit, signal) {
 						if (!summary) return;
@@ -267,7 +286,7 @@ export async function clientHost(
 						if (result === "compacted") return session.modelHistory();
 					},
 				});
-				summary = driver.engine.compaction?.(driver.model);
+				summary = driver.engine.compaction?.(measuredModel(driver.model));
 				return driver;
 			};
 			let driver = prepare(context);
@@ -282,7 +301,12 @@ export async function clientHost(
 				const tools = turn.tools.filter((tool) => visible.has(tool.name));
 				return driver.model({ ...turn, tools }, ...args);
 			};
-			return { model, engine: driver.engine, store, journal };
+			return {
+				model: measuredConnection(model),
+				engine: driver.engine,
+				store,
+				journal,
+			};
 		} catch (error) {
 			if (error instanceof ConnectionError) problem = error;
 			throw error;
@@ -459,6 +483,7 @@ export function inspectInput(options: ClientOptions, input: string) {
 }
 
 export type AssignmentBinding = {
+	inspection: InspectionOwner;
 	host: Host;
 	factory: NonNullable<Host["assignment"]>;
 	settings: RequestSettings;
@@ -497,7 +522,7 @@ export async function perform({
 		input?: string;
 		replacePrompt?: boolean;
 		queued?: string;
-		runAssignment?(binding: AssignmentBinding): ReturnType<typeof runHost>;
+		runAssignment?(binding: AssignmentBinding): Promise<HostResult>;
 		context?: string;
 		attachments?: readonly Attachment[];
 		approve: Decision;
@@ -536,6 +561,14 @@ export async function perform({
 			onCompaction,
 		);
 	let host = await open();
+	const setup = new Inspection();
+	const report: InspectionOwner = {
+		project: options.project,
+		session: session.id,
+		previousTurns: session.turnCount(),
+		queued: !!queued,
+	};
+	let measuring = false;
 	const activity =
 		selected.host || selected.tools
 			? undefined
@@ -584,11 +617,14 @@ export async function perform({
 			host.harness.compaction &&
 			session.lastTurn()
 		) {
-			const result = await compactConversation(
-				session,
-				host.harness.compaction,
-				signal ?? new AbortController().signal,
-				{ input, context, tools: observed.dispatcher.discover() },
+			const source = host.harness.compaction;
+			const result = await setup.observe(() =>
+				compactConversation(
+					session,
+					source,
+					signal ?? new AbortController().signal,
+					{ input, context, tools: observed.dispatcher.discover() },
+				),
 			);
 			signal?.throwIfAborted();
 			reportCompaction(result, onCompaction);
@@ -610,7 +646,10 @@ export async function perform({
 		if (preflight && input !== undefined) {
 			const tools = observed.dispatcher.discover();
 			check?.([tools, evidence.expected]);
-			await preflight(input, tools, signal ?? new AbortController().signal);
+			const prepare = preflight;
+			await setup.observe(() =>
+				prepare(input, tools, signal ?? new AbortController().signal),
+			);
 			signal?.throwIfAborted();
 		}
 		const settings = saved ?? {
@@ -631,7 +670,10 @@ export async function perform({
 			const pending = [...(attachments ?? [])];
 			check?.([tools, evidence.expected]);
 			if (replacePrompt) await session.replaceInput(host);
+			report.preparation = setup.finish("answered");
+			measuring = true;
 			return await runAssignment({
+				inspection: report,
 				host,
 				factory: host.assignment,
 				tools,
@@ -680,7 +722,10 @@ export async function perform({
 			}
 		}
 		delegated = true;
-		const result = await runHost(observed, request, {
+		report.preparation = setup.finish("answered");
+		measuring = true;
+		const result = await recordRun(report, observed, request, {
+			evidence,
 			signal,
 			onDispatch,
 			async onEvent(event) {
@@ -703,6 +748,11 @@ export async function perform({
 			? { ...result, text: checked(result.text) }
 			: result;
 	} finally {
+		if (!measuring)
+			savePreparation(
+				report,
+				setup.finish(signal?.aborted ? "cancelled" : "failed"),
+			);
 		if (!delegated) await host.close?.();
 	}
 }

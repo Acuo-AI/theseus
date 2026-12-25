@@ -1,4 +1,5 @@
 import { projectRoot } from "./file-paths.ts";
+import { activeInspection } from "./inspection.ts";
 import { commandEnvironment } from "./process-environment.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -242,7 +243,12 @@ export function processTool({
 			const observation = records.record(request);
 			if (observation) return complete(request, observation);
 		},
-		verifyResult: records.verifyResult,
+		verifyResult(result) {
+			const verified = records.verifyResult(result);
+			if (verified && result.outcome.kind === "value")
+				activeInspection()?.verified(result, "command");
+			return verified;
+		},
 	};
 	function report(result: ToolResult) {
 		if (result.call.name !== name || !records.verifyResult(result)) return;

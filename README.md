@@ -184,6 +184,12 @@ Ctrl+C stops an active request. If you lose a reply, resume the original convers
 
 Under `/mcp`, choose **Remove from /tools** on an operation or **Remove connection** on a server to stop using it. You can still recover a saved receipt in the same project and host. Theseus checks the original request locally without reconnecting or repeating it. Keep `~/.theseus/mcp.sqlite` private. It contains connection settings, selected definitions and checked results.
 
+## Inspect a request
+
+In chat, use `/inspect` to see what happened on the last request and `/usage` for the conversation total. In a shell, run `theseus inspect --last` in the same project. To check the demo, use `theseus inspect --last notebook`. Inspection reads the saved report without calling a model or repeating any work.
+
+The [inspection guide](docs/inspection.md) explains how to compare attempts and verified writes, read the timeline and identify partial token and cost totals.
+
 ## Run a request from a script
 
 To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.

@@ -1,3 +1,4 @@
+import { activeInspection } from "./inspection.ts";
 import { isDeepStrictEqual } from "node:util";
 import type {
 	Adapters,
@@ -644,6 +645,8 @@ export function recoverySession(
 			return "missing" as const;
 		};
 		const confirmed = entry.kind === "confirmed";
+		if (confirmed)
+			activeInspection()?.confirmation(index, entry.occurred, request);
 		const retry = isDeepStrictEqual(scope?.retry, request);
 		let report: ToolResult | undefined;
 		if (confirmed) {
@@ -695,6 +698,11 @@ export function recoverySession(
 					return "missing";
 				}
 				if (receipt === undefined) return;
+				const recovered = activeInspection()?.recoveryReply(
+					index,
+					source === "read" ? "receipt" : "lookup",
+					request,
+				);
 				const result = copy(receipt);
 				if (!result || !matches(result, request))
 					return retry || confirmed ? "missing" : "unexpected";
@@ -706,6 +714,7 @@ export function recoverySession(
 					!(await verify(result))
 				)
 					return scope || confirmed ? "missing" : "unexpected";
+				recovered?.();
 				return result;
 			};
 			const sources: ("read" | "lookup")[] = ["read"];
@@ -789,7 +798,12 @@ export function recoverySession(
 	}
 
 	async function verify(result: ToolResult) {
-		return (await options.verifyResult(structuredClone(result))) === true;
+		const done = activeInspection()?.verifying();
+		try {
+			return (await options.verifyResult(structuredClone(result))) === true;
+		} finally {
+			done?.();
+		}
 	}
 	return { open, claim, release, lost, failure, accept, evidence, finish };
 }

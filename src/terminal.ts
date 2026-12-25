@@ -1,3 +1,4 @@
+import { inspectionActions } from "./inspection-command.ts";
 import { parseArgs } from "node:util";
 import {
 	hostModels,
@@ -61,6 +62,7 @@ const commands: Action[] = [
 	modelAction(undefined, hostModels),
 	compact,
 	...toolActions<Terminal>(toolInventory),
+	...inspectionActions,
 	mcpAction<Terminal>(
 		(shell) => ({
 			...scope(shell.options),

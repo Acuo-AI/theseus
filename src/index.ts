@@ -1,3 +1,4 @@
+import { activeInspection, measuredModel } from "./inspection.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export function collectText(chunks: readonly string[]): string {
@@ -255,11 +256,17 @@ async function verifyResults(
 	results: ToolResult[],
 	verify: Adapters["verifyResult"],
 ) {
-	for (const result of results)
-		requireValid(
-			(await verify(copy(result))) === true,
-			"Host could not verify the result",
-		);
+	for (const result of results) {
+		const done = activeInspection()?.verifying();
+		try {
+			requireValid(
+				(await verify(copy(result))) === true,
+				"Host could not verify the result",
+			);
+		} finally {
+			done?.();
+		}
+	}
 }
 
 async function transition(
@@ -447,20 +454,41 @@ async function reconcile(
 			return false;
 		}
 	}
-	if (supported(draft)) return draft;
+	const observation = activeInspection();
+	const uncertain = evidence.find(
+		({ kind }) =>
+			kind === "conflict" || kind === "missing" || kind === "unconfirmed",
+	)?.kind;
+	function describe(result: "supported" | "corrected" | "fallback") {
+		observation?.evidence(
+			uncertain === "conflict" ||
+				uncertain === "missing" ||
+				uncertain === "unconfirmed"
+				? uncertain
+				: result,
+		);
+	}
+	if (supported(draft)) {
+		describe("supported");
+		return draft;
+	}
 	if (policy.correct) {
 		signal.throwIfAborted();
 		try {
-			const revised = await policy.correct(
-				copy({ turn, draft, evidence }),
-				signal,
-			);
-			if (typeof revised === "string" && revised.trim() && supported(revised))
+			const correct = () =>
+				policy.correct?.(copy({ turn, draft, evidence }), signal);
+			const revised = observation
+				? await observation.correct(correct, signal)
+				: await correct();
+			if (typeof revised === "string" && revised.trim() && supported(revised)) {
+				describe("corrected");
 				return revised;
+			}
 		} catch {
 			signal.throwIfAborted();
 		}
 	}
+	describe("fallback");
 	return evidence.map(describeClaim).join(" ");
 }
 
@@ -508,10 +536,11 @@ const direct: Engine = async function* (turn, model, signal) {
 export function createHarness({
 	answers,
 	store,
-	model,
+	model: source,
 	engine = direct,
 	verifyResult,
 }: Adapters) {
+	const model = measuredModel(source);
 	const active = new Map<
 		string,
 		{ revision: number; controller: AbortController }

@@ -152,13 +152,29 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 const accepted = Symbol();
 type WebTurn = Turn & { [accepted]?: ToolResult[] };
 
+function pendingRedirects(results: ToolResult[], context?: ModelContext) {
+	if (context?.purpose === "compaction") return;
+	const completed = new Set(results.map(({ call }) => call.id));
+	const calls = results.flatMap((result) => {
+		const next = redirect(result);
+		return next && !completed.has(next.call.id) ? [next.call] : [];
+	});
+	if (calls.length) return { kind: "calls" as const, calls };
+}
+
 export function webEngine(engine: Engine): Engine {
 	const run: Engine = (turn, model, signal, session) =>
 		engine(
 			turn,
-			(active, ...args) => {
+			async function* (active, signal, context) {
+				const pending = pendingRedirects(turn.results, context);
+				if (pending) {
+					signal.throwIfAborted();
+					yield pending;
+					return;
+				}
 				const request: WebTurn = { ...active, [accepted]: turn.results };
-				return model(request, ...args);
+				yield* model(request, signal, context);
 			},
 			signal,
 			session,
@@ -183,17 +199,11 @@ export function webModel(model: Model): Model {
 			yield* model(turn, signal, context);
 			return;
 		}
-		if (context?.purpose !== "compaction") {
-			const completed = new Set(results.map(({ call }) => call.id));
-			const calls = results.flatMap((result) => {
-				const next = redirect(result);
-				return next && !completed.has(next.call.id) ? [next.call] : [];
-			});
-			if (calls.length) {
-				signal.throwIfAborted();
-				yield { kind: "calls", calls };
-				return;
-			}
+		const pending = !current && pendingRedirects(results, context);
+		if (pending) {
+			signal.throwIfAborted();
+			yield pending;
+			return;
 		}
 		const { visible, contextFor, cite, waitingForPage } = evidence(
 			all,

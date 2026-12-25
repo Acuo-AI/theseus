@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -128,6 +128,7 @@ async function model(req, res) {
 	res.writeHead(200, { "content-type": "application/json" });
 	res.end(
 		JSON.stringify({
+			usage: { total_tokens: 15, cost: 0.02 },
 			choices: [
 				{ index: 0, message, finish_reason: calls ? "tool_calls" : "stop" },
 			],
@@ -301,6 +302,22 @@ try {
 	await chat.see("Gate G7.", yes);
 	await chat.see(gateUrl);
 	await chat.see(idle);
+	const report = spawnSync(process.execPath, [bin, "inspect", "--last"], {
+		...options,
+		encoding: "utf8",
+	});
+	assert.equal(report.status, 0, report.stderr);
+	assert.equal(models.length, 2);
+	assert.match(report.stdout, /2 model requests/);
+	assert.match(report.stdout, /2 tool calls {2}2 attempts {2}2 reads/);
+	assert.match(report.stdout, /30 tokens/);
+	assert.match(report.stdout, /Cost 0\.04/);
+	assert.doesNotMatch(report.stdout, /partial/);
+	await chat.see("2 model requests", "/usage\r");
+	await chat.see("30 tokens");
+	await chat.see("Cost 0.04");
+	await chat.see(idle, "\x1b");
+	assert.equal(models.length, 2);
 	steps.push((request) => {
 		const previous = request.messages.findLast((m) => m.role === "assistant");
 		assert.equal(previous.content, `Gate G7.\n\n${gateUrl}`);
@@ -314,7 +331,9 @@ try {
 	await chat.see(`Open "${gateUrl}"?`, "Check for an update.\r");
 	await chat.see("Gate B4.", yes);
 	await chat.see(idle);
-	assert.doesNotMatch(await chat.leave(), hidden);
+	const transcript = await chat.leave();
+	assert.doesNotMatch(transcript, hidden);
+	assert.doesNotMatch(transcript, /partial/);
 	assert.deepEqual(requests, ["/moved", "/gate", "/gate"]);
 	assert.deepEqual(searches, []);
 	assert.equal(preview().last.answer, `Gate B4.\n\n${gateUrl}`);

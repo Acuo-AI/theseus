@@ -1,3 +1,5 @@
+import { recordAssignment } from "./inspection-store.ts";
+import type { Inspection } from "./inspection.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AssignmentFactory } from "./assignment-host.js";
@@ -62,6 +64,7 @@ export function steer({
 	let worker: Worker;
 	let assignment: ReturnType<AssignmentFactory>;
 	let assignmentId: string;
+	let inspection: Inspection | undefined;
 	let changes: string[] = [];
 	let finished = false;
 
@@ -179,6 +182,7 @@ export function steer({
 			const saved = await publish();
 			if (active !== worker) return;
 			if (saved) {
+				inspection?.event(saved);
 				view.event(saved);
 				finished = true;
 				active.evidence.results.push(...active.prior);
@@ -233,9 +237,13 @@ export function steer({
 
 		const result = await runHost({ harness: { run }, dispatcher }, request, {
 			signal,
-			onDispatch: view.dispatch,
+			onDispatch(report) {
+				if (active === worker) inspection?.dispatch(report);
+				view.dispatch(report);
+			},
 			onEvent(event) {
 				if (active !== worker) return;
+				inspection?.event(event);
 				view.event(event);
 				if (event.kind === "calls" || event.kind === "resumed")
 					binding?.propose(event);
@@ -300,7 +308,9 @@ export function steer({
 		};
 		worker = active;
 		current(prompt);
-		execute(active, request, override, prior).catch((error) => {
+		const action = () => execute(active, request, override, prior);
+		const execution = inspection ? inspection.observe(action) : action();
+		execution.catch((error) => {
 			if (active === worker) {
 				finished = true;
 				try {
@@ -328,6 +338,7 @@ export function steer({
 		const { runId, revision } = saved.current;
 		const nextRunId = randomUUID();
 		worker.access.abort();
+		inspection?.corrected();
 		launch(
 			{ kind: "start", runId: nextRunId, input },
 			[worker.prompt, input].join("\n"),
@@ -340,36 +351,47 @@ export function steer({
 	function start(input?: string, queued?: QueuedRequest, prompt?: string) {
 		const prior = input === undefined ? queue.current() : undefined;
 		assignmentId = prior?.assignmentId ?? queued?.id ?? randomUUID();
-		assignment = factory({
+		const startWork = (record?: Inspection) => {
+			inspection = record;
+			assignment = factory({
+				assignmentId,
+				store,
+				evidence,
+				resuming: prior?.current,
+			});
+			if (prior) {
+				const { runId, revision } = prior.current;
+				if (prompt === undefined) throw new Error("Restore the saved request.");
+				launch(
+					{ kind: "resume", runId, revision },
+					prompt,
+					prior.unresolved
+						? {
+								kind: "retryReceipt",
+								version,
+								runId,
+								revision,
+								request: prior.unresolved,
+							}
+						: undefined,
+					prior,
+				);
+			} else if (input !== undefined) {
+				launch(
+					{ kind: "start", runId: queued?.id ?? randomUUID(), input },
+					input,
+				);
+			} else throw new Error("Choose a conversation with unfinished work.");
+			return done.promise;
+		};
+		if (!binding?.inspection) return startWork();
+		return recordAssignment(
+			binding.inspection,
 			assignmentId,
-			store,
-			evidence,
-			resuming: prior?.current,
-		});
-		if (prior) {
-			const { runId, revision } = prior.current;
-			if (prompt === undefined) throw new Error("Restore the saved request.");
-			launch(
-				{ kind: "resume", runId, revision },
-				prompt,
-				prior.unresolved
-					? {
-							kind: "retryReceipt",
-							version,
-							runId,
-							revision,
-							request: prior.unresolved,
-						}
-					: undefined,
-				prior,
-			);
-		} else if (input !== undefined) {
-			launch(
-				{ kind: "start", runId: queued?.id ?? randomUUID(), input },
-				input,
-			);
-		} else throw new Error("Choose a conversation with unfinished work.");
-		return done.promise;
+			!!prior,
+			signal,
+			startWork,
+		);
 	}
 
 	return {

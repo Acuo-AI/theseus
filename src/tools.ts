@@ -1,3 +1,4 @@
+import { activeInspection } from "./inspection.ts";
 import { isDeepStrictEqual } from "node:util";
 import { fields, identifier, validateBatch } from "./validation.ts";
 import { protocolVersion } from "./index.ts";
@@ -201,6 +202,7 @@ function dispatcher(
 		signal = new AbortController().signal,
 	): Promise<DispatchReport> {
 		const results: ToolResult[] = [];
+		const inspection = activeInspection();
 		let index = 0;
 		function report(kind: DispatchTrace["kind"]) {
 			try {
@@ -280,6 +282,7 @@ function dispatcher(
 						if (restored === "skip") continue;
 						if (typeof restored === "string")
 							return finish((await current()) ?? restored);
+						inspection?.verified(restored);
 						results.push(restored);
 						report(restored.outcome.kind);
 						stopped = await current();
@@ -297,7 +300,10 @@ function dispatcher(
 				if (signal.aborted) return finish("cancelled");
 				stopped = await current();
 				if (stopped) return finish(stopped);
-				if (grant === undefined) return finish("needs_approval");
+				if (grant === undefined) {
+					inspection?.permission(index, "needed");
+					return finish("needs_approval");
+				}
 				const permitted = () =>
 					!!handler &&
 					handler === lookup(tool) &&
@@ -322,6 +328,7 @@ function dispatcher(
 				}
 				let result: ToolResult;
 				if (!handler || !grant || !authorized) {
+					inspection?.permission(index, grant ? "revoked" : "denied");
 					if (onDenied) await onDenied(request);
 					result = {
 						...request,
@@ -331,13 +338,20 @@ function dispatcher(
 					const active = AbortSignal.any([signal, grant]);
 					attempted = true;
 					phase = "invoked";
-					const reply = await invoke(
-						handler,
-						request,
-						active,
-						report,
-						async () => !(await current()) && permitted(),
-					);
+					inspection?.permission(index, "allowed");
+					const done = inspection?.attempt(index);
+					let reply: ToolResult | undefined;
+					try {
+						reply = await invoke(
+							handler,
+							request,
+							active,
+							report,
+							async () => !(await current()) && permitted(),
+						);
+					} finally {
+						done?.(reply !== undefined);
+					}
 					const response = copy(reply);
 					if (!response || !matches(response, request)) {
 						const reason = reply === undefined ? "missing" : "unexpected";
@@ -350,6 +364,7 @@ function dispatcher(
 				if (recovery) {
 					const status = await recovery.accept(index, result, authorized);
 					if (status) return finish(status);
+					inspection?.verified(result);
 				}
 				results.push(result);
 				report(results[index].outcome.kind);

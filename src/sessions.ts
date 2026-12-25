@@ -1201,6 +1201,14 @@ export function openSession(options: SessionOptions = {}) {
 
 	return {
 		id,
+		turnCount() {
+			const row = db
+				.prepare(
+					"SELECT count(*) AS total FROM turns WHERE session=? AND json_extract(state,'$.superseded') IS NULL",
+				)
+				.get(id);
+			return Number(row?.total);
+		},
 		requests,
 		replaceInput,
 		store,

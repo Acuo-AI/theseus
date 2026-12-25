@@ -1,3 +1,4 @@
+import { recordSummary } from "./inspection-store.ts";
 import { background, planHistory, size, structure, tokens } from "./budget.ts";
 import type { Compaction, Tool } from "./index.js";
 import type { openSession } from "./sessions.js";
@@ -86,6 +87,7 @@ type SummaryHost = {
 };
 
 type Shell = {
+	options?: { project?: string };
 	session?: Conversation;
 	show(message: string): void;
 };
@@ -114,7 +116,15 @@ export function compactAction<T extends Shell>(
 				const source = host.harness.compaction;
 				notice = source
 					? compactionMessages[
-							await compactConversation(session, source, signal)
+							await recordSummary(
+								{
+									project: shell.options?.project,
+									session: session.id,
+									previousTurns: session.turnCount(),
+								},
+								signal,
+								() => compactConversation(session, source, signal),
+							)
 						]
 					: "Summaries aren't available with this setup. Your conversation is unchanged.";
 			} catch {
