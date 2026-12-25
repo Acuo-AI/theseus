@@ -103,6 +103,17 @@ export async function recover(journal: RecoveryJournal, event: PendingEvent) {
 		await owner.confirm(event, { ...report.unresolved, occurred: true });
 	return owner.retryDelivery(event);
 }
+export function mcp({ mcpTools }: HostOptions) {
+	return mcpTools?.({
+		access: ({ label, operation }, request) =>
+			label === "art" &&
+			operation === "stamp" &&
+			(!request || request.call.arguments.color === "teal")
+				? "ask"
+				: "denied",
+	});
+}
+
 export async function connect() {
 	const transport: McpToolOptions["transport"] = new StdioClientTransport({
 		command: "node",

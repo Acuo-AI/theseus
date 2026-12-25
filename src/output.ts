@@ -5,6 +5,7 @@ import {
 } from "node:util";
 import { approvalFields } from "./approval.ts";
 import { fileDiagnostic, fileTitle } from "./files.ts";
+import { mcpDiagnostic } from "./mcp-tools.ts";
 import { webTitle } from "./web.ts";
 import { webLimitation } from "./web-sources.ts";
 import {
@@ -272,7 +273,9 @@ export function resultFor(
 			message:
 				diagnostic ??
 				(status === "failed"
-					? (results.map(fileDiagnostic).find(Boolean) ?? commandFailure)
+					? (results.map(fileDiagnostic).find(Boolean) ??
+						commandFailure ??
+						results.map(mcpDiagnostic).find(Boolean))
 					: undefined) ??
 				(web && (status === "failed" || status === "denied")
 					? webLimitation(results, status)

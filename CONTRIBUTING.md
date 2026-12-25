@@ -165,6 +165,10 @@ Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio
 
 Cover an unavailable tool, a changed definition, denied access, tool and protocol errors, a mismatched reply, a disconnect and cancellation. Check that the server exits. Keep the server SDK in development dependencies and update the tested versions in the README when either SDK changes. This test exercises the connection and makes no benchmark claim.
 
+The [installed CLI exercise](test/mcp-client.mjs) uses the same server with an isolated home and project. Check discovery and one approved test before configuring a model, then check chat, a script, approval after restart and Stop. Revoke access and remove the server after losing a reply. Resume must recover the saved receipt without reconnecting or making a second stamp.
+
+The [connection tests](test/mcp-cli.test.ts) cover changed definitions, same-name tools, denied and missing credentials, read-only inspection and teardown on loopback. Check that approvals hide private items inside arrays and referenced schemas while showing the other arguments. The server should receive the original arguments after approval. Keep tokens and raw replies out of prompts, logs and model inputs. No external server is needed.
+
 ## Trace a read
 
 Run `mise run test` to replay two light questions against the installed package. To compare revisions, run `mise run preview` on each revision, copy the same [read fixture](test/reads.mjs) into each printed directory, then run `npm ci --ignore-scripts` and `node reads.mjs` there. Compare matching engine and model rows. The remote model is a scripted child process. No network or devices are involved.

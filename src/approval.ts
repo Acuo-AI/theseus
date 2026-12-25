@@ -143,15 +143,22 @@ function schemaLookup(root: Schema) {
 	return { resolve, matches };
 }
 
-export function approvalFields(tool: Tool, args: Schema) {
+function inspector(tool: Tool) {
 	const { schema } = tool;
 	const { resolve, matches } = schemaLookup(schema);
-	return (name: string) => {
+	return (sources: Json[], args: Schema | Json[], key: string | number) => {
+		const name = String(key);
 		if (sensitive(name)) return;
+		const member = Array.isArray(args) ? args[Number(key)] : args[name];
+		const children: Json[] = [];
 		let hidden = false;
-		let declared = false;
+		let declared = Array.isArray(args);
 		let title = "";
 		const active = new Set<Schema>();
+		function child(node: Json) {
+			children.push(node);
+			visit(node, "value");
+		}
 		function visit(node: Json | undefined, field?: "name" | "value"): boolean {
 			if (!object(node) || hidden) return false;
 			if (active.has(node)) {
@@ -172,7 +179,7 @@ export function approvalFields(tool: Tool, args: Schema) {
 			}
 			if (field === "value" && !title && typeof node.title === "string")
 				title = node.title.trim();
-			const value = field === "name" ? name : field ? args[name] : args;
+			const value = field === "name" ? name : field ? member : args;
 			let covered = false;
 			const apply = (child: Json) => {
 				if (visit(child, field)) covered = true;
@@ -198,7 +205,29 @@ export function approvalFields(tool: Tool, args: Schema) {
 				}
 				if (condition !== true) apply(node.else);
 			}
-			if (!field) {
+			if (!field && Array.isArray(args)) {
+				const tuple = Array.isArray(node.items) ? node.items : node.prefixItems;
+				const rest = Array.isArray(node.items)
+					? node.additionalItems
+					: node.items;
+				const item =
+					(Array.isArray(tuple) ? tuple[Number(key)] : undefined) ?? rest;
+				if (item !== undefined) {
+					covered = true;
+					child(item);
+				}
+				if (
+					node.contains !== undefined &&
+					matches(node.contains, member) !== false
+				) {
+					covered = true;
+					child(node.contains);
+				}
+				if (!covered && node.unevaluatedItems !== undefined) {
+					covered = true;
+					child(node.unevaluatedItems);
+				}
+			} else if (!field) {
 				visit(node.propertyNames, "name");
 				for (const deps of [node.dependencies, node.dependentSchemas])
 					if (object(deps))
@@ -207,15 +236,15 @@ export function approvalFields(tool: Tool, args: Schema) {
 				let local = false;
 				if (object(node.properties) && Object.hasOwn(node.properties, name)) {
 					local = true;
-					visit(node.properties[name], "value");
+					child(node.properties[name]);
 				}
 				if (object(node.patternProperties))
-					for (const [pattern, child] of Object.entries(
+					for (const [pattern, rule] of Object.entries(
 						node.patternProperties,
 					)) {
 						if (new RegExp(pattern, "u").test(name)) {
 							local = true;
-							visit(child, "value");
+							child(rule);
 						}
 					}
 				if (local) {
@@ -223,21 +252,43 @@ export function approvalFields(tool: Tool, args: Schema) {
 					declared = true;
 				} else if (node.additionalProperties !== undefined) {
 					covered = true;
-					visit(node.additionalProperties, "value");
+					child(node.additionalProperties);
 				}
 				if (!covered && node.unevaluatedProperties !== undefined) {
 					covered = true;
-					visit(node.unevaluatedProperties, "value");
+					child(node.unevaluatedProperties);
 				}
 			}
 			active.delete(node);
 			return covered;
 		}
 		try {
-			visit(schema);
+			for (const source of sources) visit(source);
 		} catch {
 			return;
 		}
-		if (declared && !hidden) return title || words(name).toLowerCase();
+		if (declared && !hidden)
+			return { title: title || words(name).toLowerCase(), children };
 	};
+}
+
+export function approvalFields(tool: Tool, args: Schema) {
+	const inspect = inspector(tool);
+	return (name: string) => inspect([tool.schema], args, name)?.title;
+}
+
+export function approvalArguments(tool: Tool, args: Schema) {
+	const inspect = inspector(tool);
+	function visible(value: Json, sources: Json[]): Json {
+		if (!value || typeof value !== "object") return value;
+		const show = (item: Json, key: string | number) => {
+			const field = inspect(sources, value, key);
+			return field ? visible(item, field.children) : "[private]";
+		};
+		if (Array.isArray(value)) return value.map(show);
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [key, show(item, key)]),
+		);
+	}
+	return visible(args, [tool.schema]);
 }

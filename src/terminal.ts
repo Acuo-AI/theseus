@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import {
 	hostModels,
+	mcpAuthority,
 	toolInventory,
 	ConnectionError,
 	openConversation,
@@ -11,6 +12,7 @@ import {
 	type Conversation,
 } from "./client.ts";
 import type { HostResult } from "./host.js";
+import { mcpAction } from "./mcp-actions.ts";
 import { modelAction } from "./connections.ts";
 import {
 	attachmentContext,
@@ -55,6 +57,16 @@ export interface Action {
 const commands: Action[] = [
 	modelAction(undefined, hostModels),
 	...toolActions<Terminal>(toolInventory),
+	mcpAction<Terminal>(
+		(shell) => ({
+			...scope(shell.options),
+			approve: (request, signal, target) => {
+				const label = reviewTarget(target, request.call);
+				if (label) return shell.approval(label, signal);
+			},
+		}),
+		mcpAuthority,
+	),
 	{
 		name: "/attach",
 		help: "Attach a text file to the next message. Include the path after /attach.",
@@ -400,7 +412,7 @@ export class Terminal {
 		);
 	}
 
-	private approval(label: ApprovalLabel, signal: AbortSignal) {
+	approval(label: ApprovalLabel, signal: AbortSignal) {
 		return new Promise<boolean | undefined>((resolve) => {
 			const dismiss = () => {
 				if (this.menu?.choose === choose) this.menu = undefined;

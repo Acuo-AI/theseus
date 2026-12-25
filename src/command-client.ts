@@ -7,7 +7,7 @@ import type { HostOptions } from "./host.js";
 import type { Evidence } from "./output.js";
 import { type ProcessOptions, processTool } from "./processes.ts";
 
-function serverKeys(directory: string) {
+export function serverKeys(directory = join(homedir(), ".theseus")) {
 	const file = join(directory, "mcp.sqlite");
 	if (!existsSync(file)) return [];
 	const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });

@@ -151,6 +151,39 @@ npm exec --offline -- theseus run --format json "Open https://docs.searxng.org/d
 
 If the script returns `needs_approval`, open `npm exec --offline -- theseus resume` in the same project to review the pending request.
 
+## Connect and test an MCP server
+
+In the [installed preview](#try-the-standalone-preview), run the following command in the folder containing `mcp-cli-server.mjs`. Use `--project .` on first launch to try a server before saving a model.
+
+```sh
+npm exec --offline -- theseus --project .
+```
+
+Type the following line in the terminal. Pasted text stays in your message.
+
+```text
+/mcp add art stdio ["node","mcp-cli-server.mjs","success","studio.log"]
+```
+
+Choose **stamp** and **Inspect argument schema**. The list includes tools from every page. Connecting starts the program and reads its tool list. It doesn't stamp the canvas. Only connect to programs and endpoints you trust. A local server runs in the project with your account's access.
+
+Press Esc and type `/mcp test art stamp {"color":"teal"}`. Check the server, operation and color. Choose **Allow once** to send one real call, or **Decline** to leave the canvas alone. The standalone client reports a reply. Check `studio.log` for one `tools/call` with that color and the matching stamp. A reply alone can't prove a change.
+
+To use your own Streamable HTTP endpoint, type `/mcp add docs http https://docs.example.com/mcp DOCS_KEY` with your URL and the name of the environment variable holding the bearer token. Omit the variable name for a server that doesn't need one. Use HTTPS for remote credentials. Keep secrets out of slash commands, arguments and URLs.
+
+Enter `/mcp`, choose the saved server and select **Reconnect and list tools**. Choose an operation and **Add to /tools**. Review its access in `/permissions`. You can now ask a [saved model](docs/models.md) to use it in chat or with `theseus run`. A script that needs a decision exits with `needs_approval`. Resume it in the same project and host to decide. If the definition changes, inspect the new one and select it again.
+
+To try a verified write without a model service, open `npm exec --offline -- theseus --host ./mcp-cli-host.mjs` in the preview. Settings are separate for each project and host. Enter the same `/mcp add` command, choose **stamp** and **Add to /tools**, then ask “Stamp teal.” Allow the call to see one confirmed change. This [example host](test/mcp-cli-host.mjs) checks the request and the stamp in the server log before reporting a change. You can also try a script from the same folder.
+
+```sh
+npm exec --offline -- theseus run --host ./mcp-cli-host.mjs --format json "Stamp teal."
+npm exec --offline -- theseus resume --host ./mcp-cli-host.mjs "Stamp teal."
+```
+
+Ctrl+C stops an active request. If you lose a reply, resume the original conversation to recover any verified receipt. Check the server before trying an unconfirmed operation again.
+
+Under `/mcp`, choose **Remove from /tools** on an operation or **Remove connection** on a server to stop using it. You can still recover a saved receipt in the same project and host. Theseus checks the original request locally without reconnecting or repeating it. Keep `~/.theseus/mcp.sqlite` private. It contains connection settings, selected definitions and checked results.
+
 ## Run a request from a script
 
 To ask a saved model directly, run `npm exec --offline -- theseus run --model local "What is 12 times 8?"`. You can also select a trusted host module. In the installed preview, run these examples from the folder containing [orders.mjs](examples/orders.mjs). The same commands work outside a checkout. The examples below use the project's local executable.
@@ -202,6 +235,7 @@ While a reply is in progress, Ctrl+C stops the request. If an earlier action suc
 | --- | --- | --- |
 | `/model` | | Choose a connection or enter `/model add` with the [connection settings](docs/models.md). |
 | `/attach path` | | Attach a text file to the next request. |
+| `/mcp` | | [Connect a server, inspect tools or test an operation](#connect-and-test-an-mcp-server). |
 | `/tools` | | Show or hide tools for the next request. |
 | `/permissions` | | Check access, require approval or revoke permission. |
 | `/new` | Ctrl+N | Start another conversation and keep this one. |
@@ -569,6 +603,10 @@ const policy = manageTools(() => [command]);
 
 For a change your service can verify, supply `lookupChange(request)` alongside `access`. Look up the original run and call in the service's own records. Return `{ runId, call, receipt }` with the matching arguments and a nonempty receipt for the completed change. If the reply is lost before the host has a receipt, recovery can check the original operation again. A lookup must never repeat the command. Without a receipt, leave the effect unconfirmed. The [installed host](test/process-host.mjs) exercises both a lost reply and Stop after a write.
 
+For [MCP tools](#connect-and-test-an-mcp-server), call the CLI's `mcpTools({ access, verify })` once when building your host. Include the returned tools in `manageTools`. The same checks apply to `/mcp test` and model requests. Each target includes the local label, server name, operation and configured endpoint. For HTTP the endpoint names the credential variable. `access(target)` supplies the menu rule. `access(target, request)` can preauthorize an exact endpoint, operation and arguments for a script. The connection checks the current definition and access again before sending.
+
+In `verify(reply, request, target, signal)`, check the matching operation against the resource owner's record. Return only a safe `{ kind: "value", value }` for a read or `{ kind: "effect", receipt }` for a verified change. Return `undefined` if you can't verify it. Raw responses stay with the host. See the [stamp verifier](test/mcp-cli-host.mjs) and its [installed test](test/mcp-client.mjs).
+
 ### Recover interrupted work
 
 Use `createRecoverableDispatcher` from the first handoff if a worker might exit between a write and its reply. Keep the run, recovery journal and host receipts across restarts. The [example](examples/recovery.mjs) uses maps to show the handoff in one process. The [restart test](test/restart.mjs) replaces the process and reloads the records from disk.
@@ -626,7 +664,7 @@ async function stamp(transport, store, authorize, run, signal) {
 
 Use the dispatch loop above for `run`. The adapter initializes the connection, checks the server and finds the tool across the listing pages. It returns `undefined` and closes the connection if the server doesn't match or the tool isn't available by a unique name. Setup errors reject the promise and close the connection. Keep those errors private.
 
-The model requests `studio/stamp`. Theseus encodes each name separately and sends the original tool name and arguments to the selected server. The discovered input schema defaults to [JSON Schema 2020-12](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#json-schema-usage). As with local handlers, use trusted schemas and require permission for every call. After a tool list change notification, the adapter checks that the selected definition still matches before calling it.
+The model requests `studio/stamp`. Theseus encodes each name separately and sends the original tool name and arguments to the selected server. The discovered input schema defaults to [JSON Schema 2020-12](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#json-schema-usage). As with local handlers, use trusted schemas and require permission for every call. Use the optional `acceptDefinition` callback to compare the full live definition to the one you selected earlier. Returning false closes the connection. After a tool list change notification, the adapter checks that the selected definition still matches before calling it.
 
 Use `readResult` to extract only the value or receipt the model may see. Return `undefined` for an unmatched reply. Independently verify the receipt in the harness's `verifyResult`. A permission denial produces `denied`. An MCP tool reporting `isError` produces `failed`. A protocol error, disconnect or invalid output interrupts dispatch without a confirmed result. Aborting the dispatch signal or revoking the grant requests cancellation. Check the server's record before retrying an interrupted operation.
 

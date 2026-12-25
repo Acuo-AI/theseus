@@ -17,10 +17,16 @@ import {
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import type { Attachment } from "./attachments.js";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
+import { mcpReceipts, mcpTools, type McpPolicy } from "./mcp-tools.ts";
+import { McpError } from "./mcp-settings.ts";
 import { fileReview } from "./file-claims.ts";
 import { configuredSearch, standaloneWeb, webSettings } from "./web.ts";
 import { webEngine, withoutPageLinks } from "./web-sources.ts";
-import { localCommands, type CommandClient } from "./command-client.ts";
+import {
+	localCommands,
+	serverKeys,
+	type CommandClient,
+} from "./command-client.ts";
 import { openSession, type SessionOptions } from "./sessions.ts";
 import { createToolSettings, type ToolSettings } from "./tool-settings.ts";
 import {
@@ -95,14 +101,37 @@ function standaloneTools(
 		}),
 		command(),
 		...standaloneWeb(settings, owner, search),
+		...mcpTools(owner),
 	];
 	return createToolAccess({
 		store: session.store,
 		journal: session.journal,
 		tools: () => tools,
+		archived: options.tools
+			? undefined
+			: (request) => mcpReceipts(owner, request),
 		settings,
 		approve,
 	});
+}
+
+const mcpPolicies = new WeakMap<Host, McpPolicy>();
+
+export async function mcpAuthority(
+	{ options, session }: { options: ClientOptions; session?: Conversation },
+	signal: AbortSignal,
+) {
+	if (!options.host) return;
+	if (!session) throw new McpError("Open a conversation to test this tool.");
+	signal.throwIfAborted();
+	const host = await clientHost(options, session, () => undefined);
+	const policy = mcpPolicies.get(host);
+	if (!policy || signal.aborted) {
+		await host.close?.();
+		signal.throwIfAborted();
+		throw new McpError("The selected host hasn't enabled MCP tools.");
+	}
+	return { ...policy, close: () => host.close?.() };
 }
 
 export async function clientHost(
@@ -158,7 +187,7 @@ export async function clientHost(
 				connection: profiles.resolve(options.model),
 			};
 			if (selected.connection.keyEnv) active.add(selected.connection.keyEnv);
-			const guard = profiles.guard(selected.connection);
+			const guard = profiles.guard(selected.connection, serverKeys());
 			const driver = modelDriver(selected, {
 				history,
 				context,
@@ -185,6 +214,8 @@ export async function clientHost(
 		});
 	}
 	let host: Host;
+	let mcpPolicy: McpPolicy | undefined;
+	const owner = scope(options);
 	try {
 		const prompts = new Map<
 			ToolRequest,
@@ -204,10 +235,15 @@ export async function clientHost(
 			history,
 			approve: prompt,
 			localCommand,
+			mcpTools({ access, verify } = {}) {
+				mcpPolicy = { access, verify };
+				return mcpTools({ ...owner, ...mcpPolicy });
+			},
 			manageTools(tools) {
 				managed = createToolPolicy({
 					tools,
-					settings: createToolSettings(scope(options)),
+					archived: (request) => mcpPolicy && mcpReceipts(owner, request),
+					settings: createToolSettings(owner),
 					approve,
 					prompts,
 				});
@@ -228,7 +264,9 @@ export async function clientHost(
 		await host.close?.();
 		throw new SetupError("Choose a model supported by this host.");
 	}
-	return withVisibility(host);
+	const result = withVisibility(host);
+	if (mcpPolicy) mcpPolicies.set(result, mcpPolicy);
+	return result;
 }
 
 function immutable<T>(value: T): T {
@@ -259,7 +297,7 @@ function observedHost(host: Host, evidence: Evidence): Host {
 function toolGuard(options: ClientOptions) {
 	const profiles = connections().list();
 	if (options.selection) profiles.push(options.selection.connection);
-	return protect(profiles);
+	return protect(profiles, process.env, serverKeys());
 }
 
 function labelsFor(choices: ToolChoice[], options: ClientOptions) {

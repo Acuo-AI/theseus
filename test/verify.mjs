@@ -273,6 +273,7 @@ run("web-client.mjs");
 run("reads.mjs");
 run("selection.mjs");
 run("mcp.mjs", resolve("mcp-server.mjs"));
+run("mcp-client.mjs");
 
 for (const [file, bytes] of manifests)
 	assert.deepEqual(readFileSync(file), bytes);

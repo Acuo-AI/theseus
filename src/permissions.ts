@@ -43,6 +43,9 @@ interface ToolPolicy {
 	settings: ToolSettings;
 	approve?: ApproveTool;
 	prompts?: Map<ToolRequest, (signal: AbortSignal) => ReturnType<ApproveTool>>;
+	archived?(
+		request: ToolRequest,
+	): Pick<ManagedTool, "read" | "verifyResult"> | undefined;
 }
 
 interface Options extends ToolPolicy {
@@ -74,6 +77,7 @@ export function createToolPolicy({
 	settings,
 	approve,
 	prompts,
+	archived,
 }: ToolPolicy) {
 	const adapters = new WeakMap<ManagedTool, ReturnType<typeof bind>>();
 	const owners = new Map<
@@ -90,8 +94,14 @@ export function createToolPolicy({
 		if (matches.length === 1) return matches[0];
 	}
 
-	function owner(request: ToolRequest) {
-		return owners.get(settings.requestKey(request)) ?? find(request.call.name);
+	function owner(
+		request: ToolRequest,
+	): Pick<ManagedTool, "read" | "lookup" | "verifyResult"> | undefined {
+		return (
+			owners.get(settings.requestKey(request)) ??
+			find(request.call.name) ??
+			archived?.(request)
+		);
 	}
 
 	function onDenied(request: ToolRequest) {

@@ -24,10 +24,12 @@ import type {
 } from "./tools.js";
 
 import type { ManagedTool, ToolChoice } from "./permissions.js";
+import type { McpPolicy } from "./mcp-tools.js";
 import type { ProcessOptions } from "./processes.js";
 export type { ManagedTool, ToolChoice } from "./permissions.js";
 
 export interface HostOptions {
+	mcpTools?(policy?: McpPolicy): ManagedTool[];
 	localCommand?(
 		policy?: Pick<ProcessOptions, "access" | "lookupChange">,
 	): ManagedTool;
