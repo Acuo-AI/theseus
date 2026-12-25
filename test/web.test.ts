@@ -645,6 +645,26 @@ test("a model cannot stream a snippet as a verified page when no source was open
 	assert.doesNotMatch(JSON.stringify(messages), /Gate C1/);
 });
 
+test("an empty search stays empty when its tool reply leaves the active context", async (t) => {
+	const f = await fixture(t);
+	f.options.search = {
+		url: f.url("/find"),
+		request: async () => Response.json({ results: [] }),
+	};
+	const { state } = await f.query([search]);
+	const model = webModel(async function* () {
+		yield { kind: "progress", text: "Gate C1." };
+		yield { kind: "candidate", text: "Gate C1." };
+	}, state.results);
+	const replies = [];
+	const active = { ...state, results: [] };
+	for await (const reply of model(active, new AbortController().signal))
+		replies.push(reply);
+	assert.deepEqual(replies, [
+		{ kind: "candidate", text: "I couldn't find a matching web page." },
+	]);
+});
+
 test("a partial failure preserves verified sources without attributing an answer to a failed page", async (t) => {
 	const f = await fixture(t);
 	const { state } = await f.query([

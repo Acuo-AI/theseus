@@ -80,23 +80,24 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 	const opened = new Set<string>();
 	const resource = (url: string) => (URL.parse(url)?.href ?? url).split("#")[0];
 	const links = new Set<string>();
-	const snippets = new Map<
-		string,
-		Search | { kind: "redirect"; url: string }
-	>();
+	let searched = false;
 	for (const result of results) {
 		const value = source(result);
 		if (result.call.name === "read_page")
 			opened.add(resource(String(result.call.arguments.url)));
 		if (value?.kind === "page") opened.add(resource(value.url));
-		if (value?.kind === "search")
+		if (value?.kind === "search") {
+			searched = true;
 			for (const hit of value.results) links.add(hit.url);
+		}
 	}
+	const waitingForPage = searched && !pages.size;
+	const replies = new Map<string, Search | { kind: "redirect"; url: string }>();
 	const visible = active.map((result) => {
 		const next = redirect(result);
 		if (next) {
 			const value = { kind: "redirect" as const, url: next.url };
-			snippets.set(result.call.id, value);
+			replies.set(result.call.id, value);
 			return { ...result, outcome: { kind: "value" as const, value } };
 		}
 		const value = source(result);
@@ -108,7 +109,7 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 				return { ...hit, snippet: "" };
 			}),
 		};
-		snippets.set(result.call.id, search);
+		replies.set(result.call.id, search);
 		return { ...result, outcome: { kind: "value" as const, value: search } };
 	});
 	function contextFor(context?: ModelContext): ModelContext | undefined {
@@ -117,7 +118,7 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 			const search =
 				message.role === "tool" &&
 				message.callId &&
-				snippets.get(message.callId);
+				replies.get(message.callId);
 			return search ? { ...message, content: JSON.stringify(search) } : message;
 		});
 		if (context.purpose === "compaction") return { ...context, messages };
@@ -131,8 +132,7 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 		const limitation =
 			webLimitation(results, "denied") ?? webLimitation(results, "failed");
 		if (limitation) return limitation;
-		if (!pages.size) {
-			if (!snippets.size) return draft;
+		if (waitingForPage) {
 			if (!links.size) return "I couldn't find a matching web page.";
 			return [
 				"I found these links but haven't opened the pages.",
@@ -146,12 +146,7 @@ function evidence(results: ToolResult[], active: ToolResult[]) {
 			? `${draft.trimEnd()}\n\n${missing.join("\n")}`
 			: draft;
 	}
-	return {
-		visible,
-		contextFor,
-		cite,
-		waitingForPage: !pages.size && snippets.size > 0,
-	};
+	return { visible, contextFor, cite, waitingForPage };
 }
 
 export function webEngine(engine: Engine): Engine {

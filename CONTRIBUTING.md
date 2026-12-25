@@ -67,6 +67,8 @@ Try declining, revoking access from a second terminal and stopping while permiss
 
 Run `mise run test` for the [web handlers](test/web.test.ts) and the [installed command](test/web-client.mjs). The tests use disposable loopback services and synthetic credentials. Compare the server logs with the final links and the saved reply. A supplied address should skip search. A discovered page should replace the stale snippet. Change the page, check the follow-up and ask for an update. Keep every verified link when sources disagree or one page is unavailable.
 
+Follow a long list of search matches with a large file read so the conversation needs a summary. Without a page read, the stream and saved answer should keep the snippet out and make clear which links remain unopened. Open a result and check that the answer cites the final address.
+
 Exercise **Ask every time**, **Allow in this project** and **Revoke access**. Declining a redirect must leave its destination untouched. Leave a redirect pending in a script, then continue in the terminal. The original service should receive one request and the next service should receive no credential. Revoke access in another terminal before returning a page. Stop a streaming read and confirm the connection closes and the next answer survives. Keep the HTML parser and its license notices in sync with the lockfile.
 
 ## Model connections

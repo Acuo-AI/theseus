@@ -105,6 +105,15 @@ async function model(req, res) {
 	const next = steps.shift();
 	assert.ok(next, "Unexpected model request");
 	const response = typeof next === "function" ? next(request) : next;
+	if (response.stream) {
+		const delta = { content: response.stream };
+		const frame = JSON.stringify({
+			choices: [{ index: 0, delta, finish_reason: "stop" }],
+		});
+		return res
+			.writeHead(200, { "content-type": "text/event-stream" })
+			.end(`data: ${frame}\n\ndata: [DONE]\n\n`);
+	}
 	const calls = Array.isArray(response);
 	const message = calls
 		? {
@@ -219,6 +228,11 @@ try {
 				return res.writeHead(503).end("internal failure");
 		}
 	});
+	const matches = Array.from({ length: 38 }, (_, index) => ({
+		url: index ? `${site}/dock/${index}` : `${site}/moved`,
+		title: `Departure ${index}`,
+		content: `${index ? "" : "Gate C1. "}${"Times are subject to change. ".repeat(10)}`,
+	}));
 	const connection = await listen((req, res) => {
 		searches.push(req.url);
 		assert.equal(req.method, "GET");
@@ -227,6 +241,10 @@ try {
 			return res.writeHead(307, { location: `${site}/matches` }).end();
 		if (req.url === "/search?q=bad&format=json")
 			return res.writeHead(503).end("internal failure");
+		if (req.url === "/search?q=timetables&format=json")
+			return res
+				.writeHead(200, { "content-type": "application/json" })
+				.end(JSON.stringify({ results: matches }));
 		assert.equal(req.url, "/search?q=ferry+times&format=json");
 		return res
 			.writeHead(200, { "content-type": "application/json" })
@@ -376,6 +394,57 @@ try {
 		`The pages disagree. Gate F1. Gate K2.\n\n${north}\n${south}`,
 	);
 	assert.equal(preview().last.answer, comparison.answer);
+	await permission(
+		"read_file",
+		"Read a file",
+		"Allow in this project",
+		"Can run now",
+	);
+	writeFileSync(
+		join(project, "timetable.txt"),
+		`No departure gate listed. ${"Times are subject to change. ".repeat(500)}`,
+	);
+	for (const open of [false, true]) {
+		const before = requests.length;
+		steps.push(
+			[find("timetables")],
+			[call("read_file", { path: "timetable.txt" })],
+			(request) => {
+				assert.equal(request.tools, undefined);
+				const result = JSON.parse(toolMessages(request)[0].content);
+				assert.equal(result.kind, "search");
+				assert.equal(result.results.length, matches.length);
+				assert.match(result.results[0].snippet, /Gate C1/);
+				return `The search snippet for ${result.results[0].url} lists Gate C1.`;
+			},
+			(request) => {
+				assert.ok(request.tools);
+				assert.match(JSON.stringify(request.messages), /Gate C1/);
+				const messages = toolMessages(request);
+				assert.equal(messages.length, 1);
+				assert.match(messages[0].content, /No departure gate listed/);
+				return open ? [read(moved)] : { stream: "Gate C1." };
+			},
+		);
+		if (open) steps.push(pageAnswer);
+		const result = await run(
+			"Search for the ferry gate and compare it with timetable.txt.",
+			0,
+			open ? "json" : "jsonl",
+		);
+		assert.equal(result.outcome, "answered");
+		assert.equal(
+			result.answer,
+			open
+				? `Gate B4.\n\n${gateUrl}`
+				: [
+						"I found these links but haven't opened the pages.",
+						...matches.map(({ url }) => url),
+					].join("\n"),
+		);
+		assert.equal(preview().last.answer, result.answer);
+		assert.deepEqual(requests.slice(before), open ? ["/moved", "/gate"] : []);
+	}
 	for (const answer of [
 		`According to ${gateUrl}, the gate was changed to B4.`,
 		`[Schedule](${gateUrl}) was updated to Gate B4.`,
@@ -440,7 +509,11 @@ try {
 		(await run("Try the other service.", 4)).outcome,
 		"needs_approval",
 	);
-	assert.equal(searches.length, 3);
+	assert.deepEqual(searches.slice(2), [
+		"/search?q=timetables&format=json",
+		"/search?q=timetables&format=json",
+		"/search?q=bad&format=json",
+	]);
 	delete env.THESEUS_SEARCH_URL;
 	delete env.THESEUS_SEARCH_KEY;
 	steps.push((request) => {
