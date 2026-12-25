@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import {
 	hostModels,
+	toolInventory,
 	ConnectionError,
 	openConversation,
 	perform,
@@ -11,11 +12,13 @@ import {
 } from "./client.ts";
 import type { HostResult } from "./host.js";
 import { modelAction } from "./connections.ts";
+import { toolActions } from "./tool-actions.ts";
 import { observe } from "./run.ts";
 import {
 	exitStatus,
 	messages,
 	publicText,
+	reviewTarget,
 	actionText,
 	unconfirmedText,
 	type Evidence,
@@ -43,6 +46,7 @@ export interface Action {
 
 const commands: Action[] = [
 	modelAction(undefined, hostModels),
+	...toolActions<Terminal>(toolInventory),
 	{
 		name: "/new",
 		key: "Ctrl+N",
@@ -397,11 +401,17 @@ export class Terminal {
 				input,
 				replacePrompt: this.replaceable && input !== undefined,
 				signal,
-				approve: (request, access) => {
+				approve: (request, access, target) => {
 					if (signal.aborted || controller !== this.active) return;
 					const label = view.approval(request);
-					if (label)
-						return this.approval(label, AbortSignal.any([signal, access]));
+					if (!label) return;
+					const active = AbortSignal.any([signal, access]);
+					if (target === undefined) return this.approval(label, active);
+					const tool = this.options.host
+						? evidence.tools?.find(({ name }) => name === request.call.name)
+						: undefined;
+					const review = reviewTarget(target, request.call, tool);
+					if (review) return this.approval(review, active);
 				},
 				onEvent: (event) => {
 					if (controller !== this.active) return;

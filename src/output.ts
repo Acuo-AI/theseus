@@ -9,8 +9,10 @@ import type { ApprovalLabel } from "./sessions.js";
 
 export type RunSettings = { host?: string; model?: string; prompt?: string };
 export type Format = "text" | "json" | "jsonl";
+type Inspect = (value: unknown) => void;
 export type Evidence = {
 	tools?: Tool[];
+	inspect?: Inspect;
 	results: ToolResult[];
 	expected: Pick<ToolCall, "name" | "arguments">[];
 };
@@ -42,15 +44,58 @@ export function publicText(text: string) {
 		.replace(/[\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? c : ""));
 }
 
+const credential =
+	/Bearer\s|BEGIN .*PRIVATE KEY|:\/\/[^/?#\s]+:[^/?#\s]+@|[?&](?:api[_-]?key|access[_-]?token|token|password|signature)=/i;
+
+function labelText(value: string, inspect?: Inspect, multiline = false) {
+	const text = publicText(value).replace(/\p{Bidi_Control}/gu, "");
+	const label = (multiline ? text : text.replace(/\s+/gu, " ")).trim();
+	if (!label || credential.test(label)) return;
+	try {
+		inspect?.([value, label]);
+		return label;
+	} catch {
+		return;
+	}
+}
+
+export function toolTitle(value?: string, inspect?: Inspect) {
+	if (value) return labelText(value, inspect);
+}
+
+export function reviewTarget(
+	target: string,
+	call: ToolCall,
+	hostTool?: Tool,
+): ApprovalLabel | undefined {
+	const text = publicText(target).replace(/\p{Bidi_Control}/gu, "");
+	if (!text.trim() || credential.test(text)) return;
+	if (hostTool) {
+		const field = approvalFields(hostTool, call.arguments);
+		for (const [key, value] of Object.entries(call.arguments)) {
+			if (
+				field(key) ||
+				(typeof value !== "string" && typeof value !== "number")
+			)
+				continue;
+			const privateValue = publicText(String(value)).trim();
+			if (privateValue && text.includes(privateValue)) return;
+		}
+	}
+	const [description, ...details] = text.split("\n");
+	return { description, details };
+}
+
 export function approvalLabel(
 	tool: Tool | undefined,
 	call: ToolCall,
+	inspect?: Inspect,
 ): ApprovalLabel | undefined {
 	if (!tool) return;
 	const description =
 		[tool.description, tool.schema.title, tool.schema.description]
 			.map((value) =>
-				typeof value === "string" ? publicText(value).trim() : "",
+				typeof value === "string" ? labelText(value, inspect, true) : undefined,
 			)
 			.find((value) => value && value !== tool.name) ?? "";
 	const details: string[] = [];
@@ -65,20 +110,10 @@ export function approvalLabel(
 				continue;
 			const label = field(name);
 			if (!label) continue;
-			const target = publicText(String(value))
-				.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
-				.replace(/\s+/g, " ")
-				.trim();
-			if (
-				!target ||
-				/Bearer\s|BEGIN .*PRIVATE KEY|:\/\/[^/?#\s]+:[^/?#\s]+@|[?&](?:api[_-]?key|access[_-]?token|token|password|signature)=/i.test(
-					target,
-				)
-			)
-				continue;
-			details.push(
-				`${publicText(label).replace(/\s+/g, " ").trim()} ${target}`,
-			);
+			const target = labelText(String(value), inspect);
+			if (!target) continue;
+			const detail = labelText(`${label} ${target}`, inspect);
+			if (detail) details.push(detail);
 		}
 	} catch {
 		return { description, details: [] };

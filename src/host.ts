@@ -18,11 +18,22 @@ import type {
 	DispatchReport,
 	PendingEvent,
 	RecoveryJournal,
+	RecoveryOptions,
 	RecoveryReport,
 	ToolRequest,
 } from "./tools.js";
 
+import type { ManagedTool, ToolChoice } from "./permissions.js";
+export type { ManagedTool, ToolChoice } from "./permissions.js";
+
 export interface HostOptions {
+	manageTools?(tools: () => readonly ManagedTool[]): Omit<
+		RecoveryOptions,
+		"store" | "journal"
+	> & {
+		inventory(): ToolChoice[];
+		approve?: HostOptions["approve"];
+	};
 	approve(
 		request: ToolRequest,
 		signal: AbortSignal,
@@ -41,6 +52,7 @@ export interface HostOptions {
 }
 
 export interface Host {
+	inventory?(): ToolChoice[];
 	modelName?: string;
 	listModels?(): readonly string[];
 	expectedEffects?(input: string): Pick<ToolCall, "name" | "arguments">[];

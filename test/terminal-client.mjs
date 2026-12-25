@@ -55,5 +55,5 @@ export function interactive(options, ...args) {
 		assert.equal(errors.length > 0, status !== 0, errors);
 		return screen;
 	}
-	return { see, leave, send };
+	return { see, leave, send, done };
 }

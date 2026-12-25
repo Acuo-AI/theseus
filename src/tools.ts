@@ -35,7 +35,11 @@ export interface ToolHandler {
 	): Awaitable<AbortSignal | false | undefined>;
 	execute(
 		request: ToolRequest,
-		context: { signal: AbortSignal; progress(): void },
+		context: {
+			signal: AbortSignal;
+			progress(): void;
+			current?(): Promise<boolean>;
+		},
 	): Awaitable<ToolResult | undefined>;
 }
 export type DispatchReport = {
@@ -61,6 +65,7 @@ export type DispatchTrace = {
 export interface DispatchOptions {
 	store: Pick<Store, "load">;
 	handlers(): readonly ToolHandler[];
+	onDenied?(request: ToolRequest): Awaitable<void>;
 	trace?(event: DispatchTrace): void;
 }
 
@@ -121,11 +126,21 @@ async function invoke(
 	request: ToolRequest,
 	signal: AbortSignal,
 	report: (kind: DispatchTrace["kind"]) => void,
+	current: () => Promise<boolean>,
 ) {
 	let running = true;
 	try {
 		return await handler.execute(request, {
 			signal,
+			async current() {
+				return (
+					running &&
+					!signal.aborted &&
+					(await current()) &&
+					running &&
+					!signal.aborted
+				);
+			},
 			progress() {
 				if (running && !signal.aborted) report("progress");
 			},
@@ -160,7 +175,7 @@ function interrupted(
 }
 
 function dispatcher(
-	{ store, handlers, trace }: DispatchOptions,
+	{ store, handlers, trace, onDenied }: DispatchOptions,
 	recovery?: ReturnType<typeof recoverySession>,
 ) {
 	type Batch = { revision: number; first?: string };
@@ -307,6 +322,7 @@ function dispatcher(
 				}
 				let result: ToolResult;
 				if (!handler || !grant || !authorized) {
+					if (onDenied) await onDenied(request);
 					result = {
 						...request,
 						outcome: { kind: "denied", reason: "Permission denied" },
@@ -315,7 +331,13 @@ function dispatcher(
 					const active = AbortSignal.any([signal, grant]);
 					attempted = true;
 					phase = "invoked";
-					const reply = await invoke(handler, request, active, report);
+					const reply = await invoke(
+						handler,
+						request,
+						active,
+						report,
+						async () => !(await current()) && permitted(),
+					);
 					const response = copy(reply);
 					if (!response || !matches(response, request)) {
 						const reason = reply === undefined ? "missing" : "unexpected";

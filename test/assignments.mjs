@@ -2517,6 +2517,167 @@ async function mixedRecovery(split, direct, stage, accepted = false) {
 	assert.equal(reads, 1);
 }
 
+async function pendingReading(split, direct, stage) {
+	const f = await correctedNotebook("stored", split, undefined, guide.tools);
+	if (direct) delete f.options.engine;
+	const read = { ...fact, runId: "replacement" };
+	const fresh = {
+		...read,
+		call: { ...read.call, id: "updated" },
+		outcome: { kind: "value", value: "The ridge trail is 8 km." },
+	};
+	const fern = { ...lines[0], id: "fern", arguments: { text: "Fern" } };
+	const grants = [];
+	const outstanding = stage === "missing" || stage === "receipt";
+	const handler = f.options.recovery.handlers()[0];
+	if (stage === "missing") {
+		const write = handler.execute;
+		handler.execute = async (request) => {
+			await write(request);
+		};
+	}
+	handler.authorize = ({ call }, signal) => {
+		grants.push(call);
+		if (stage !== "partial" || grants.length > 2) return signal;
+	};
+	const reader = {
+		tool: guide.tools[0],
+		authorize({ call }, signal) {
+			grants.push(call);
+			return signal;
+		},
+		execute({ call }) {
+			f.host.alternate = call.id === read.call.id ? read : fresh;
+			return f.host.alternate;
+		},
+	};
+	f.options.recovery.handlers = () => [handler, reader];
+	f.options.applies = () => stage !== "isolated" && stage !== "receipt";
+	const calls = stage === "last" ? [fern, read.call] : [read.call, fern];
+	const answer = f.options.applies() ? "Iris 1, Moss 2, Fern 3." : "Fern 3.";
+	let first = true;
+	f.options.model = async function* (turn, _, context) {
+		if (first) {
+			first = false;
+			yield { kind: "calls", calls };
+			return;
+		}
+		assert.deepEqual(
+			turn.results.filter((r) => r.outcome.kind === "effect"),
+			f.ledger.slice(2),
+		);
+		assert.ok(!turn.results.some((r) => r.call.id === read.call.id));
+		if (context) assert.ok(!JSON.stringify(context.messages).includes("7 km"));
+		if (f.ledger.length === 2) yield { kind: "calls", calls: [fern] };
+		else if (stage === "refresh" && turn.results.length === 1)
+			yield { kind: "calls", calls: [fresh.call] };
+		else {
+			if (stage === "refresh") assert.deepEqual(turn.results.at(-1), fresh);
+			yield {
+				kind: "candidate",
+				text: stage === "refresh" ? answer + " 8 km." : answer,
+			};
+		}
+	};
+	const owner = createAssignment(f.options);
+	let pending = await send(
+		owner,
+		replace(f.current(), "Append Fern and report the trail length if known."),
+	);
+	const report = await owner.dispatcher.dispatch(pending);
+	assert.equal(
+		report.status,
+		stage === "partial"
+			? "needs_approval"
+			: stage === "missing"
+				? "missing"
+				: "complete",
+	);
+	const original = f.journal.load("replacement", 0);
+	if (stage === "handoff") {
+		await f.suspend();
+		pending = await f.resume();
+		assert.deepEqual(pending.pending, calls);
+	}
+	if (stage === "receipt") f.ledger[2] = renewed(f.ledger[2]);
+	else f.host.alternate = undefined;
+	if (stage === "submit") {
+		await assert.rejects(
+			send(owner, {
+				...position(pending),
+				kind: "results",
+				results: report.results,
+			}),
+			/could not verify/,
+		);
+	}
+	assert.equal(await owner.isCurrent(pending), false);
+	for (const method of ["dispatch", "retryDelivery"])
+		assert.equal((await owner.dispatcher[method](pending)).status, "stale");
+	if (stage !== "handoff") await f.suspend();
+	let event = await f.resume();
+	if (outstanding) {
+		assert.equal(event.kind, "unresolved");
+		assert.deepEqual(event.request, { runId: "replacement", call: fern });
+		f.host.alternate = undefined;
+		event = await f.resume();
+		assert.equal(event.kind, "unresolved");
+		assert.deepEqual(
+			event.evidence,
+			stage === "missing" ? f.ledger.slice(0, 2) : [],
+		);
+		f.host.proof = f.ledger[2];
+		event = await send(createAssignment(f.options), {
+			...position(event),
+			kind: "retryReceipt",
+			request: event.request,
+		});
+	}
+	if (stage === "refresh" || stage === "partial") {
+		assert.deepEqual(event.calls, [stage === "refresh" ? fresh.call : fern]);
+		await f.suspend();
+		event = await f.resume();
+		const back = createAssignment(f.options);
+		const next = await back.dispatcher.dispatch(event);
+		assert.equal(next.status, "complete");
+		event = await send(back, {
+			...position(event),
+			kind: "results",
+			results: next.results,
+		});
+	}
+	assert.equal(event.text, stage === "refresh" ? answer + " 8 km." : answer);
+	assert.equal((await owner.retryDelivery(event.runId)).text, event.text);
+	const batch = f.journal.load("replacement", 0);
+	if (outstanding) {
+		assert.deepEqual(f.current().results, [read, f.ledger[2]]);
+		assert.equal(batch.userRetries, 1);
+		assert.deepEqual(batch.entries[1].result, f.ledger[2]);
+	} else {
+		assert.deepEqual(
+			f.current().results.slice(0, report.results.length),
+			report.results,
+		);
+		assert.deepEqual(batch, original);
+	}
+	assert.deepEqual(
+		f.ledger.map((r) => r.call),
+		[...lines, fern],
+	);
+	assert.deepEqual(
+		grants,
+		stage === "refresh"
+			? [...calls, fresh.call]
+			: stage === "partial"
+				? [...calls, fern]
+				: calls,
+	);
+	assert.deepEqual(
+		f.lookups,
+		stage === "missing" ? [fern.id, fern.id] : outstanding ? [fern.id] : [],
+	);
+}
+
 async function acceptedReading(direct, stage) {
 	const f = await correctedNotebook("stored", false, undefined, guide.tools);
 	if (direct) delete f.options.engine;
@@ -2671,6 +2832,21 @@ async function pendingStop(kind, outcome, engine) {
 }
 
 if (!process.argv[2]) {
+	for (const split of [false, true])
+		for (const direct of [false, true])
+			for (const stage of [
+				"submit",
+				"restart",
+				"handoff",
+				"isolated",
+				"receipt",
+				"missing",
+				"refresh",
+				"last",
+				"partial",
+			])
+				await pendingReading(split, direct, stage);
+
 	for (const stage of ["candidate", "suspended", "delivery"]) {
 		await acceptedReading(true, stage);
 		await acceptedReading(false, stage);

@@ -135,13 +135,20 @@ function orderService(db) {
 const holdRequested = (input) =>
 	/^(?:hold order 218|put order 218 on hold)[.!]?$/i.test(input.trim());
 
-async function* scripted({ input, results }) {
+async function* scripted({ input, results, tools }) {
 	if (!results.length) {
 		const hold = holdRequested(input);
 		if (!hold && !/^when does order 218 ship\??$/i.test(input.trim())) {
 			yield {
 				kind: "candidate",
 				text: "I can check the ship date or hold order 218.",
+			};
+			return;
+		}
+		if (!tools.some((tool) => tool.name === (hold ? "hold" : "shippingDate"))) {
+			yield {
+				kind: "candidate",
+				text: "Show the order tool in /tools to continue.",
 			};
 			return;
 		}
@@ -170,6 +177,8 @@ async function* scripted({ input, results }) {
 
 export function createHost({
 	approve,
+	manageTools,
+	holdAccess,
 	orders,
 	sessionId,
 	model,
@@ -191,6 +200,13 @@ export function createHost({
 	const { read } = orders;
 	const lifetime = new AbortController();
 	const verifyResult = (result) => isDeepStrictEqual(read(result), result);
+	function access(request) {
+		if (orders.grant.signal.aborted) return "denied";
+		if (holdAccess) return holdAccess(request);
+		return request && ownerApproval ? "allowed" : "ask";
+	}
+	const denied = (request) =>
+		access() === "denied" || access(request) === "denied";
 	const schema = {
 		type: "object",
 		properties: { order: { type: "integer", const: 218 } },
@@ -211,9 +227,12 @@ export function createHost({
 			tool: { name: "hold", description: "Put the order on hold.", schema },
 			async authorize(request, signal) {
 				const grant = orders.grant.signal;
-				if (grant.aborted) return orders.deny(request);
-				const decision = await approve(request, signal);
-				if (grant.aborted || decision === false) return orders.deny(request);
+				if (denied(request)) return orders.deny(request);
+				if (!ownerApproval && managed) return grant;
+				const decision = ownerApproval
+					? await ownerApproval(request, signal)
+					: access(request) === "allowed" || undefined;
+				if (denied(request) || decision === false) return orders.deny(request);
 				if (decision !== true) return;
 				grant.addEventListener("abort", () => orders.deny(request), {
 					once: true,
@@ -221,18 +240,46 @@ export function createHost({
 				});
 				return grant;
 			},
-			execute: (request, { signal }) => orders.execute(request, signal),
+			execute(request, { signal }) {
+				if (!denied(request)) return orders.execute(request, signal);
+				orders.deny(request);
+				return read(request);
+			},
 		},
 	];
-	const harness = createHarness({ store, model, engine, verifyResult });
-	const dispatcher = createRecoverableDispatcher({
-		store,
-		journal,
+	const tools = handlers.map((handler) => {
+		const hold = handler.tool.name === "hold";
+		return {
+			handler,
+			title: hold ? "Hold an order" : "Check the ship date",
+			access: hold ? access : () => "allowed",
+			describe: ({ call }) =>
+				`${handler.tool.description}\norder ${call.arguments.order}`,
+			read,
+			verifyResult,
+			onDenied: (request) => orders.deny(request),
+		};
+	});
+	const managed = manageTools?.(() => tools);
+	const ownerApproval = approve === managed?.approve ? undefined : approve;
+	const options = managed ?? {
 		handlers: () => handlers,
 		verifyResult,
 		read,
+	};
+	const harness = createHarness({
+		store,
+		model,
+		engine,
+		verifyResult: options.verifyResult,
+	});
+	const dispatcher = createRecoverableDispatcher({
+		store,
+		journal,
+		...options,
 	});
 	return {
+		inventory: options.inventory,
 		modelName: connected ? modelName : undefined,
 		listModels,
 		expectedEffects: (input) =>

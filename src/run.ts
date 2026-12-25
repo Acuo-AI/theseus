@@ -38,6 +38,7 @@ export function observe(evidence: Evidence, format?: Format) {
 		approvalLabel(
 			tools?.find((tool) => tool.name === call.name),
 			call,
+			evidence.inspect,
 		);
 	let sawCandidate = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;

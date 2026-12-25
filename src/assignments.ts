@@ -355,7 +355,7 @@ export function createAssignment(options: AssignmentOptions) {
 			}
 			return (await current(state.runId))?.revision === state.revision;
 		}
-		if (saved?.proposal && !(await validProposal(saved))) return false;
+		if (saved && !(await validProposal(saved))) return false;
 		if (event.kind === "candidate" || event.kind === "saved")
 			return state.status === "answered" && state.candidate === event.text;
 		return true;
@@ -787,16 +787,40 @@ export function createAssignment(options: AssignmentOptions) {
 	}
 
 	async function validProposal(saved: AssignmentState) {
-		if (!saved.proposal) return true;
+		const state = saved.current;
+		const journal =
+			saved.previous.length &&
+			state.pending.length &&
+			state.status !== "cancelled" &&
+			recovery?.journal;
+		if (!saved.proposal && !journal) return true;
+		const signal = new AbortController().signal;
 		try {
-			const evidence = proposalEvidence(saved);
-			const checked = await review(
-				saved,
-				evidence,
-				new AbortController().signal,
-			);
-			if (checked.request || !isDeepStrictEqual(checked.evidence, evidence))
-				return false;
+			if (journal) {
+				const batch = await journal.load(state.runId, state.results.length);
+				const stored = new Set(
+					batch?.entries
+						.filter(
+							(entry) =>
+								entry.kind === "stored" ||
+								(entry.kind === "confirmed" && entry.result !== undefined),
+						)
+						.map((entry) => entry.call.id),
+				);
+				if (stored.size) {
+					const verified = await inspection(saved, signal, "journal").reconcile(
+						state,
+						stored,
+					);
+					if (verified.results.length !== stored.size) return false;
+				}
+			}
+			if (saved.proposal) {
+				const evidence = proposalEvidence(saved);
+				const checked = await review(saved, evidence, signal);
+				if (checked.request || !isDeepStrictEqual(checked.evidence, evidence))
+					return false;
+			}
 		} catch (error) {
 			if (
 				(await current(saved.current.runId))?.revision !==
@@ -924,8 +948,9 @@ export function createAssignment(options: AssignmentOptions) {
 		}
 		let action: Command;
 		if (
-			original?.proposal &&
+			original &&
 			((command.kind === "resume" &&
+				original.current.pending.length &&
 				original.unresolved?.runId === original.current.runId) ||
 				((command.kind === "resume" ||
 					(command.kind === "suspend" &&
@@ -1173,7 +1198,6 @@ export function createAssignment(options: AssignmentOptions) {
 				modelRevision = event.revision;
 				if (saved.current.status === "waiting") await replaceUnused(saved);
 				if (
-					saved.proposal &&
 					saved.current.status !== "suspended" &&
 					!(await validProposal(saved))
 				) {
