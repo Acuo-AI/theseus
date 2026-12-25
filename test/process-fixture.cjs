@@ -51,11 +51,11 @@ if (mode === "echo") {
 	console.log("success");
 	console.error("failed check");
 	process.exitCode = 7;
-} else if (mode === "tree" || mode === "handoff") {
+} else if (mode === "tree" || mode === "handoff" || mode === "direct") {
 	const handoff = mode === "handoff";
 	const child = spawn(
 		process.execPath,
-		[__filename, handoff ? "launcher" : "leaf", mode],
+		[__filename, handoff ? "launcher" : "leaf", mode, String(process.pid)],
 		{
 			detached: !handoff,
 			windowsHide: true,
@@ -63,7 +63,8 @@ if (mode === "echo") {
 		},
 	);
 	writeFileSync("root", String(process.pid));
-	if (handoff) {
+	if (mode === "direct") child.unref();
+	else if (handoff) {
 		child.once("exit", () => writeFileSync("launcher exited", ""));
 		setInterval(() => {
 			if (existsSync("done")) process.exit(0);
@@ -83,6 +84,14 @@ if (mode === "echo") {
 	process.on("SIGTERM", () => {});
 	const ready = setInterval(() => {
 		if (args[0] === "handoff" && !existsSync("launcher exited")) return;
+		if (args[0] === "direct") {
+			try {
+				process.kill(Number(args[1]), 0);
+				return;
+			} catch (error) {
+				if (error.code !== "ESRCH") throw error;
+			}
+		}
 		clearInterval(ready);
 		console.log("child ready");
 	}, 10);

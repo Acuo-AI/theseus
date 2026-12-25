@@ -16,6 +16,7 @@ const allowed = [
 	"after",
 	"tree",
 	"handoff",
+	"direct",
 	"lost",
 	"delayed",
 	"missing",
@@ -60,7 +61,11 @@ export function createHost({
 				if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8"));
 				return;
 			}
-			if (!["after", "lost", "tree", "handoff", "partial"].includes(mode))
+			if (
+				!["after", "lost", "tree", "handoff", "direct", "partial"].includes(
+					mode,
+				)
+			)
 				return;
 			const record = resolve(cwd, `${mode}.change`);
 			if (existsSync(record) && readFileSync(record, "utf8") === "one\n")

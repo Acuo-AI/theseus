@@ -383,20 +383,28 @@ async function conversation() {
 }
 
 async function stopTree(mode) {
+	function processID(name) {
+		const pid = Number(readFileSync(join(cwd, name), "utf8"));
+		assert.ok(Number.isSafeInteger(pid) && pid > 1);
+		return pid;
+	}
 	const terminal = interactive(options, ...hosted);
 	await terminal.see(idle);
 	await terminal.see('Output "child ready', `${mode}\r`);
+	if (mode === "direct") {
+		assert.throws(() => process.kill(processID("root"), 0), { code: "ESRCH" });
+		assert.ok(process.kill(processID("leaf"), 0));
+	}
 	await terminal.see("Stopped.", "\x03");
+	assert.equal(existsSync(join(cwd, "done")), false);
 	await terminal.see("One change was confirmed.");
 	await terminal.see(idle);
 	assert.equal(preview(true).turn.changes.length, 1);
 	assert.equal(readFileSync(join(cwd, `${mode}.change`), "utf8"), "one\n");
-	assert.equal(existsSync(join(cwd, "done")), false);
 	for (const name of mode === "handoff"
 		? ["root", "launcher", "leaf"]
 		: ["root", "leaf"]) {
-		const pid = Number(readFileSync(join(cwd, name), "utf8"));
-		assert.ok(Number.isSafeInteger(pid) && pid > 0);
+		const pid = processID(name);
 		for (let i = 0; i < 100; i++) {
 			try {
 				process.kill(pid, 0);
@@ -451,7 +459,10 @@ try {
 	try {
 		await once(sibling.stdout, "data");
 		await stopTree("tree");
-		if (process.platform !== "win32") await stopTree("handoff");
+		if (process.platform !== "win32") {
+			await stopTree("handoff");
+			await stopTree("direct");
+		}
 	} finally {
 		sibling.stdin.end();
 		assert.deepEqual(await finished, [0, null]);

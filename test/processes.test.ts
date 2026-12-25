@@ -90,13 +90,15 @@ function fixture(t: TestContext) {
 			fs.appendFileSync("change", "one\n");
 		} else if (task === "tree") {
 			const handoff = args[0] === "handoff";
-			const child = spawn(process.execPath, [__filename, handoff ? "launcher" : "leaf"], {
-				detached: args[0] === "detached",
+			const direct = args[0] === "direct";
+			const child = spawn(process.execPath, [__filename, handoff ? "launcher" : "leaf", args[0], String(process.pid)], {
+				detached: direct || args[0] === "detached",
 				windowsHide: true,
 				stdio: ["ignore", "inherit", "inherit"]
 			});
 			fs.writeFileSync("root", String(process.pid));
-			if (handoff) {
+			if (direct) child.unref();
+			else if (handoff) {
 				child.once("exit", () => fs.writeFileSync("released", ""));
 				setInterval(() => {
 					if (fs.existsSync("finished")) process.exit(0);
@@ -121,9 +123,17 @@ function fixture(t: TestContext) {
 				fs.appendFileSync("change", "two\n");
 				process.exit(7);
 			}, 2000);
-			if (args[0] === "handoff") {
+			if (args[0] === "handoff" || args[0] === "direct") {
 				const gate = setInterval(() => {
-					if (!fs.existsSync("released")) return;
+					if (args[0] === "handoff" && !fs.existsSync("released")) return;
+					if (args[0] === "direct") {
+						try {
+							process.kill(Number(args[1]), 0);
+							return;
+						} catch (error) {
+							if (error.code !== "ESRCH") throw error;
+						}
+					}
 					clearInterval(gate);
 					console.log("written");
 				}, 10);
@@ -621,7 +631,7 @@ test("a competing worker cannot repeat a running command even if the child ignor
 
 async function stopTree(
 	t: TestContext,
-	group: "shared" | "detached" | "handoff",
+	group: "shared" | "detached" | "handoff" | "direct",
 ) {
 	const f = fixture(t);
 	const sibling = spawn(
@@ -654,6 +664,8 @@ async function stopTree(
 	assert.equal(f.open().tool.record(request)?.stopped, true);
 	assert.equal(existsSync(join(f.cwd, "finished")), false);
 	assert.equal(readFileSync(f.changed, "utf8"), "one\n");
+	if (group === "direct")
+		assert.equal(f.open().tool.record(request)?.exitCode, 0);
 	const handoff = group === "handoff";
 	for (const name of handoff
 		? ["root", "launcher", "leaf"]
@@ -685,6 +697,9 @@ test("Stop reaches a waiting descendant and preserves its change while a sibling
 test("Stop reaches a helper in its own process group and leaves its sibling alone", (t) =>
 	stopTree(t, "detached"));
 
-if (process.platform !== "win32")
+if (process.platform !== "win32") {
 	test("Stop reaches a separate POSIX process group after its launcher exits", (t) =>
 		stopTree(t, "handoff"));
+	test("Stop reaches a detached output writer after the approved command exits", (t) =>
+		stopTree(t, "direct"));
+}

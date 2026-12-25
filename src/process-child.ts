@@ -19,36 +19,64 @@ type ProcessTree = Map<
 	{ parent: number; group: number; started: string }
 >;
 
-function linuxOutputs(pid: number) {
-	const sockets: string[] = [];
-	for (const fd of [1, 2]) {
-		try {
-			const file = statSync(`/proc/${pid}/fd/${fd}`, { bigint: true });
-			if (file.isSocket()) sockets.push(`${file.dev}:${file.ino}`);
-		} catch {}
-	}
-	return sockets;
+function linuxSocket(pid: number, fd: number) {
+	try {
+		const socket = statSync(`/proc/${pid}/fd/${fd}`, { bigint: true });
+		if (socket.isSocket()) return `${socket.dev}:${socket.ino}`;
+	} catch {}
 }
 
-async function macWriters(root: number) {
+type OutputEnd = { fd: number; open(): boolean };
+
+function parentEnds(child: ChildProcess) {
+	const ends: OutputEnd[] = [];
+	for (const stream of [child.stdout, child.stderr]) {
+		if (!stream) continue;
+		const socket = stream as typeof stream & { _handle?: { fd: number } };
+		const handle = socket._handle;
+		if (!handle || !Number.isInteger(handle.fd) || handle.fd < 0) continue;
+		const fd = handle.fd;
+		ends.push({
+			fd,
+			open: () =>
+				!stream.destroyed &&
+				!stream.readableEnded &&
+				socket._handle === handle &&
+				handle.fd === fd,
+		});
+	}
+	return ends;
+}
+
+async function macWriters(ends: OutputEnd[]) {
+	const writers = new Set<number>();
+	const active = ends.filter((end) => end.open());
+	if (!active.length) return writers;
 	const sockets = (...fields: string[]) =>
 		promisify(execFile)("/usr/sbin/lsof", ["-nP", "-a", "-U", ...fields], {
 			encoding: "utf8",
 			env: { LC_ALL: "C" },
 		});
-	const [controller, command, descriptors] = await Promise.all([
-		sockets("-p", String(process.pid), "-Fpd"),
-		sockets("-p", String(root), "-d", "1,2", "-Fpdn"),
+	const [controller, descriptors] = await Promise.all([
+		sockets(
+			"-p",
+			String(process.pid),
+			"-d",
+			active.map(({ fd }) => fd).join(","),
+			"-Fpfn",
+		),
 		sockets("-d", "1,2", "-Fpd"),
 	]);
-	const local = new Set(controller.stdout.split("\n"));
 	const owned = new Set<string>();
-	for (const [, device, peer] of command.stdout.matchAll(
-		/^(d0x[\da-f]+)\nn->(0x[\da-f]+)$/gim,
+	for (const [, fd, peer] of controller.stdout.matchAll(
+		/^f(\d+)\nn->(0x[\da-f]+)$/gim,
 	)) {
-		if (local.has(`d${peer}`) && !/^d0x0+$/i.test(device)) owned.add(device);
+		if (
+			!/^0x0+$/i.test(peer) &&
+			active.some((end) => end.fd === Number(fd) && end.open())
+		)
+			owned.add(`d${peer}`);
 	}
-	const writers = new Set<number>();
 	let pid = 0;
 	for (const line of descriptors.stdout.split("\n")) {
 		if (line.startsWith("p")) pid = Number(line.slice(1));
@@ -59,20 +87,36 @@ async function macWriters(root: number) {
 
 type OutputWriters = (rows: ProcessTree) => Set<number> | Promise<Set<number>>;
 
-function outputWriters(root?: number): OutputWriters | undefined {
-	if (!root) return;
-	if (process.platform === "darwin") return () => macWriters(root);
+function outputWriters(child: ChildProcess): OutputWriters | undefined {
+	if (!child.pid) return;
+	if (process.platform === "darwin") {
+		const ends = parentEnds(child);
+		return () => macWriters(ends);
+	}
 	if (process.platform === "linux") {
-		const owned = linuxOutputs(root);
-		if (owned.length)
-			return (rows: ProcessTree) => {
-				const writers = new Set<number>();
-				for (const pid of rows.keys()) {
-					if (linuxOutputs(pid).some((socket) => owned.includes(socket)))
-						writers.add(pid);
+		const root = child.pid;
+		const outputs = [child.stdout, child.stderr].map((stream, index) => ({
+			stream,
+			peer: linuxSocket(root, index + 1),
+		}));
+		return (rows) => {
+			const writers = new Set<number>();
+			const owned = new Set(
+				outputs.flatMap(({ stream, peer }) =>
+					peer && stream && !stream.destroyed && !stream.readableEnded
+						? [peer]
+						: [],
+				),
+			);
+			if (!owned.size) return writers;
+			for (const pid of rows.keys()) {
+				for (const fd of [1, 2]) {
+					const socket = linuxSocket(pid, fd);
+					if (socket && owned.has(socket)) writers.add(pid);
 				}
-				return writers;
-			};
+			}
+			return writers;
+		};
 	}
 }
 
@@ -119,11 +163,11 @@ async function signalTree(
 		const children = new Map<number, number[]>();
 		const pending: number[] = [];
 		for (const [pid, row] of rows) {
-			const ownedGroup = row.group === root && (running || !rows.has(root));
+			const prior = previous?.get(pid);
 			if (
-				ownedGroup ||
-				previous?.get(pid)?.started === row.started ||
-				(running && writers?.has(pid))
+				(running && row.group === root) ||
+				(prior?.started === row.started && prior.group === row.group) ||
+				writers?.has(pid)
 			)
 				pending.push(pid);
 			const siblings = children.get(row.parent) ?? [];
@@ -139,7 +183,7 @@ async function signalTree(
 		for (const [pid, { group }] of tree)
 			targets.add(group === root || tree.has(group) ? -group : pid);
 	}
-	if (!rows || running) targets.add(-root);
+	if (running) targets.add(-root);
 	for (const target of targets) {
 		try {
 			process.kill(target, signal);
@@ -173,7 +217,7 @@ async function stopTree(child: ChildProcess, outputs?: OutputWriters) {
 	}
 	const tree = await signalTree(child, pid, "SIGTERM", { outputs });
 	await delay(250);
-	await signalTree(child, pid, "SIGKILL", { previous: tree });
+	await signalTree(child, pid, "SIGKILL", { previous: tree, outputs });
 }
 
 export function emptyObservation(): Observation {
@@ -213,7 +257,7 @@ export async function runChild(
 	} catch {
 		return observation;
 	}
-	const outputs = outputWriters(child.pid);
+	const outputs = outputWriters(child);
 	let stopping: Promise<void> | undefined;
 	let stopError: unknown;
 	function stop() {
