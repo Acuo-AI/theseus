@@ -80,12 +80,20 @@ const changedBus = bus.replace("08:45", "09:20");
 const firstPath = "checklist.txt";
 const both = "I updated both attached files.";
 const labeled = "checklist.txt: I changed 08:45 to 09:20.";
+const checked = "✅ I updated checklist.txt.";
+const markedTime = "✓ Updated checklist.txt: 08:45 → 09:20.";
 const named = "I updated both attached files: checklist.txt and other.txt.";
 const batches = [
 	{ second: "second.txt", conflict: true },
 	{ second: "second.txt" },
 	{ second: firstPath },
 	{ second: firstPath, attach: true, reply: labeled, unsupported: true },
+	{ second: firstPath, attach: true, reply: markedTime, unsupported: true },
+	{
+		second: firstPath,
+		attach: true,
+		reply: markedTime.replace("09:20", "10:00"),
+	},
 	{ second: firstPath, attach: true, reply: labeled.replace("09:20", "10:00") },
 	{
 		second: "other.txt",
@@ -149,6 +157,10 @@ const batches = [
 ];
 const finalTime = updated.replace("09:20", "10:00");
 const reportedEdits = [
+	[firstPath, checked, true, true],
+	["other.txt", checked, false, true],
+	[firstPath, markedTime, true, true],
+	["other.txt", markedTime, false, true],
 	[firstPath, labeled, true, true],
 	["other.txt", labeled, false, true],
 	[firstPath, "- **checklist.txt**: I changed 08:45 to 09:20.", true, true],
@@ -346,7 +358,11 @@ async function testFiles() {
 				}
 			: { content: next.content };
 		res.writeHead(200, { "content-type": "text/event-stream" });
-		if (unsupported.some(([, reply]) => reply === next.content)) {
+		if (
+			next.content === checked ||
+			next.content === markedTime ||
+			unsupported.some(([, reply]) => reply === next.content)
+		) {
 			for (const content of next.content.slice(0, -1)) {
 				const part = JSON.stringify({
 					choices: [{ index: 0, delta: { content }, finish_reason: null }],
@@ -915,7 +931,41 @@ async function testFiles() {
 			assert.ok(!existsSync(join(project, path)));
 		const weekend = join(project, "Weekend in June.txt");
 		writeFileSync(weekend, original);
-		const checklist = join(project, "checklist.txt");
+		const checklist = join(project, firstPath);
+		writeFileSync(checklist, original);
+		for (const reply of [
+			"The attached file says your train is set to leave at 08:45.",
+			"The train time is written as 08:45 in checklist.txt.",
+			"The attached file says your train leaves at 08:45.",
+		]) {
+			const start = requests.length;
+			answer(reply);
+			assert.deepEqual(await headless(["--attach", firstPath, question]), {
+				type: "result",
+				outcome: "answered",
+				effects: 0,
+				answer: reply,
+			});
+			assert.equal(preview().turn.answer, reply);
+			assert.deepEqual(preview().turn.changes, []);
+			const chat = launch();
+			await chat.see(idle);
+			await chat.see(`Attached ${firstPath}`, `/attach "${firstPath}"\r`);
+			answer(reply);
+			await chat.see(reply, `${question}\r`);
+			await chat.see(idle);
+			assert.doesNotMatch(await chat.leave(), /unconfirmed/i);
+			assert.equal(preview().turn.answer, reply);
+			assert.deepEqual(preview().turn.changes, []);
+			assert.equal(requests.length, start + 2);
+			for (const { messages } of requests.slice(start)) {
+				assert.deepEqual(JSON.parse(messages.at(-2).content), {
+					attachments: [{ name: firstPath, content: original }],
+				});
+				assert.equal(messages.at(-1).content, question);
+			}
+			assert.deepEqual(readFileSync(checklist), Buffer.from(original));
+		}
 		for (const [path, reply, supported, attach] of reportedEdits) {
 			writeFileSync(join(project, path), original);
 			request("edit_file", { ...attempt, path });
@@ -957,6 +1007,8 @@ async function testFiles() {
 		writeFileSync(plan, original);
 		for (const [paths, reply] of [
 			[[firstPath], labeled],
+			[[firstPath], checked],
+			[[firstPath], markedTime],
 			[[firstPath, filename], both],
 		]) {
 			const args = [...paths.flatMap((path) => ["--attach", path]), edit];

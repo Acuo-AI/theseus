@@ -34,9 +34,12 @@ const states = ["complete", "done"];
 const markers = [...verbs, ...states];
 const completion = new RegExp(`\\b(?:${markers.join("|")})\\b`, "i");
 const action = `(${verbs.join("|")})`;
+const markersBeforeAction =
+	/(?:[-*+⁃•‣‧·›]\s+|\d+[.)]\s+|\[[ xX\p{So}\p{Variation_Selector}]+\]\s*|[\p{So}\p{Extended_Pictographic}\u2190-\u21ff][\p{Emoji_Modifier}\p{Variation_Selector}]*\u200d?\s*)+/u;
+const listItem = new RegExp(`^\\s*${markersBeforeAction.source}`, "u");
 const separator = new RegExp(
-	`(?:[,;:]\\s+|\\s+and\\s+)(?=(?:(?:I|we)(?:['’]ve| have)?|${verbs.join("|")})\\s)`,
-	"i",
+	`(?:[,;:]\\s+|\\s+and\\s+)(?=(?:${markersBeforeAction.source})?(?:(?:I|we)(?:['’]ve| have)?|${verbs.join("|")})\\s)`,
+	"iu",
 );
 const modifiers = "(?:(?:just|now|already|successfully|both|all)\\s+)*";
 const active = new RegExp(
@@ -261,6 +264,7 @@ function replacement(
 			: null);
 	const value =
 		pair?.[2] ??
+		(verb === "written" ? /\bas\s+(.+)$/i.exec(text)?.[1] : undefined) ??
 		/(?:^|\s)(?:to|with|now|so|reads|shows|says|is)\s+(?:(?:read|say)\s+)?(.+)$/i.exec(
 			text,
 		)?.[1];
@@ -387,8 +391,29 @@ function matchesReplacement(
 	);
 }
 
-function reportedOperation(clause: string, continuing: boolean) {
-	const statement = clause.trim().replace(/^[-*]\s+/, "");
+function describesContents(
+	statement: string,
+	subject: string,
+	continuing: boolean,
+) {
+	if (
+		/(?:\b(?:files?|documents?|attachments?|checklists?|schedules?)|\.\p{L}[\p{L}\p{N}_-]*["'”’\x60]?)\s+(?:says?|states?|reads?|lists?|shows?|indicates?|mentions?|specif(?:y|ies)|reports?)\s+/iu.test(
+			subject,
+		)
+	)
+		return true;
+	if (
+		continuing ||
+		/\b(?:now|just|successfully|as requested|for you)\b/i.test(statement) ||
+		transition.test(statement)
+	)
+		return false;
+	return /^\s+(?:is|are)\s+(?:set\s+(?:to|for)|written\s+(?:as|in|on|with))\b/i.test(
+		statement.slice(subject.length),
+	);
+}
+
+function reportedOperation(statement: string, continuing: boolean) {
 	if (
 		!statement ||
 		statement.endsWith("?") ||
@@ -413,6 +438,7 @@ function reportedOperation(clause: string, continuing: boolean) {
 			return;
 		return { verb: "edited", object: result };
 	}
+	if (second && describesContents(statement, second[1], continuing)) return;
 	const edits = editReport.exec(object)?.[1];
 	if (
 		!first &&
@@ -449,7 +475,6 @@ function collectionSize(label: string) {
 	return "all";
 }
 
-const listItem = /^\s*(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/;
 const heading = /^\s*#{1,6}\s+/;
 const labelBreak = new RegExp(
 	`^(.+?)(?::(?=\\s|$)|\\s+-\\s+|,(?=\\s+(?:I|we|the|${verbs.join("|")})\\b))\\s*(.*)$`,
@@ -525,7 +550,11 @@ function fileLabels(text: string, known: KnownPath) {
 }
 
 function labeledLine(sentence: string, known: KnownPath, member: boolean) {
-	const line = sentence.replace(listItem, "").replace(heading, "").trim();
+	const line = sentence
+		.replace(heading, "")
+		.replace(listItem, "")
+		.replace(heading, "")
+		.trim();
 	const prefix = labelBreak.exec(line.replace(fileHeading, ""));
 	if (prefix) {
 		const labels = fileLabels(prefix[1], known);
@@ -571,6 +600,7 @@ function claims(text: string, known: KnownPath) {
 		.replace(quotedText, (quote) => quote.replaceAll(" ", "\0"))
 		.replaceAll("**", "")
 		.replace(/(?<!\w)__(.+?)__(?!\w)/g, "$1")
+		.replace(/(?<!\w)([*_])(?=\S)(.+?)(?<!\s)\1(?!\w)/g, "$2")
 		.replace(/^\s*(\d+)\.\s+/gm, "$1) ")
 		.split(/\n|(?<=[.!?])\s+/);
 	const claimed: Claim[] = [];
@@ -590,7 +620,8 @@ function claims(text: string, known: KnownPath) {
 			continue;
 		}
 		let related = false;
-		for (const clause of body.split(separator)) {
+		for (const raw of body.split(separator)) {
+			const clause = raw.trim().replace(listItem, "");
 			const action =
 				(labels || clause.endsWith(":")) && bareAction.exec(clause);
 			if (action && !labels) {

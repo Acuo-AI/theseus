@@ -938,6 +938,102 @@ test("a claim about an extensionless file needs a matching receipt", async (t) =
 	);
 });
 
+test("status symbols and Markdown preserve the target, operation and final time", async (t) => {
+	const f = fixture(t);
+	const path = "checklist.txt";
+	writeFileSync(join(f.project, path), checklist);
+	const host = f.open();
+	const review = fileReview(f.project, fileActivity(f.scope));
+	const other = await host.call(f.request("edit_file", change));
+	const edit = await host.call(f.request("edit_file", { ...change, path }));
+	const later = await host.call(
+		f.request("edit_file", { path, oldText: "09:00", newText: "10:00" }),
+	);
+	assert.ok(other && edit && later);
+	for (const marker of [
+		"✅ ",
+		"✓ ",
+		"✔️ ",
+		"☑️ ",
+		"✏️ ",
+		"📝 ",
+		"👩🏽‍💻 ",
+		"→ ",
+		"◼ ",
+		"- ✅ ",
+		"1. ✓ ",
+		"[x] ",
+		"- [x] ✔️ ",
+		"✅",
+		"✅ **",
+		"*",
+		"_",
+	]) {
+		const end = marker.endsWith("**")
+			? "**"
+			: marker === "*" || marker === "_"
+				? marker
+				: "";
+		for (const action of [
+			"I updated checklist.txt.",
+			"Updated checklist.txt: 08:45 → 09:00.",
+			"checklist.txt: I changed 08:45 to 09:00.",
+		]) {
+			const answer = `${marker}${action}${end}`;
+			assert.equal(review.supported(answer, []), false, answer);
+			assert.equal(review.supported(answer, [other]), false, answer);
+			assert.ok(review.supported(answer, [edit]), answer);
+			if (action.includes("09:00")) {
+				assert.equal(
+					review.supported(answer, [edit, later, other]),
+					false,
+					answer,
+				);
+				assert.ok(
+					review.supported(answer.replace("09:00", "10:00"), [
+						edit,
+						later,
+						other,
+					]),
+					answer,
+				);
+			}
+		}
+	}
+	for (const answer of [
+		"checklist.txt: ✅ I changed 08:45 to 09:00.",
+		"Done, ✓ Updated checklist.txt: 08:45 → 09:00.",
+		"✅ The time in checklist.txt has been set to 09:00.",
+		"I set the time in checklist.txt to 09:00.",
+		"The time in checklist.txt is now set to 09:00.",
+		"The time was set to 09:00 in checklist.txt.",
+		"The lists in checklist.txt were changed from 08:45 to 09:00.",
+		"The time has been written as 09:00 in checklist.txt.",
+	]) {
+		assert.equal(review.supported(answer, []), false, answer);
+		assert.ok(review.supported(answer, [edit]), answer);
+		assert.equal(
+			review.supported(answer.replace("09:00", "10:00"), [edit]),
+			false,
+			answer,
+		);
+	}
+	for (const answer of [
+		"checklist.txt: ✅ Updated.",
+		"The reports in checklist.txt have been updated.",
+	]) {
+		assert.equal(review.supported(answer, []), false, answer);
+		assert.ok(review.supported(answer, [edit]), answer);
+	}
+	assert.equal(review.supported("✅ I created checklist.txt.", [edit]), false);
+	assert.equal(
+		review.supported("✓ Updated checklist.txt. ✅ I updated missing.txt.", [
+			edit,
+		]),
+		false,
+	);
+});
+
 test("instructions, questions, quotations, read-only observations and ordinary replies stay intact", () => {
 	const review = fileReview();
 	for (const sentence of [
@@ -948,6 +1044,17 @@ test("instructions, questions, quotations, read-only observations and ordinary r
 		"Did I say I created update.txt?",
 		"Was update.txt created?",
 		"update.txt contains the departure time.",
+		"The attached file says your train is set to leave at 08:45.",
+		"The train time is written as 08:45 in checklist.txt.",
+		"The time in the attached file is set to 08:45.",
+		"The times are written in checklist.txt.",
+		"checklist.txt: Your train is set to depart at 08:45.",
+		"According to checklist.txt, the departure is set for 08:45.",
+		"The attached file states the departure was changed to 08:45.",
+		"✅ The attached file says your train leaves at 08:45.",
+		"✓ The train time is written as 08:45 in checklist.txt.",
+		"✅ Did you update checklist.txt?",
+		"✓ I can update checklist.txt once you approve.",
 		"update.txt was created in 2020.",
 		"The file was created with a 08:45 departure.",
 		"checklist.txt was created with an 08:45 departure.",
