@@ -168,6 +168,7 @@ test("a failure, a new attempt, a summary and a correction preserve usage withou
 			inputTokens: 5,
 			cachedTokens: 2,
 			cacheWriteTokens: 3,
+			uncachedTokens: 0,
 			outputTokens: 3,
 			reasoningTokens: 1,
 			cost: 0.2,
@@ -202,6 +203,7 @@ test("a failure, a new attempt, a summary and a correction preserve usage withou
 	assert.match(total, /Cost 0\.7 .*partial/i);
 	assert.match(total, /4 cached.*partial/i);
 	assert.match(total, /6 written to cache.*partial/i);
+	assert.match(total, /0 uncached.*partial/i);
 	assert.match(total, /2 reasoning.*partial/i);
 });
 
@@ -223,6 +225,7 @@ test("missing reports, missing prices, invalid values and historical gaps never 
 	const empty = run.finish("answered");
 	assert.match(describeUsage([empty]), /Tokens unknown/);
 	assert.match(describeUsage([empty]), /Cost unknown/);
+	assert.doesNotMatch(describeUsage([empty]), /uncached/);
 	const previous = await replay();
 	const partial = describeUsage([previous, empty]);
 	assert.match(partial, /24 tokens .*partial/i);

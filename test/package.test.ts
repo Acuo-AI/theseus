@@ -169,6 +169,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/output.js",
 		".build/permissions.d.ts",
 		".build/permissions.js",
+		".build/preferences.d.ts",
+		".build/preferences.js",
 		".build/process-child.d.ts",
 		".build/process-child.js",
 		".build/process-command.d.ts",
@@ -269,6 +271,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	for (const history of [
 		"stable-history.mjs",
 		"retained-evidence.mjs",
+		"preference-context.mjs",
 		"checklist.mjs",
 		"checklist-order.mjs",
 	]) {

@@ -5,6 +5,7 @@ import { fitHistory, structure, tokens } from "./budget.ts";
 import { modelMessages } from "./engine.ts";
 import { exchanges, visibleMessages } from "./engine-history.ts";
 import { retainHistory } from "./file-evidence.ts";
+import { pendingProjection, projectMessages } from "./preferences.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -361,6 +362,7 @@ export type Usage = {
 	totalTokens?: number;
 	cachedTokens?: number;
 	cacheWriteTokens?: number;
+	uncachedTokens?: number;
 	reasoningTokens?: number;
 	cost?: number;
 };
@@ -368,6 +370,7 @@ export type ProviderOptions = {
 	env?: NodeJS.ProcessEnv;
 	guard?: ReturnType<typeof protect>;
 	history?: ModelMessage[];
+	userContext?(): Pick<ModelContext, "preferences">;
 	requestHistory?(
 		tools: Turn["tools"],
 		signal: AbortSignal,
@@ -418,7 +421,21 @@ function reported(
 	if (counts.length) return { purpose, ...Object.fromEntries(counts) };
 }
 
-type Material = Pick<Turn, "input" | "instructions" | "tools" | "results">;
+function withUncached(stats: Usage) {
+	const { inputTokens, cachedTokens, cacheWriteTokens } = stats;
+	if (
+		inputTokens === undefined ||
+		cachedTokens === undefined ||
+		cacheWriteTokens === undefined
+	)
+		return stats;
+	const uncachedTokens = inputTokens - cachedTokens - cacheWriteTokens;
+	return uncachedTokens < 0 ? stats : { ...stats, uncachedTokens };
+}
+
+type Material = Pick<Turn, "input" | "instructions" | "tools" | "results"> & {
+	runId?: string;
+};
 
 function messagesFor(turn: Material, context?: ModelContext) {
 	if (context) return context.messages;
@@ -451,6 +468,7 @@ function prepare(
 	context: ModelContext | undefined,
 	history: ModelMessage[],
 	attachment?: string,
+	preferences?: ModelContext["preferences"],
 ) {
 	const compact = context?.purpose === "compaction";
 	const messages = modelMessages(turn, {
@@ -460,6 +478,7 @@ function prepare(
 			attachment === undefined
 				? history
 				: [...history, { role: "user", content: attachment }],
+		preferences,
 		temporary: context?.temporary,
 	});
 	const names = new Map<string, string>();
@@ -742,6 +761,7 @@ export function prepareProvider(
 		env = process.env,
 		guard = protect([selected], env),
 		history = [],
+		userContext,
 		requestHistory,
 		compactHistory,
 		context: attachment,
@@ -759,8 +779,6 @@ export function prepareProvider(
 		context?: ModelContext,
 	) {
 		signal.throwIfAborted();
-		const prepareWith = (messages: ModelMessage[]) =>
-			prepare(current, turn, context, messages, attachment);
 		const read = async (fallback: ModelMessage[]) => {
 			const current = requestHistory
 				? await requestHistory(turn.tools, signal)
@@ -772,8 +790,29 @@ export function prepareProvider(
 			context?.purpose === "compaction"
 				? []
 				: (context?.history ?? (await read(past)));
+		let preferences = context?.preferences;
+		function refresh() {
+			if (!userContext || context?.purpose === "compaction") return;
+			preferences = userContext().preferences;
+			const project = turn.runId && pendingProjection(turn.runId, preferences);
+			if (project) {
+				turn = { ...turn, input: project(turn.input) };
+				if (context)
+					context = {
+						...context,
+						messages: projectMessages(context.messages, project),
+					};
+			}
+		}
+		if (!preferences) refresh();
+		const prepareWith = (messages: ModelMessage[]) =>
+			prepare(current, turn, context, messages, attachment, preferences);
+		const inspect = (prepared: ReturnType<typeof prepare>) => {
+			guard.inspect([preferences, context?.temporary]);
+			guard.inspect(prepared.body);
+		};
 		let prepared = prepareWith(previous);
-		guard.inspect(prepared.body);
+		inspect(prepared);
 		const measure = () => {
 			const limit = prepareWith([]).remaining;
 			const { messages, batches } = exchanges(previous);
@@ -798,11 +837,16 @@ export function prepareProvider(
 			);
 			signal.throwIfAborted();
 			checked = true;
-			if (next) {
-				past = await read(next);
+			if (
+				next ||
+				(userContext &&
+					!isDeepStrictEqual(userContext().preferences, preferences))
+			) {
+				past = await read(next ?? previous);
+				refresh();
 				retainHistory(context?.history, past);
 				prepared = prepareWith(past);
-				guard.inspect(prepared.body);
+				inspect(prepared);
 			}
 		}
 		if (prepared.remaining < 0) {
@@ -834,6 +878,7 @@ export function prepareProvider(
 			);
 			if (!kept) throw new ConnectionError("context");
 			const refreshed = await read(previous);
+			refresh();
 			const current = exchanges(refreshed);
 			const restored = new Map(
 				messages.map((message, i) => [
@@ -847,7 +892,7 @@ export function prepareProvider(
 			retainHistory(context?.history, fitted);
 			prepared = prepareWith(fitted);
 			if (prepared.remaining < 0) throw new ConnectionError("context");
-			guard.inspect(prepared.body);
+			inspect(prepared);
 			past = fitted;
 		}
 		return prepared;
@@ -870,7 +915,7 @@ export function prepareProvider(
 		const purpose = context?.purpose ?? "conversation";
 		const response = await request(current, key, signal, body, (value) => {
 			const stats = reported(value, purpose);
-			if (stats) onUsage?.(stats);
+			if (stats) onUsage?.(withUncached(stats));
 		});
 		if (!response) throw new ConnectionError("unreachable");
 		const calls = new Map<number, PartialCall>();
@@ -923,7 +968,7 @@ export function prepareProvider(
 				error instanceof SyntaxError ? "invalid" : "interrupted",
 			);
 		} finally {
-			if (stats) onUsage?.(stats);
+			if (stats) onUsage?.(withUncached(stats));
 		}
 		signal.throwIfAborted();
 		if (!finish) throw new ConnectionError("interrupted");

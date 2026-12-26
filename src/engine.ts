@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
 import {
+	pendingProjection,
+	preferenceMessages,
+	projectMessages,
+} from "./preferences.ts";
+import {
 	copyContext,
 	filePresentation,
 	historySource,
@@ -33,7 +38,7 @@ import type {
 } from "./index.js";
 
 type Budget = { contextTokens: number; outputTokens: number };
-type Context = Pick<ModelContext, "history" | "temporary"> & {
+type Context = Pick<ModelContext, "history" | "preferences" | "temporary"> & {
 	instructions?: string;
 };
 export type EngineOptions = Budget & {
@@ -45,9 +50,13 @@ export function modelMessages(
 	{
 		messages,
 		history,
+		preferences,
 		temporary,
 		purpose,
-	}: Pick<ModelContext, "messages" | "history" | "temporary" | "purpose">,
+	}: Pick<
+		ModelContext,
+		"messages" | "history" | "preferences" | "temporary" | "purpose"
+	>,
 ) {
 	const result = structuredClone(messages);
 	const effects = new Set(
@@ -65,10 +74,12 @@ export function modelMessages(
 			message.content = JSON.stringify({ kind: "effect" });
 	}
 	if (purpose === "compaction") return result;
+	const { stable, transient } = preferenceMessages({ preferences, temporary });
 	let start = 0;
 	while (result[start]?.role === "system") start++;
+	result.splice(start, 0, ...stable);
 	if (history?.length) {
-		result.splice(start, 0, ...structuredClone(history));
+		result.splice(start + stable.length, 0, ...structuredClone(history));
 		const used = new Set<string>();
 		const aliases = new Map<string, string>();
 		let next = 1;
@@ -83,7 +94,7 @@ export function modelMessages(
 				message.callId = aliases.get(message.callId) ?? message.callId;
 		}
 	}
-	for (const content of temporary ?? []) result.push({ role: "user", content });
+	result.push(...transient);
 	return result;
 }
 
@@ -96,6 +107,7 @@ function request(
 	tools: Tool[],
 	compact: boolean,
 	context?: Context,
+	project?: (text: string) => string,
 ) {
 	signal.throwIfAborted();
 	const keep = new Set(
@@ -114,6 +126,10 @@ function request(
 		})),
 		results: turn.results.filter((r) => active.has(r.call.id)),
 	});
+	if (project) {
+		projected.input = project(projected.input);
+		messages = projectMessages(messages, project);
+	}
 	return model(projected, signal, {
 		...budget,
 		messages,
@@ -123,6 +139,7 @@ function request(
 				visibleMessages(context.history, turn.tools),
 			),
 		}),
+		...(context?.preferences && { preferences: context.preferences }),
 		...(context?.temporary && { temporary: context.temporary }),
 		purpose: compact ? "compaction" : "conversation",
 		toolChoice: compact ? "none" : "auto",
@@ -279,15 +296,20 @@ export function createEngine({
 					if (files.active.has(id)) files.inputs.add(id);
 			const original = turn;
 			let supplied: Context | undefined;
+			let project: ReturnType<typeof pendingProjection>;
 			let valid = !session.checkHistory;
 			async function refresh() {
 				if (!context) return;
-				supplied = copyContext(
-					await context(structuredClone(original), active),
-				);
+				const source = await context(structuredClone(original), active);
+				supplied = copyContext(source);
 				if (session?.checkHistory)
 					valid = await session.checkHistory(supplied.history);
 				active.throwIfAborted();
+				project = pendingProjection(
+					original.runId,
+					source.preferences,
+					source.history,
+				);
 				turn = {
 					...original,
 					instructions: supplied.instructions ?? original.instructions,
@@ -324,6 +346,8 @@ export function createEngine({
 						plan.messages,
 						plan.tools,
 						true,
+						undefined,
+						project,
 					);
 					summary = await summaryText(replies, active);
 				} catch {
@@ -350,6 +374,7 @@ export function createEngine({
 						turn.tools,
 						false,
 						supplied,
+						project,
 					),
 				active,
 				stop,

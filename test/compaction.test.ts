@@ -29,6 +29,197 @@ const details = "Moss ships June 18. The carrier is Heron.";
 const summary = "The June shipment is with Heron. Check the corrected order.";
 const signal = new AbortController().signal;
 
+test("refreshing preferences preserves other facts and invalidates a pending summary", async (t) => {
+	const { session, answer, reopen } = fixture(t);
+	const instruction = "Use the heading Orders.";
+	const input = `${instruction} Read the Orders record. ${instruction}`;
+	await answer(input, "The Orders record ships in May.");
+	const { set, context } = session.preferences;
+	set("saved", "heading", "Use the heading Sales.");
+	set("conversation", "heading", instruction);
+	set("memory", "heading", "An old heading.");
+	set("memory", "month", "Ma");
+	set("memory", "place", "Delivery in June.");
+	const stale = session.stageContext();
+	set("conversation", "heading", "Use the heading Freight.");
+	assert.equal(
+		stale.commit([{ role: "assistant", content: instruction }]),
+		false,
+	);
+	const reminder = { reminders: [{ memory: "heading" }, { memory: "place" }] };
+	assert.deepEqual(context(reminder), {
+		preferences: {
+			saved: [],
+			conversation: ["Use the heading Freight."],
+			memories: [],
+			reminders: ["Delivery in June."],
+		},
+	});
+	set("memory", "place", null);
+	set("memory", "month", null);
+	const next = reopen();
+	assert.deepEqual(next.preferences.context(reminder), {
+		preferences: {
+			saved: [],
+			conversation: ["Use the heading Freight."],
+			memories: [],
+		},
+	});
+	assert.deepEqual(
+		next.modelHistory().map((m) => m.content.trim()),
+		["Read the Orders record.", "The Orders record ships in May."],
+	);
+	assert.equal(next.history()[0].content, input);
+	next.preferences.set("conversation", "heading", null);
+	assert.deepEqual(next.preferences.context(reminder).preferences?.saved, [
+		"Use the heading Sales.",
+	]);
+	next.preferences.set("saved", "heading", "Use the heading Returns.");
+	assert.deepEqual(next.preferences.context(reminder).preferences?.saved, [
+		"Use the heading Returns.",
+	]);
+});
+
+test("deleting a note during replay keeps the verified read and drops the echoed note", async (t) => {
+	const { session, reopen } = fixture(t);
+	const text = "Use blue labels.";
+	const tools = [{ name: "read", description: "Read the order.", schema: {} }];
+	const call = { name: "read", id: "one", arguments: {} };
+	const harness = createHarness({
+		engine: createEngine(budget),
+		store: session.store,
+		verifyResult: () => true,
+		async *model(turn) {
+			if (turn.results.length) yield { kind: "candidate", text: details };
+			else
+				yield {
+					kind: "calls",
+					text: `Checking the order. ${text}`,
+					calls: [call],
+				};
+		},
+	});
+	const start = await session.start(assignment);
+	let revision = 0;
+	for await (const event of harness.run({
+		...start,
+		version: 1,
+		tools,
+		instructions: "",
+	})) {
+		if (event.kind === "calls") revision = event.revision;
+	}
+	assert.ok(revision);
+	let answered = false;
+	for await (const event of harness.run({
+		kind: "results",
+		version: 1,
+		runId: start.runId,
+		revision,
+		results: [
+			{
+				runId: start.runId,
+				call,
+				outcome: { kind: "value", value: "June 18" },
+			},
+		],
+	})) {
+		answered = event.kind === "candidate";
+	}
+	assert.ok(answered);
+	session.preferences.set("memory", "labels", text);
+	const verifyResult = () => {
+		session.preferences.set("memory", "labels", null);
+		return true;
+	};
+	const history = await session.requestHistory({ tools, verifyResult }, signal);
+	assert.equal(history[1].content.trim(), "Checking the order.");
+	assert.equal(history[2].content, "June 18");
+	assert.deepEqual(
+		await reopen().requestHistory({ tools, verifyResult: () => true }, signal),
+		history,
+	);
+});
+
+test("a pending correction also applies while compacting the active checkpoint", async (t) => {
+	const { session, directory } = fixture(t);
+	const sibling = openSession({ directory });
+	t.after(() => sibling.close());
+	const tools = [
+		{ name: "lookup", description: "Read the order.", schema: {} },
+	];
+	const call = { name: "lookup", id: "one", arguments: {} };
+	const style = "Use commas.";
+	const note = "Print the packing slip.";
+	const next = "Use pipes.";
+	const input = `${style} Check the date. ${"Older context. ".repeat(600)}`;
+	session.preferences.set("conversation", "format", style);
+	session.preferences.set("memory", "slip", note);
+	let summarized = false;
+	const engine = createEngine({
+		...budget,
+		context: () => session.preferences.context({ memories: ["slip"] }),
+	});
+	const harness = createHarness({
+		engine,
+		store: session.store,
+		verifyResult: () => true,
+		async *model(turn, _, context) {
+			assert.ok(context);
+			if (!turn.results.length && context.purpose === "conversation") {
+				yield {
+					kind: "calls",
+					calls: [call],
+					text: `${"Checking. ".repeat(140)}${note}`,
+				};
+				return;
+			}
+			assert.doesNotMatch(JSON.stringify({ turn, context }), /Use commas/);
+			assert.match(turn.input, /Check the date/);
+			if (context.purpose === "compaction") {
+				summarized = true;
+				sibling.preferences.set("memory", "slip", null);
+				yield { kind: "candidate", text: `Checking the date. ${note}` };
+				return;
+			}
+			assert.ok(summarized);
+			assert.deepEqual(context.preferences?.conversation, [next]);
+			assert.doesNotMatch(JSON.stringify({ turn, context }), /packing slip/);
+			assert.ok(context.messages.some((m) => m.content === details));
+			yield { kind: "candidate", text: details };
+		},
+	});
+	const start = await session.start(input);
+	let revision = 0;
+	for await (const event of harness.run({
+		...start,
+		version: 1,
+		tools,
+		instructions: "",
+	}))
+		if (event.kind === "calls") revision = event.revision;
+	assert.ok(revision);
+	session.preferences.set("conversation", "format", next);
+	const runId = start.runId;
+	let answered = false;
+	for await (const event of harness.run({
+		kind: "results",
+		version: 1,
+		runId,
+		revision,
+		results: [{ runId, call, outcome: { kind: "value", value: details } }],
+	}))
+		answered = event.kind === "candidate";
+	assert.ok(answered);
+	assert.equal(session.history()[0].content, input);
+	assert.doesNotMatch(
+		JSON.stringify(
+			await session.requestHistory({ tools, verifyResult: () => true }, signal),
+		),
+		/packing slip|Use commas/,
+	);
+});
+
 test("only verified, matching observations from the same connection return after a restart", async (t) => {
 	const { session, reopen } = fixture(t);
 	const tools = ["first", "second"].map((name) => ({
