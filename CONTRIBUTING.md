@@ -86,6 +86,8 @@ The [reuse checks](test/reused-evidence.mjs) supply the original route through `
 
 Run the route and count together, then repeat with separate calls in one request. Retain just a later notice or omit the transcript. Reuse the count and change the route during platform approval. The independent count should still work. Check the same cases with an older run saved before `fileBatches` and a further lookup based on the platform.
 
+Edit a departure time after counting bookings for it. Check that neither the old count nor its platform reaches correction, fallback or replay. Read the new time and repeat the count. Run both host paths with alternate paths to the same file, automatic compaction, a reused count and a restart during approval. Then edit the departure before counting bookings for a route from another file. Change the route or revoke access and check that replay drops that count too.
+
 Run `mise run test` with the [file tests](test/files.test.ts) and [installed checks](test/file-client.mjs). Use temporary folders and the scripted connection. Compare what the model receives with the selected files, then check the saved conversation and actual bytes. Exercise out-of-project links and a competing save after each read, create and edit. Keep the old passage in the competing version. Fill an empty file, then try the same replacement in a nonempty file. Stop, revoke permission or change the saved request while the write is staged. Verify the original bytes and check for leftover temporary files. Check the receipts after a lost reply, an upgrade and a rollback.
 
 Open a project by its real path and through a directory link. Confirm that the files, permissions and conversations agree. On POSIX include a link followed by `..` in the project path.

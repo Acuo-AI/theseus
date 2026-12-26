@@ -425,7 +425,7 @@ async function grouped(style, shape, change) {
 					verifyResult: reader.verifyResult,
 					model: reader.model(async function* (turn, _, context) {
 						const { results } = turn;
-						assert.equal("fileBatches" in turn, false);
+						assert.equal("fileBatches" in turn || "fileInputs" in turn, false);
 						if (context) {
 							const hide =
 								input === prepare &&
@@ -554,6 +554,7 @@ async function grouped(style, shape, change) {
 		if (["older", "transcript"].includes(style))
 			records(directory, (db) => {
 				delete first.fileBatches;
+				delete first.fileInputs;
 				db.prepare("UPDATE turns SET state=? WHERE run=?").run(
 					JSON.stringify(first),
 					first.runId,

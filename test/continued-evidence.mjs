@@ -281,6 +281,7 @@ function earlierFormat(directory, id) {
 			).run(JSON.stringify(batches), id, row.run);
 			const state = JSON.parse(row.state);
 			delete state.fileBatches;
+			delete state.fileInputs;
 			if (state.fileDependencies) {
 				state.fileDependencies = state.fileDependencies.filter(
 					({ callId }) => callId === "total",

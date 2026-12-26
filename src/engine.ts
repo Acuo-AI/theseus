@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
 import {
 	copyContext,
+	filePresentation,
 	inheritHistory,
 	unavailableFile,
 } from "./file-evidence.ts";
@@ -13,6 +14,7 @@ import {
 	handoff,
 	messages,
 	planSummary,
+	summaryInputs,
 	restore,
 	visibleMessages,
 } from "./engine-history.ts";
@@ -269,6 +271,10 @@ export function createEngine({
 			active.throwIfAborted();
 			const { history, pending } = restore(turn, session.checkpoint);
 			appendResults(history, pending, turn.results);
+			const files = filePresentation(session);
+			if (files && (files.active.size || files.expiry.size))
+				for (const id of summaryInputs(history, files.expiry))
+					if (files.active.has(id)) files.inputs.add(id);
 			const original = turn;
 			let supplied: Context | undefined;
 			let valid = !session.checkHistory;

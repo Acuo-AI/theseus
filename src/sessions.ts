@@ -1050,6 +1050,7 @@ export function openSession(options: SessionOptions = {}) {
 							record.result,
 							record.allowed,
 							record.sources,
+							record.parents,
 						);
 					messages.push(...batch);
 				}

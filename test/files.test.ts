@@ -2621,6 +2621,418 @@ test("a follow-up after an edit keeps the new count and drops the old search arg
 	}
 });
 
+test("a route that remains visible after editing the departure still governs the booking count", async (t) => {
+	for (const selected of [false, true])
+		for (const mode of ["unchanged", "replace", "remove", "revoke"]) {
+			const f = fixture(t);
+			const routeFile = join(f.project, "route.txt");
+			writeFileSync(routeFile, "Express");
+			writeFileSync(join(f.project, "bookings.txt"), "Express\nLocal\nLocal\n");
+			const session = openSession(f.scope);
+			const { store, journal, id } = session;
+			const access = f.open();
+			const dispatcher = createRecoverableDispatcher({
+				...access,
+				store,
+				journal,
+			});
+			const tools = dispatcher.discover();
+			const line = { kind: "range", from: 1 };
+			const first = f.request("read_file", { path: name, select: line }).call;
+			const route = f.request("read_file", {
+				path: "route.txt",
+				select: line,
+			}).call;
+			const edit = f.request("edit_file", {
+				...change,
+				path: selected ? f.file : `./${name}`,
+			}).call;
+			const input = "Change the departure and prepare the count.";
+			const adapters: Adapters = {
+				store,
+				verifyResult: access.verifyResult,
+				engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+				model: fileEvidenceModel(async function* (turn, _, context) {
+					assert.ok(context);
+					session.recordModel(turn.runId, context);
+					const find = (id: string) =>
+						turn.results.find((r) => r.call.id === id);
+					const value = find(route.id)?.outcome;
+					if (!turn.results.length) yield { kind: "calls", calls: [first] };
+					else if (!value) yield { kind: "calls", calls: [route] };
+					else if (!find(edit.id)) yield { kind: "calls", calls: [edit] };
+					else if (!find("count")) {
+						assert.equal(find(first.id), undefined);
+						assert.equal(value.kind, "value");
+						const contains = (value.value as { content: string }).content;
+						const lookup = f.request("read_file", {
+							path: "bookings.txt",
+							select: { kind: "count", contains },
+						}).call;
+						yield {
+							kind: "calls",
+							text: "Count the active route.",
+							calls: [{ ...lookup, id: "count" }],
+						};
+					} else yield { kind: "candidate", text: "Ready." };
+				}, access.verifyResult),
+			};
+			const options = selected
+				? selectTools(adapters, () => ({
+						kind: "reads",
+						reads: tools.filter((tool) => tool.name === "read_file"),
+						current: (_, signal) => signal,
+						answer: () => "Ready.",
+					}))
+				: adapters;
+			const host = {
+				store,
+				journal,
+				dispatcher,
+				harness: createHarness(options),
+				engine: options.engine,
+			};
+			try {
+				const reply = await runHost(host, await session.start(input, host));
+				assert.equal(reply.kind, "candidate");
+				const state = await store.load(reply.runId);
+				assert.deepEqual(
+					state?.fileInputs?.find((batch) => batch.first === "count")?.reads,
+					[route.id],
+				);
+				assert.equal(state?.candidate, "Ready.");
+			} finally {
+				session.close();
+			}
+			if (mode === "replace") writeFileSync(routeFile, "Local");
+			if (mode === "remove") unlinkSync(routeFile);
+			const reopened = openSession({ ...f.scope, id });
+			try {
+				const reader = f.open(undefined, (_, target) =>
+					mode === "revoke" && target === routeFile ? "denied" : "allowed",
+				);
+				const history = await reopened.requestHistory(
+					{ tools, verifyResult: reader.canReplay },
+					signal,
+				);
+				const current = history.find((message) => message.callId === "count");
+				if (mode === "unchanged") {
+					assert.ok(current);
+					assert.equal(JSON.parse(current.content).count, 1);
+				} else
+					assert.doesNotMatch(
+						JSON.stringify(history),
+						/Express|Count the active route|contains/,
+					);
+			} finally {
+				reopened.close();
+			}
+		}
+});
+
+test("an edited input retires computed facts and their later lookups before correction and replay", async (t) => {
+	for (const selected of [false, true])
+		for (const shape of [
+			"fallback",
+			"refresh",
+			"together",
+			"restart",
+			"summary",
+			"prior",
+			"prior count",
+		]) {
+			const f = fixture(t);
+			const together = shape === "together";
+			const refresh =
+				shape === "refresh" || shape === "restart" || shape === "summary";
+			const compact = shape === "summary";
+			const olderCount = shape === "prior count";
+			const prior = shape === "prior" || olderCount;
+			writeFileSync(join(f.project, "bookings.txt"), "08:45\n09:00\n09:00\n");
+			writeFileSync(join(f.project, "platform.txt"), "West\nEast\nEast");
+			writeFileSync(
+				join(f.project, "guide.txt"),
+				"Station guide. ".repeat(6000),
+			);
+			const read = (
+				id: string,
+				path: string,
+				select: ToolCall["arguments"],
+			) => ({ id, name: "read_file", arguments: { path, select } });
+			const line = { kind: "range", from: 1 };
+			const first = read("original", name, line);
+			const count = read("old", "bookings.txt", {
+				kind: "count",
+				contains: "08:45",
+			});
+			const seat = read("platform", "platform.txt", line);
+			const edit = f.request("edit_file", {
+				...change,
+				path: selected ? `./${name}` : f.file,
+			}).call;
+			const fresh = read("fresh", name, line);
+			const updated = read("new", "bookings.txt", {
+				kind: "count",
+				contains: "09:00",
+			});
+			const stages: ToolCall[][] = [
+				...(olderCount
+					? []
+					: together
+						? [[first, count]]
+						: prior
+							? [[count]]
+							: [[first], [count]]),
+				[seat],
+				...(compact
+					? [
+							[read("guide", "guide.txt", { kind: "full" })],
+							[read("notice", "guide.txt", line)],
+						]
+					: []),
+				[edit],
+				[fresh],
+				...(refresh ? [[updated]] : []),
+			];
+			let session = openSession(f.scope);
+			const id = session.id;
+			let index = 0;
+			let resumed = false;
+			let summarized = false;
+			let corrected = false;
+			let older: ToolResult | undefined;
+			function prepare() {
+				const { store, journal } = session;
+				const access = f.open((request) =>
+					request.call.id !== edit.id || shape !== "restart" || resumed
+						? true
+						: undefined,
+				);
+				const dispatcher = createRecoverableDispatcher({
+					...access,
+					store,
+					journal,
+				});
+				const reads = dispatcher
+					.discover()
+					.filter((tool) => tool.name === "read_file");
+				const adapters: Adapters = {
+					store,
+					verifyResult: access.verifyResult,
+					engine: createEngine({
+						contextTokens: compact ? 4096 : 16384,
+						outputTokens: 512,
+						async context({ tools }, signal) {
+							return {
+								history: await session.requestHistory(
+									{ tools, verifyResult: access.canReplay },
+									signal,
+								),
+							};
+						},
+					}),
+					model: fileEvidenceModel(async function* (turn, _, context) {
+						assert.ok(context);
+						if (context.purpose === "compaction") {
+							const hasCount = context.messages.some(
+								(message) => message.callId === "old",
+							);
+							if (hasCount) summarized = true;
+							yield {
+								kind: "candidate",
+								text: hasCount
+									? "Original count was one."
+									: "Check current details.",
+							};
+							return;
+						}
+						session.recordModel(turn.runId, context);
+						if (turn.input === "Check the time.") {
+							if (!turn.results.length) yield { kind: "calls", calls: [first] };
+							else if (olderCount && turn.results.length === 1)
+								yield { kind: "calls", calls: [count] };
+							else yield { kind: "candidate", text: "Ready." };
+							return;
+						}
+						if (prior && !index) {
+							if (selected && !turn.results.length) {
+								yield { kind: "calls", calls: [olderCount ? count : first] };
+								return;
+							}
+							assert.match(
+								JSON.stringify([turn.results, context.history]),
+								/08:45/,
+							);
+						}
+						if (
+							turn.results.some((result) => result.call.id === edit.id) &&
+							!together
+						) {
+							assert.doesNotMatch(
+								JSON.stringify(context.messages),
+								/Original count was one|West|Count the old time/,
+							);
+							assert.ok(
+								!turn.results.some(
+									({ call, outcome }) =>
+										["old", "platform"].includes(call.id) &&
+										outcome.kind === "value",
+								),
+							);
+						}
+						const calls = stages[index++];
+						if (calls)
+							yield {
+								kind: "calls",
+								calls,
+								...(calls.includes(count) && { text: "Count the old time." }),
+							};
+						else yield { kind: "candidate", text: "Checking." };
+					}, access.verifyResult),
+					answers: {
+						subjects: (turn) =>
+							turn.input === "Check the time."
+								? []
+								: [
+										{
+											kind: "fact",
+											label: "Bookings",
+											sources: [
+												{ callId: "old", path: ["count"] },
+												{ callId: "new", path: ["count"] },
+											],
+										},
+									],
+						claims: () => undefined,
+						correct({ turn, evidence }) {
+							corrected = true;
+							if (!together)
+								assert.ok(
+									!turn.results.some((r) =>
+										["old", "platform"].includes(r.call.id),
+									),
+								);
+							assert.deepEqual(evidence, [
+								together || refresh
+									? {
+											kind: "value",
+											label: "Bookings",
+											value: refresh ? "2" : "1",
+										}
+									: { kind: "missing", label: "Bookings" },
+							]);
+							return undefined;
+						},
+					},
+				};
+				const options = selected
+					? selectTools(adapters, () => ({
+							kind: "reads",
+							reads,
+							previous: older ? [{ tool: reads[0], result: older }] : [],
+							current: (_, signal) => signal,
+							answer(results) {
+								if (older || !prior) {
+									if (!together)
+										assert.ok(
+											!results.some((r) =>
+												["old", "platform"].includes(r.call.id),
+											),
+										);
+								}
+								return "Ready.";
+							},
+						}))
+					: adapters;
+				return {
+					store,
+					journal,
+					dispatcher,
+					engine: options.engine,
+					harness: createHarness(options),
+				};
+			}
+			try {
+				let host = prepare();
+				if (prior) {
+					const reply = await runHost(
+						host,
+						await session.start("Check the time.", host),
+					);
+					assert.equal(reply.kind, "candidate");
+					older = (await host.store.load(reply.runId))?.results.at(-1);
+					assert.ok(older);
+					if (selected)
+						assert.equal(
+							session
+								.stageContext()
+								.commit([{ role: "assistant", content: "Checked." }]),
+							true,
+						);
+					session.close();
+					session = openSession({ ...f.scope, id });
+					host = prepare();
+				}
+				let answer = await runHost(
+					host,
+					await session.start("Move the departure and check the count.", host),
+				);
+				if (shape === "restart") {
+					assert.equal(answer.kind, "pending");
+					const { runId, revision } = answer.event;
+					assert.equal(
+						(await runHost(host, { kind: "suspend", runId, revision })).kind,
+						"suspended",
+					);
+					session.close();
+					session = openSession({ ...f.scope, id });
+					resumed = true;
+					host = prepare();
+					answer = await runHost(host, await session.resume(host));
+				}
+				assert.equal(answer.kind, "candidate");
+				assert.equal(corrected, true);
+				if (compact) assert.equal(summarized, true);
+				assert.equal(
+					answer.text,
+					together
+						? "Bookings is 1."
+						: refresh
+							? "Bookings is 2."
+							: "I can’t determine Bookings.",
+				);
+				const state = await host.store.load(answer.runId);
+				assert.equal(state?.candidate, answer.text);
+				assert.ok(
+					state?.results.some(
+						({ call, outcome }) =>
+							call.id === (olderCount ? "platform" : "old") &&
+							outcome.kind === "value",
+					),
+				);
+				assert.match(readFileSync(f.file, "utf8"), /09:00/);
+				session.close();
+				session = openSession({ ...f.scope, id });
+				const history = await session.requestHistory(
+					{
+						tools: host.dispatcher.discover(),
+						verifyResult: f.open().canReplay,
+					},
+					signal,
+				);
+				if (!together)
+					assert.doesNotMatch(
+						JSON.stringify(history),
+						/West|Count the old time/,
+					);
+				if (refresh)
+					assert.ok(history.some((message) => message.callId === "new"));
+			} finally {
+				session.close();
+			}
+		}
+});
+
 test("selected reads retire across a batch, a later approval and a restarted journal", async (t) => {
 	for (const selected of [false, true]) {
 		for (const mode of [

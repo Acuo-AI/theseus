@@ -712,7 +712,7 @@ Use the count only for questions it answers. A text match can occur in a heading
 
 For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. Return those messages directly as `history` from the engine’s `context` callback. Theseus keeps the checks for replayed selections private. Serializing the messages alone loses those checks. Reopen the session to rebuild them after a restart.
 
-Keep `fileBatches` and `fileDependencies` when saving a run. The first records which calls were requested together. The second identifies earlier results used to request more work. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
+Keep `fileBatches`, `fileInputs` and `fileDependencies` when saving a run. They record which calls were requested together, which file results the model saw for each request and which earlier runs supplied evidence. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
 
 This also applies when `selectTools` supplies the route through `previous` after a summary replaced the original exchange. Reusing the count to find a platform still requires the original route and the booking records. A refreshed route needs a fresh count. An observation offered in `previous` only affects later calls once the model sees it.
 
@@ -724,7 +724,9 @@ Keep the recovery journal with older conversations. Theseus can recover the orig
 
 With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
 
-Theseus rechecks selected reads before answer correction and before saving an answer. An edit to the same file retires the earlier selection. The run keeps both records, including after a restart. Read the file again to answer from its new contents.
+Theseus rechecks selected reads before answer correction and before saving an answer. If you change a departure time after counting bookings for that time, read the new time and repeat the count. The run keeps the old records for recovery. The old time, the count and later lookups based on that count no longer supply facts for an answer. If an automatic summary included them, Theseus rebuilds the context from the remaining exchanges.
+
+Changing the departure time can leave a route from another file visible. If the model then requests a count for that route, replay still checks the route and the bookings. Calls requested together remain independent.
 
 If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection, even when the two calls used different paths to that file. Use `reader.verifyResult(result)` without history to check a current value.
 

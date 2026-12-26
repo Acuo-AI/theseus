@@ -343,7 +343,13 @@ const changes = z.object({
 	),
 });
 
-type Node = { seq: number; cost: number; message?: ModelMessage };
+type Node = {
+	seq: number;
+	cost: number;
+	message?: ModelMessage;
+	original?: Node[];
+	restored?: ModelMessage[];
+};
 type History = {
 	sessionId: string;
 	events: Entry[];
@@ -495,7 +501,7 @@ function readUser(history: History, event: Entry, input: string) {
 			isDeepStrictEqual(sources, selected),
 		"Invalid summary replacement",
 	);
-	nodes.splice(0, end + 1, node);
+	node.original = nodes.splice(0, end + 1, node);
 	return true;
 }
 
@@ -749,12 +755,39 @@ export function handoff(
 	};
 }
 
+function visible(node: Node) {
+	return node.restored ?? (node.message ? [node.message] : []);
+}
+
+export function summaryInputs(
+	history: History,
+	changes: ReadonlyMap<string, number>,
+) {
+	const edits = history.events.filter((event) => event.type === "tool/result");
+	function project(node: Node): string[] {
+		if (!node.original)
+			return node.message?.callId ? [node.message.callId] : [];
+		const ids = node.original.flatMap(project);
+		if (
+			ids.some((id) => {
+				const change = changes.get(id);
+				return change !== undefined && edits[change]?.seq > node.seq;
+			})
+		) {
+			node.restored = node.original.flatMap(visible);
+			node.cost = node.original.reduce((sum, prior) => sum + prior.cost, 0);
+		}
+		return ids;
+	}
+	return history.nodes.flatMap((node) => (node.original ? project(node) : []));
+}
+
 export function messages(history: History, turn: Turn, end?: number) {
 	const messages: ModelMessage[] = turn.instructions
 		? [{ role: "system", content: turn.instructions }]
 		: [];
 	for (const node of history.nodes.slice(0, end))
-		if (node.message) messages.push(node.message);
+		messages.push(...visible(node));
 	if (
 		end === undefined &&
 		!messages.some((m) => m.role === "user" && m.content === turn.input)

@@ -11,14 +11,16 @@ import { activeInspection, measuredModel } from "./inspection.ts";
 import {
 	afterEdits,
 	currentReads,
+	fileView,
 	historyReads,
+	noteInputs,
 	observedReads,
 	recordBatch,
 	type Replay,
 	readHistory,
 	restoredReads,
 	saveReads,
-	supersededReads,
+	saveInputs,
 	unavailableFile,
 } from "./file-evidence.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -70,12 +72,16 @@ export type RunState = Turn &
 		pending: ToolCall[];
 		candidate?: string;
 		fileBatches?: string[][];
+		fileInputs?: { first: string; reads: string[] }[];
 		fileDependencies?: {
 			runId: string;
 			callId: string;
 			digest: string;
 			position: number;
 			external?: true;
+			target?: string;
+			computed?: true;
+			parents?: string[];
 		}[];
 		deliveries?: DeliveryCheck[];
 		checkpoint?: Json;
@@ -295,12 +301,34 @@ function checkState(state: RunState, id: string) {
 						identifier(key.callId) &&
 						typeof key.digest === "string" &&
 						(key.external === undefined || key.external === true) &&
+						(key.computed === undefined || key.computed === true) &&
+						(key.parents === undefined ||
+							(Array.isArray(key.parents) &&
+								key.parents.every(
+									(digest) =>
+										typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest),
+								))) &&
+						(key.target === undefined ||
+							(typeof key.target === "string" &&
+								/^[0-9a-f]{64}$/.test(key.target))) &&
 						/^[0-9a-f]{64}$/.test(key.digest) &&
 						Number.isSafeInteger(key.position) &&
 						key.position >= 0 &&
 						key.position < state.results.length + state.pending.length,
 				),
 			"Invalid saved file records",
+		);
+	if (state.fileInputs !== undefined)
+		requireValid(
+			Array.isArray(state.fileInputs) &&
+				state.fileInputs.every(
+					(input) =>
+						input &&
+						identifier(input.first) &&
+						Array.isArray(input.reads) &&
+						input.reads.every(identifier),
+				),
+			"Invalid saved file inputs",
 		);
 	checkCalls(state.tools, [
 		...state.results.map((r) => r.call),
@@ -732,7 +760,8 @@ export function createHarness({
 				};
 			}
 			if (visible) session.originalTools = copy(turn.tools);
-			const retired = supersededReads(state.results);
+			const files = fileView(state, session);
+			const { retired } = files;
 			let dependencies = [...(state.fileDependencies ?? [])];
 			let carried: (Replay | undefined)[] = dependencies.map(() => undefined);
 			if (dependencies.length)
@@ -741,7 +770,7 @@ export function createHarness({
 						dependencies,
 						messages,
 						results,
-						retired,
+						files,
 						session,
 					));
 					const check = currentReads(
@@ -756,7 +785,13 @@ export function createHarness({
 				};
 			let history: ReturnType<typeof historyReads>;
 			const source: Model = (request, step, context) => {
-				const view = afterEdits(currentTurn(request), context, retired);
+				const view = afterEdits(
+					currentTurn(request),
+					context,
+					retired,
+					files.obsolete,
+				);
+				noteInputs(files.inputs, view.turn);
 				if (context?.purpose === "conversation") {
 					if (history?.reads.length) {
 						saveReads(dependencies, results.length, history);
@@ -823,7 +858,10 @@ export function createHarness({
 						retired,
 					).turn;
 					const policy: CheckedPolicy | undefined = answers;
-					const facts = [...(policy?.[priorFacts]?.() ?? []), ...view.results];
+					const earlier = (policy?.[priorFacts]?.() ?? []).filter(
+						files.eligible,
+					);
+					const facts = [...earlier, ...view.results];
 					const checkFiles = currentReads(
 						[...facts, ...(session.candidateEvidence ?? [])],
 						verifyResult,
@@ -855,6 +893,7 @@ export function createHarness({
 					continue;
 				const [next, update] = finish(state, proposal);
 				if (next.status === "waiting") {
+					saveInputs(next, files.inputs);
 					saveReads(dependencies, results.length, history);
 					saveReads(dependencies, results.length, { reads: observed });
 					if (dependencies.length) next.fileDependencies = dependencies;

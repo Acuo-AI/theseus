@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	copyContext,
 	fileEvidenceModel,
-	supersededReads,
+	filePresentation,
+	retiredSelections,
 	trackSelections,
 	unavailableFile,
 } from "./file-evidence.ts";
@@ -576,7 +577,8 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			original,
 			session?.checkpoint,
 		);
-		const retired = supersededReads(turn.results);
+		const retired = retiredSelections(session, turn.results);
+		const expired = session && filePresentation(session)?.expired;
 		const verify = adapters.verifyResult.bind(adapters);
 		const { input, instructions, tools, runId } = turn;
 		const options = choose(
@@ -603,7 +605,14 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 				const latest = turn.results.findLast((result) =>
 					sameRequest(result.call, call),
 				);
-				return !latest || !retired.has(latest);
+				if (latest) return !retired.has(latest);
+				if (expired?.size && options?.kind === "reads") {
+					const prior = options.previous?.findLast(({ result }) =>
+						sameRequest(result.call, call),
+					);
+					if (prior && expired.has(fingerprint(prior.result))) return false;
+				}
+				return true;
 			}),
 			replacements: [],
 			repeated: [],
@@ -630,6 +639,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 					saved = structuredClone(value);
 				},
 			};
+			if (session) filePresentation(session, inner);
 			const outputs = engine
 				? engine(turn, next, signal, inner)
 				: next(turn, signal);
