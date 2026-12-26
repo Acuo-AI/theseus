@@ -4,7 +4,9 @@ import { assignmentFactory } from "./assignment-host.ts";
 import { createAssignment } from "./assignments.ts";
 import {
 	inputsFor,
+	savedInput,
 	saveWorkerInputs,
+	visibleInputs,
 	workerChecks,
 	type WorkerStore,
 } from "./worker-inputs.ts";
@@ -27,6 +29,7 @@ import {
 	recordedAction,
 	referenceFor,
 	retainHistory,
+	suppliedReads,
 	unavailableFile,
 } from "./file-evidence.ts";
 import type {
@@ -240,9 +243,17 @@ export function bindWorker(
 		async function current(saved: AssignmentState): Promise<boolean> {
 			const state = saved.current;
 			if (state.candidate === unavailableFile) return true;
-			if (!(await earlier(inputsFor(state, state.pending[0]?.id))))
+			const results = evidence(saved);
+			if (
+				(state.pending.length || state.status === "answered") &&
+				!(await permitted(
+					saved,
+					inputsFor(state, state.pending[0]?.id),
+					results,
+				))
+			)
 				return false;
-			for (const result of evidence(saved)) {
+			for (const result of results) {
 				if (
 					!shown(state, result) ||
 					(!isFileRead(result) && !(await verified([result])))
@@ -254,6 +265,71 @@ export function bindWorker(
 			return true;
 		}
 		const admitted = new Map<ToolResult, boolean>();
+		const accepted = new Map<ToolResult, Promise<boolean>>();
+		function authentic(result: ToolResult) {
+			let check = accepted.get(result);
+			if (!check) {
+				check = verified([result]);
+				accepted.set(result, check);
+			}
+			return check;
+		}
+		async function permitted(
+			saved: AssignmentState,
+			inputs: Inputs | undefined,
+			observed: ToolResult[],
+		): Promise<boolean> {
+			if (!(await earlier(inputs))) return false;
+			for (const { runId, callId, digest, receiptOnly } of inputs?.values ??
+				[]) {
+				const run = [...saved.previous, saved.current].find(
+					(attempt) => attempt.runId === runId,
+				);
+				if (!run) {
+					if (!digest) return false;
+					const signal = new AbortController().signal;
+					const resolve = await suppliedReads(engine, saved.current, signal);
+					const records = await resolve?.({
+						runId,
+						callId,
+						digest,
+						position: 0,
+						external: true,
+					});
+					if (
+						!records?.length ||
+						referenceFor(records[0].result).digest !== digest
+					)
+						return false;
+					const check = currentReads(
+						[],
+						verifyResult,
+						signal,
+						true,
+						undefined,
+						records,
+					);
+					if (!(await check?.())) return false;
+					continue;
+				}
+				const known = observed.find(
+					(item) => item.runId === runId && item.call.id === callId,
+				);
+				const result = known
+					? recordedAction(known)
+					: await savedInput(run, callId, journal);
+				if (
+					!result ||
+					(digest && referenceFor(result).digest !== digest) ||
+					!(await authentic(result)) ||
+					(receiptOnly
+						? !actionRecord(result)
+						: !(await available(saved, result, observed)))
+				)
+					return false;
+			}
+			return true;
+		}
 		async function available(
 			saved: AssignmentState,
 			item: ToolResult,
@@ -264,22 +340,8 @@ export function bindWorker(
 			const attempts = [...saved.previous, saved.current];
 			const run = attempts.find((attempt) => attempt.runId === item.runId);
 			if (!run || !shown(saved.current, item)) return false;
-			const inputs = inputsFor(run, item.call.id);
-			if (!(await earlier(inputs))) return false;
-			for (const { runId, callId } of inputs?.values ?? []) {
-				const source = attempts.find((attempt) => attempt.runId === runId);
-				const result =
-					source?.results.find(({ call }) => call.id === callId) ??
-					observed.find(
-						(record) => record.runId === runId && record.call.id === callId,
-					);
-				if (
-					!result ||
-					!(await available(saved, result, observed)) ||
-					!(await verified([result]))
-				)
-					return false;
-			}
+			if (!(await permitted(saved, inputsFor(run, item.call.id), observed)))
+				return false;
 			admitted.set(item, true);
 			return true;
 		}
@@ -368,13 +430,7 @@ export function bindWorker(
 					revision: latest.revision,
 					inputs: {
 						history: prior.history,
-						values: results.flatMap((item) =>
-							item.outcome.kind === "value" &&
-							!isFileRead(item) &&
-							!actionRecord(item)
-								? [{ runId: item.runId, callId: item.call.id }]
-								: [],
-						),
+						values: visibleInputs(results),
 					},
 				};
 				const replies = model(

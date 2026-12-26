@@ -995,6 +995,8 @@ For a file, pass just `result.outcome.value.source` from a selected read. The pa
 
 Keep that check in the parent's `verifyResult` when reopening the session or starting a follow-up. If the parent asks to write a name from an earlier reply, the dispatcher checks the reply again before and after approval. Inside the handler, call `await context.current()` immediately before writing. If it returns false, leave the service unchanged. Resume the assignment to get the current request.
 
+The same permission follows a field from a receipt. If the parent used a shared name in a later lookup, asking for just that lookup still requires permission to use the name. When access ends, the parent can verify its own completed append by line number without reusing the original arguments.
+
 The [installed worker exercise](test/workers.mjs) interleaves two workers, restarts them from a copy and checks the service's write count. To compare visible history, match each request to the previous request in the same session. Only the provider can report cache usage.
 
 ### Use the Theseus engine

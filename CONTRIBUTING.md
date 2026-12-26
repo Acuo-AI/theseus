@@ -214,6 +214,8 @@ The [file handoff exercise](test/worker-evidence.mjs) reopens a worker that used
 
 The [worker permission exercise](test/worker-access.mjs) changes a worker's reply or withdraws permission before an append, during approval and inside the handler. Repeat with the name coming from an earlier conversation turn. Check that the service sees no stale write, the next model request omits the withdrawn name, and a confirmed append still has just one receipt.
 
+The [worker receipt exercise](test/worker-receipts.mjs) passes a name as a value or a receipt field, then keeps just a later lookup after a correction. Check both saved results and replies held only in the journal. Withdrawing the name must prevent a new append even when an intervening call failed or was denied. A completed append can still supply its line number.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.
