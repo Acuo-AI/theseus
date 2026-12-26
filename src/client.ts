@@ -13,6 +13,7 @@ import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { compactConversation, compactionMessages } from "./compaction.ts";
 import { visibleMessages } from "./engine-history.ts";
+import type { ContextSelection } from "./preferences.js";
 import {
 	loadHost,
 	type Host,
@@ -259,7 +260,7 @@ export async function clientHost(
 			close: () => host.close?.(),
 		};
 	}
-	function connectModel() {
+	function connectModel(select?: () => ContextSelection) {
 		try {
 			const selected = options.selection ?? {
 				connection: profiles.resolve(options.model),
@@ -270,6 +271,7 @@ export async function clientHost(
 				let summary: Compaction | undefined;
 				const driver = modelDriver(selected, {
 					history: session.modelHistory(),
+					userContext: () => session.preferences.context(select?.()),
 					async requestHistory(tools, signal) {
 						if (!managed) return session.modelHistory();
 						return session.requestHistory(
@@ -380,6 +382,7 @@ export async function clientHost(
 		}
 		host = await loadHost(options.host, {
 			sessionId: session.id,
+			preferences: session.preferences,
 			history: session.modelHistory(),
 			approve: prompt,
 			localCommand,

@@ -256,6 +256,10 @@ Check the answer and the notebook’s single write before comparing the requests
 
 The [retained evidence check](test/retained-evidence.mjs) uses two identical questions and answers with different shipment dates in the tool results. It checks manual and automatic compaction, the provider’s fallback and reopening a saved conversation. The later date should survive with the retained exchange. Neither date should enter a summary request. Reordering connection fields should keep the result available. Changing a field or revoking access should remove it.
 
+The [preference check](test/preference-context.mjs) runs the same parcel question through all four routes on loopback. To start with an older session, copy it into the installed consumer and run `node preference-context.mjs /path/to/previous/consumer`. It creates fresh projects and a separate copy of the conversation for each comparison. Check the name and formatting after a correction, manual and automatic compaction, a restart and a change of route. A deleted note must stay out of reminders and summaries.
+
+The fixture checks name and formatting separately from the city and date. Strict scoring requires both facts. Equal scoring gives each half credit. Weighted scoring gives the date twice the weight of the city. The placement check moves the same messages and compares the request bodies. Read, written and uncached counts come from scripted usage. A null means there was no usable count.
+
 Run `mise exec -- node examples/engine.mjs` after building. The [engine tests](test/engine.test.ts) check scripted requests, tool order, interruption, errors and summaries. The [installed comparison](test/engine-comparison.mjs) changes the model and engine independently while checking the same permission, effect and receipt.
 
 The CLI and model host use `createEngine` through [connections](src/connections.ts). Use `@acuo/theseus/engine` and `EngineOptions` in consumers. Keep the earlier entry point as a re-export through preview 3. The [installed TypeScript consumer](test/consumer.mts) checks both imports.

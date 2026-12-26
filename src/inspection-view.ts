@@ -152,6 +152,7 @@ function usage(requests: Request[], partial: boolean) {
 		total("outputTokens", "output"),
 		total("cachedTokens", "cached"),
 		total("cacheWriteTokens", "written to cache"),
+		total("uncachedTokens", "uncached"),
 		total("reasoningTokens", "reasoning"),
 		total("cost", "") ?? "Cost unknown",
 	].filter(Boolean);

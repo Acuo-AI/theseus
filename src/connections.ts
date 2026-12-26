@@ -485,14 +485,16 @@ export function modelDriver(
 	settings: ProviderOptions = {},
 ) {
 	const { model, preflight } = prepareProvider(selected.connection, settings);
-	const { requestHistory } = settings;
+	const { requestHistory, userContext } = settings;
 	const driver = createEngine({
 		...selected.connection,
-		context: requestHistory
-			? async ({ tools }, signal) => ({
-					history: await requestHistory(tools, signal),
-				})
-			: undefined,
+		context:
+			requestHistory || userContext
+				? async ({ tools }, signal) => ({
+						history: await requestHistory?.(tools, signal),
+						...userContext?.(),
+					})
+				: undefined,
 	});
 	const engine: Engine = async function* (turn, source, signal, session) {
 		let failure: ConnectionError | undefined;

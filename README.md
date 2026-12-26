@@ -1095,6 +1095,8 @@ For runs stored by the session, `requestHistory` keeps verified calls in their o
 
 The callback runs again when work resumes. Return the latest instructions, including an empty string to clear them. Reminders stay out of the checkpoint, accepted exchanges and summaries. A correction starts a new attempt.
 
+If your application keeps [user preferences](docs/models.md#user-preferences), return `{ history, ...session.preferences.context(selection) }` from the callback. Theseus puts the current settings and conversation instructions before the history. Retrieved notes and reminders go after the active request. Read them again for each call so a change takes effect after a summary or restart.
+
 When Theseus shortens saved history, it summarizes questions and answers. It keeps a link from each retained exchange to its original tool records. On the next request, including after a restart, `requestHistory` checks those results again before placing them between the question and the answer. See [model requests and usage](docs/models.md#what-carries-over).
 
 Before continuing after a batch, Theseus estimates the space used by the instructions, tool definitions, previous messages, reasoning, calls and results. It reserves the output budget and room for the next request. A summary covers an earlier part of the conversation. Calls stay together with their replies. The engine keeps recent messages and restores the original request if it fell outside that window. `turn.results` includes only the replies still visible to the model. The host keeps all accepted results for verification.

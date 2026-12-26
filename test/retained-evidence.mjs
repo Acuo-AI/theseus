@@ -174,12 +174,28 @@ async function check(id, config, mode) {
 		);
 	const verified = () => requestHistory(tools, signal);
 	const source = createEngine(budget).compaction(createProvider(config));
+	const preferences = mode === "preferences";
+	const userContext = () =>
+		session.preferences.context({ reminders: [{ memory: "label" }] });
 	async function ask(options) {
-		const model = createProvider(config, options);
+		const model = createProvider(config, {
+			...options,
+			...(preferences && { userContext }),
+		});
 		return (await Array.fromAsync(model(turn, signal))).at(-1).text;
 	}
 	try {
 		const original = session.history();
+		if (preferences) {
+			session.preferences.set("saved", "style", "Use short answers.");
+			session.preferences.set(
+				"conversation",
+				"format",
+				"Remember its date and say only Ready.",
+			);
+			session.preferences.set("memory", "label", "Use the printed copy.");
+		}
+		const projected = session.modelHistory();
 		const prior = await session.requestHistory(replay, signal);
 		assert.deepEqual(
 			prior.filter((item) => item.role === "tool").map((item) => item.content),
@@ -191,7 +207,7 @@ async function check(id, config, mode) {
 				{ ...replay, connection: different },
 				signal,
 			),
-			original,
+			projected,
 		);
 		requests.length = 0;
 		if (mode === "manual")
@@ -199,7 +215,8 @@ async function check(id, config, mode) {
 				await compactConversation(session, source, signal),
 				"compacted",
 			);
-		const automatic = mode === "automatic" || mode === "automatic revoked";
+		const automatic =
+			preferences || mode === "automatic" || mode === "automatic revoked";
 		const revoked = mode.endsWith("revoked");
 		const options = {
 			history: await verified(),
@@ -225,20 +242,31 @@ async function check(id, config, mode) {
 		onSummary = undefined;
 		assert.ok(requests.length > 1);
 		const body = requests.at(-1);
+		if (preferences) {
+			assert.match(body.messages.at(-1).content, /Use the printed copy/);
+			assert.equal(
+				body.messages.filter((message) =>
+					message.content?.includes("Remember its date"),
+				).length,
+				1,
+			);
+			session.preferences.set("conversation", "format", "Include the date.");
+			session.preferences.set("memory", "label", null);
+		}
 		const values = body.messages.filter((m) => m.role === "tool");
 		assert.deepEqual(
 			values.map((m) => m.content),
 			revoked ? [] : [fact],
 		);
-		assert.equal(body.messages.at(-1).content, question);
-		assert.equal(body.messages.at(-2).content, "Ready.");
+		assert.equal(body.messages.at(preferences ? -2 : -1).content, question);
+		assert.equal(body.messages.at(preferences ? -3 : -2).content, "Ready.");
 		assert.doesNotMatch(JSON.stringify(body), /July 2|reasoning/);
 		assert.deepEqual(session.history(), original);
 		session.close();
 		session = openSession({ directory, id });
 		if (mode === "manual" || automatic) {
 			const compacted = session.modelHistory();
-			assert.deepEqual(compacted.slice(-2), original.slice(-2));
+			assert.deepEqual(compacted.slice(-2), projected.slice(-2));
 			assert.ok(compacted.length < original.length);
 			assert.doesNotMatch(JSON.stringify(compacted), /June 18|July 2|lookup/);
 			if (revoked) assert.deepEqual(await verified(), compacted);
@@ -246,6 +274,12 @@ async function check(id, config, mode) {
 			const after = await verified();
 			assert.deepEqual(after.slice(-5), prior.slice(-5));
 			assert.equal(await ask({ history: after }), "June 18.");
+			if (preferences) {
+				const sent = JSON.stringify(requests.at(-1));
+				assert.match(sent, /Use short answers/);
+				assert.match(sent, /Include the date/);
+				assert.doesNotMatch(sent, /Remember its date|printed copy/);
+			}
 			for (const change of [
 				{ tools: [] },
 				{ tools: [{ ...tools[0], description: "Read another record." }] },
@@ -298,6 +332,7 @@ try {
 		"fallback",
 		"automatic revoked",
 		"fallback revoked",
+		"preferences",
 	])
 		await check(id, config, mode);
 	console.log(
