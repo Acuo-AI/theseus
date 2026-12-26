@@ -205,6 +205,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/web-records.js",
 		".build/web-sources.js",
 		".build/web.js",
+		".build/worker-inputs.js",
 		".build/workers.d.ts",
 		".build/workers.js",
 		"LICENSE",

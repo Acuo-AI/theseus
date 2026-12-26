@@ -254,6 +254,7 @@ function install(record, step) {
 		run("reused-evidence.mjs");
 		run("session-handoffs.mjs");
 		run("workers.mjs");
+		run("worker-access.mjs");
 		run("worker-evidence.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {

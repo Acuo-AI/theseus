@@ -212,6 +212,8 @@ Run `mise run test` for the [installed worker exercise](test/workers.mjs). It us
 
 The [file handoff exercise](test/worker-evidence.mjs) reopens a worker that used an earlier route to count tickets. Change the route, hide the reader or withdraw permission. Check that the parent drops the stale count, a second worker needs its own grant, and the original worker can still verify an append without revealing the route.
 
+The [worker permission exercise](test/worker-access.mjs) changes a worker's reply or withdraws permission before an append, during approval and inside the handler. Repeat with the name coming from an earlier conversation turn. Check that the service sees no stale write, the next model request omits the withdrawn name, and a confirmed append still has just one receipt.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

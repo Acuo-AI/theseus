@@ -1,5 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { assignmentFactory } from "./assignment-host.ts";
+import { createAssignment } from "./assignments.ts";
+import {
+	inputsFor,
+	saveWorkerInputs,
+	workerChecks,
+	type WorkerStore,
+} from "./worker-inputs.ts";
 import type {
 	AssignmentCommand,
 	AssignmentEvent,
@@ -14,6 +22,7 @@ import {
 	currentReads,
 	fileView,
 	historyReads,
+	historySource,
 	isFileRead,
 	recordedAction,
 	referenceFor,
@@ -57,11 +66,20 @@ type Session = {
 	id: string;
 	requests: ConversationQueue;
 	journal: RecoveryJournal;
-	history(messages?: ModelMessage[]): ModelMessage[];
+	forRun(id: string): AssignmentState | undefined;
+	history(
+		messages: ModelMessage[] | undefined,
+		signal: AbortSignal,
+		current: (state: AssignmentState) => Promise<boolean>,
+	): Promise<{
+		messages: ModelMessage[];
+		history: Pick<RunState, "runId" | "revision">[];
+	}>;
 	recordModel(runId: string, context: ModelContext): void;
 	parent(id: string): ParentRequest | undefined;
 	visible(runId: string): RunState["status"] | undefined;
 };
+type Inputs = NonNullable<ReturnType<typeof inputsFor>>;
 
 type Answer = Extract<
 	AssignmentEvent | Delivery,
@@ -152,15 +170,156 @@ export function bindWorker(
 				"Check access to the worker's saved results before continuing.",
 			);
 	}
-	const assignment = assignmentFactory({
+	const adapters = {
 		engine,
 		applies,
 		verifyResult,
 		answers,
 		recovery: recovery && { ...recovery, journal },
+	};
+
+	function checking(messages?: ModelMessage[]) {
+		const checked = new Map<string, boolean>();
+		const resolve = historySource(messages);
+		async function history(saved: AssignmentState): Promise<boolean> {
+			const { runId, status, version, revision, candidate } = saved.current;
+			if (status !== "answered" || candidate === undefined) return false;
+			if (checked.has(runId)) return checked.get(runId) === true;
+			checked.set(runId, false);
+			if (resolve) {
+				for (const result of evidence(saved)) {
+					if (!isFileRead(result)) continue;
+					const reads = await resolve(referenceFor(result));
+					if (!reads?.length) return false;
+					for (const read of reads) {
+						if (!(await read.allowed(structuredClone(read.result))))
+							return false;
+					}
+				}
+			}
+			const store: WorkerStore = {
+				load: requests.load,
+				commit: () => false,
+				[workerChecks]: { current, available },
+			};
+			const prior = createAssignment({
+				...adapters,
+				assignmentId: saved.assignmentId,
+				store,
+				model,
+			});
+			const valid = await prior
+				.isCurrent({
+					assignmentId: saved.assignmentId,
+					kind: "saved",
+					runId,
+					version,
+					revision,
+					text: candidate,
+				})
+				.catch(() => false);
+			checked.set(runId, valid);
+			return valid;
+		}
+		async function earlier(inputs?: Inputs) {
+			for (const { runId, revision } of inputs?.history ?? []) {
+				const prior = session.forRun(runId);
+				if (!prior || prior.revision !== revision || !(await history(prior)))
+					return false;
+			}
+			return true;
+		}
+		function shown(state: RunState, { call, outcome }: ToolResult) {
+			const allowed = recovery?.mayShowResult;
+			return (
+				outcome.kind !== "value" ||
+				!allowed ||
+				state.tools.some((tool) => tool.name === call.name && allowed(tool))
+			);
+		}
+		async function current(saved: AssignmentState): Promise<boolean> {
+			const state = saved.current;
+			if (state.candidate === unavailableFile) return true;
+			if (!(await earlier(inputsFor(state, state.pending[0]?.id))))
+				return false;
+			for (const result of evidence(saved)) {
+				if (
+					!shown(state, result) ||
+					(!isFileRead(result) && !(await verified([result])))
+				)
+					return false;
+				if (state.status === "running" && !(await available(saved, result)))
+					return false;
+			}
+			return true;
+		}
+		const admitted = new Map<ToolResult, boolean>();
+		async function available(
+			saved: AssignmentState,
+			item: ToolResult,
+			observed: ToolResult[] = [],
+		): Promise<boolean> {
+			if (admitted.has(item)) return admitted.get(item) === true;
+			admitted.set(item, false);
+			const attempts = [...saved.previous, saved.current];
+			const run = attempts.find((attempt) => attempt.runId === item.runId);
+			if (!run || !shown(saved.current, item)) return false;
+			const inputs = inputsFor(run, item.call.id);
+			if (!(await earlier(inputs))) return false;
+			for (const { runId, callId } of inputs?.values ?? []) {
+				const source = attempts.find((attempt) => attempt.runId === runId);
+				const result =
+					source?.results.find(({ call }) => call.id === callId) ??
+					observed.find(
+						(record) => record.runId === runId && record.call.id === callId,
+					);
+				if (
+					!result ||
+					!(await available(saved, result, observed)) ||
+					!(await verified([result]))
+				)
+					return false;
+			}
+			admitted.set(item, true);
+			return true;
+		}
+		return { current, history, available };
+	}
+
+	let seen: { runId: string; revision: number; inputs: Inputs } | undefined;
+	const store: WorkerStore = {
+		load,
+		[workerChecks]: {
+			current: (saved) => checking().current(saved),
+			available: (saved, result, evidence) =>
+				checking().available(saved, result, evidence),
+		},
+		commit(next, previous) {
+			const run = next.current;
+			if (
+				seen?.runId === run.runId &&
+				seen.revision === previous &&
+				(run.status === "waiting" || run.status === "answered")
+			)
+				saveWorkerInputs(run, seen.inputs);
+			return requests.commit(next, previous, run, recipient);
+		},
+	};
+	const initial = load()?.current;
+	const assignment = assignmentFactory({
+		...adapters,
 		async *model(turn, signal, context) {
 			const revision = load()?.revision;
-			const history = session.history(context?.history);
+			const prior = await session.history(
+				context?.history,
+				signal,
+				checking(context?.history).history,
+			);
+			const history = prior.messages;
+			if (context?.history && history !== context.history) {
+				retainHistory(context.history, history);
+				context = { ...context, history };
+			}
 			const permitted =
 				recovery?.mayShowResult && turn.tools.filter(recovery.mayShowResult);
 			if (permitted && permitted.length !== turn.tools.length) {
@@ -204,7 +363,21 @@ export function bindWorker(
 				latest.revision === revision
 			) {
 				if (context) session.recordModel(turn.runId, context);
-				yield* model(
+				seen = {
+					runId: turn.runId,
+					revision: latest.revision,
+					inputs: {
+						history: prior.history,
+						values: results.flatMap((item) =>
+							item.outcome.kind === "value" &&
+							!isFileRead(item) &&
+							!actionRecord(item)
+								? [{ runId: item.runId, callId: item.call.id }]
+								: [],
+						),
+					},
+				};
+				const replies = model(
 					{
 						...turn,
 						sessionId: session.id,
@@ -213,17 +386,40 @@ export function bindWorker(
 					signal,
 					context,
 				);
+				for await (const reply of replies) {
+					if (reply.kind !== "calls" || !latest.restored) yield reply;
+					else {
+						const hidden = new Map(
+							latest.current.results
+								.slice(0, latest.restored)
+								.filter(
+									(item) =>
+										item.outcome.kind === "value" &&
+										!turn.results.some(({ call }) => call.id === item.call.id),
+								)
+								.map((item) => [item.call.id, randomUUID()]),
+						);
+						yield {
+							...reply,
+							calls: reply.calls.map((call) => ({
+								...call,
+								id: hidden.get(call.id) ?? call.id,
+							})),
+						};
+					}
+				}
 			}
 		},
 	})({
 		assignmentId,
-		resuming: load()?.current,
-		evidence() {},
-		store: {
-			load,
-			commit: (next, previous) =>
-				requests.commit(next, previous, next.current, recipient),
+		resuming() {
+			const saved = load();
+			if (!saved?.restored) return initial;
+			const { runId, results } = saved.current;
+			return { runId, results: results.slice(0, saved.restored), pending: [] };
 		},
+		evidence() {},
+		store,
 	});
 
 	async function currentAnswer(
@@ -232,21 +428,8 @@ export function bindWorker(
 		confirmed?: Parameters<typeof assignment.isCurrent>[1],
 	) {
 		if (!saved) return false;
-		const results = evidence(saved);
-		if (answer.text !== unavailableFile && !(await verified(results)))
-			return false;
-		const allowed = recovery?.mayShowResult;
 		return (
 			(await assignment.isCurrent(answer, confirmed)) &&
-			(answer.text === unavailableFile ||
-				!allowed ||
-				results.every(
-					({ call, outcome }) =>
-						outcome.kind !== "value" ||
-						saved.current.tools.some(
-							(tool) => tool.name === call.name && allowed(tool),
-						),
-				)) &&
 			saved.revision === load()?.revision
 		);
 	}
@@ -275,15 +458,6 @@ export function bindWorker(
 				: saved?.current.runId === command.runId &&
 					saved.current.revision === command.revision;
 		if (matches && command.kind !== "cancel") {
-			if (
-				command.kind === "resume" &&
-				saved &&
-				!saved.previous.length &&
-				saved.current.status !== "answered"
-			)
-				await requireAccess(
-					evidence(saved).filter((result) => !isFileRead(result)),
-				);
 			const runId =
 				command.kind === "correct" ? command.nextRunId : command.runId;
 			await requests.bind(
@@ -308,9 +482,8 @@ export function bindWorker(
 		const { version, runId, status } = saved.current;
 		if (status === "answered") {
 			const answer = await assignment.retryDelivery(runId);
-			if (answer) {
-				if (answer.kind !== "saved" || (await publish(answer)))
-					yield scoped(answer);
+			if (answer && (answer.kind !== "saved" || (await publish(answer)))) {
+				yield scoped(answer);
 			} else {
 				yield* run({
 					version,

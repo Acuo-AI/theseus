@@ -83,7 +83,7 @@ async function exercise(base, change) {
 	mkdirSync(project);
 	const path = join(project, "route.txt");
 	writeFileSync(path, marker);
-	writeFileSync(join(project, "tickets.txt"), marker + "\nLocal\n");
+	writeFileSync(join(project, "tickets.txt"), `${marker}\nLocal\n`);
 	const parent = openSession({ directory });
 	let session = openSession({ directory });
 	const peer = openSession({ directory });
@@ -158,7 +158,7 @@ async function exercise(base, change) {
 				views.push({ turn, messages: modelMessages(turn, context) });
 				if (turn.runId === "route") {
 					if (!turn.results.length) yield { kind: "calls", calls: [source] };
-					else yield { kind: "candidate", text: "Route checked." };
+					else yield { kind: "candidate", text: marker };
 					return;
 				}
 				const prior = turn.history.find((item) => item.callId === "route");
@@ -217,7 +217,7 @@ async function exercise(base, change) {
 		const waiting = await start(host, "parent", [tool("collect")]);
 		const origin = open("origin");
 		const checked = await complete(origin, await start(origin, "route"));
-		assert.equal(checked.text, "Route checked.");
+		assert.equal(checked.text, marker);
 		const [original] = session.requests.load("origin").current.results;
 		const other = (allowed) =>
 			createFileReader({
@@ -261,6 +261,13 @@ async function exercise(base, change) {
 			assert.equal(await host.retryDelivery("parent"), undefined);
 			assert.equal(await worker.isCurrent(reply), change === "parent");
 			assert.equal(await share(grant), undefined);
+			const renewed = await last(host.resume());
+			assert.equal(renewed.kind, "calls");
+			assert.notEqual(renewed.calls[0].id, collect.id);
+			assert.equal(
+				(await last(host.run({ ...renewed, kind: "cancel" }))).kind,
+				"cancelled",
+			);
 			if (change === "parent") {
 				await independentReads(other, peer, shared.outcome.value);
 				let seen = false;

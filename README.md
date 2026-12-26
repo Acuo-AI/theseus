@@ -958,7 +958,7 @@ for await (const event of resumed.resume()) {
 
 The saved assignment keeps its original parent. A `resumed` event can carry the original pending calls. The dispatcher checks their receipts before starting untouched work. A `saved` reply needs no new model request.
 
-If a file changed or access ended, `retryDelivery(runId)` can return `undefined`. Resume the current assignment to check what still applies. A confirmed action keeps its receipt even when the file that supplied its arguments is no longer available.
+If a file changed, a worker corrected a reply or access ended, `retryDelivery(runId)` can return `undefined`. Resume the current assignment to check what still applies. Theseus checks the earlier replies before sending them to the model. It keeps the original records for recovery. A confirmed action keeps its receipt even when the input that supplied its arguments is no longer available. A fresh lookup can have a new call ID. Handle the calls from the latest event.
 
 To correct the worker or stop it, read its latest position. Iterate the command on that worker.
 
@@ -992,6 +992,8 @@ Return a live `AbortSignal` as `access` and abort it if permission changes. Sele
 The handoff checks the worker's current answer, the evidence and the parent's pending call again after authorization. It returns a tool result for that parent call or `undefined` when no result can be shared. Use the same check in the parent handler and its recovery reader. Verify the returned result against the original service record and current permission in the parent. A delivery retry should read the same receipt. Keep the original run, call and receipt in the service ledger.
 
 For a file, pass just `result.outcome.value.source` from a selected read. The parent or another worker needs its own permission to open it. Keep the sharing grant and original worker reply with the host. Before accepting or replaying a result, check the grant, call `await resumed.isCurrent(reply)` and verify the approved fields again. The [installed file example](test/worker-evidence.mjs) covers changes during authorization and after delivery.
+
+Keep that check in the parent's `verifyResult` when reopening the session or starting a follow-up. If the parent asks to write a name from an earlier reply, the dispatcher checks the reply again before and after approval. Inside the handler, call `await context.current()` immediately before writing. If it returns false, leave the service unchanged. Resume the assignment to get the current request.
 
 The [installed worker exercise](test/workers.mjs) interleaves two workers, restarts them from a copy and checks the service's write count. To compare visible history, match each request to the previous request in the same session. Only the provider can report cache usage.
 

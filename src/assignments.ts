@@ -40,6 +40,7 @@ import {
 	type Turn,
 } from "./index.ts";
 import { compatible, journalGuard, observeReceipts } from "./recovery.ts";
+import { workerChecks, type WorkerStore } from "./worker-inputs.ts";
 import {
 	createRecoverableDispatcher,
 	type PendingEvent,
@@ -293,6 +294,8 @@ function assignmentEngine(
 export function createAssignment(options: AssignmentOptions) {
 	const { assignmentId, store, model, recovery, applies, ...adapters } =
 		options;
+	const assignmentStore: WorkerStore = store;
+	const checks = assignmentStore[workerChecks];
 	if (!assignmentId.trim()) throw new Error("Provide an assignment ID");
 	let active = {
 		revision: 0,
@@ -463,7 +466,8 @@ export function createAssignment(options: AssignmentOptions) {
 		signal: AbortSignal,
 	) {
 		const attempts = [...saved.previous, saved.current];
-		if (!hasFileReads(evidence) && !attempts.some(usesFiles)) return evidence;
+		if (!checks && !hasFileReads(evidence) && !attempts.some(usesFiles))
+			return evidence;
 		const identity = (result: ToolResult) =>
 			JSON.stringify([result.runId, result.call.id]);
 		const verified = new Map(
@@ -508,7 +512,10 @@ export function createAssignment(options: AssignmentOptions) {
 						(await verifyInput(key, run !== saved.current))
 					)
 						available.add(key.digest);
-				if (!sources?.every((source) => available.has(source.digest))) {
+				if (
+					!sources?.every((source) => available.has(source.digest)) ||
+					(checks && !(await checks.available(saved, item, evidence)))
+				) {
 					if (actionRecord(item)) {
 						const receipt = { ...item };
 						if (Object.keys(item.call.arguments).length)
@@ -1118,6 +1125,17 @@ export function createAssignment(options: AssignmentOptions) {
 
 	async function validProposal(saved: AssignmentState) {
 		const state = saved.current;
+		if (checks && state.status === "cancelled") return true;
+		if (
+			checks &&
+			(state.pending.length ||
+				state.status === "answered" ||
+				(state.status === "running" &&
+					!saved.restored &&
+					!saved.previous.length)) &&
+			!(await checks.current(saved))
+		)
+			return false;
 		const sources = [
 			...(state.fileDependencies ?? []),
 			...(saved.answerInputs ?? []),
@@ -1136,7 +1154,10 @@ export function createAssignment(options: AssignmentOptions) {
 			state.pending.length &&
 			state.status !== "cancelled" &&
 			recovery?.journal;
-		if (!saved.proposal && !journal && !checkFiles && !history) return true;
+		if (!saved.proposal && !journal && !checkFiles && !history)
+			return (
+				!checks || (await current(state.runId))?.revision === state.revision
+			);
 		const signal = new AbortController().signal;
 		try {
 			if (history) {

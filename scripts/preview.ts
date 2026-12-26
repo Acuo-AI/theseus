@@ -162,6 +162,7 @@ export function preparePreview(directory: string) {
 		"test/tool-host.mjs",
 		"test/verify.mjs",
 		"test/worker.mjs",
+		"test/worker-access.mjs",
 		"test/worker-evidence.mjs",
 		"test/workers.mjs",
 	])

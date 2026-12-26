@@ -58,6 +58,13 @@ const ledger = ({ runId, call }) =>
 		(r) => r.runId === runId && isDeepStrictEqual(r.call, call),
 	);
 
+function receipt(name) {
+	const record = ledger(source(name));
+	return revoked.has(name)
+		? { ...record, call: { ...record.call, arguments: {} } }
+		: record;
+}
+
 async function last(events, kind) {
 	const result = (await Array.fromAsync(events)).at(-1);
 	assert.equal(result?.kind, kind);
@@ -99,7 +106,9 @@ function record(name, turn, context) {
 	];
 	const previous = models.findLastIndex((r) => r.sessionId === sessionId);
 	const prior = models[previous];
-	if (prior?.runId === turn.runId) {
+	if (prior?.runId === turn.runId && revoked.has(name)) {
+		assert.deepEqual(turn.results, [receipt(name)]);
+	} else if (prior?.runId === turn.runId) {
 		assert.deepEqual(messages.slice(0, prior.messages.length), prior.messages);
 		assert.deepEqual(
 			turn.results.slice(0, prior.results.length),
@@ -175,7 +184,7 @@ function child(name) {
 			record(name, turn, context);
 			assert.equal(signal.aborted, false);
 			if (turn.input.includes("Only report")) {
-				assert.deepEqual(turn.evidence, [ledger(source(name))]);
+				assert.deepEqual(turn.evidence, [receipt(name)]);
 				yield { kind: "candidate", text: `Corrected ${marker(name)}` };
 			} else if (turn.results.length < 2) {
 				yield { kind: "calls", calls: [commands(name)[turn.results.length]] };
@@ -200,7 +209,7 @@ function child(name) {
 
 function projection({ parent, result }) {
 	const name = parent.call.arguments.target;
-	assert.deepEqual(result, ledger(source(name)));
+	assert.deepEqual(result, receipt(name));
 	return {
 		access: access.signal,
 		outcome: {
@@ -382,8 +391,9 @@ async function resume() {
 	let reply;
 	if (scenario === "revoke") {
 		revoked.add(first);
-		await assert.rejects(Array.fromAsync(worker.resume()), /access/);
-		assert.deepEqual(modelLog(), before);
+		const reconciled = await last(worker.resume(), "candidate");
+		assert.match(reconciled.text, /already confirmed/);
+		assert.deepEqual(modelLog().at(-1).results, [receipt(first)]);
 		const { runId, revision } = session.requests.current().current;
 		reply = await last(
 			worker.run({
@@ -404,7 +414,10 @@ async function resume() {
 		assert.deepEqual(report.results, [ledger(source(first))]);
 		reply = await submit(first, event, report, "candidate");
 	}
-	assert.equal(modelLog().length, before.length + 1);
+	assert.equal(
+		modelLog().length,
+		before.length + (scenario === "revoke" ? 2 : 1),
+	);
 	assert.equal(
 		await worker.handoff(
 			parent,
@@ -523,6 +536,7 @@ async function resume() {
 }
 
 async function reopen() {
+	if (scenario === "revoke") revoked.add(first);
 	assert.equal(load("unrelated-store.json"), undefined);
 	const before = modelLog();
 	for (const name of people) {

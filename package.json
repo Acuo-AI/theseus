@@ -136,6 +136,7 @@
 		".build/web-records.js",
 		".build/web-sources.js",
 		".build/web.js",
+		".build/worker-inputs.js",
 		".build/workers.d.ts",
 		".build/workers.js",
 		"THIRD-PARTY-NOTICES.md",

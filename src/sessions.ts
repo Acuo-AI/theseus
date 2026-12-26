@@ -801,9 +801,27 @@ export function openSession(options: SessionOptions = {}) {
 				failures: [],
 				userRetries: 0,
 			};
-			db.prepare(
-				"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
-			).run(id, next.runId, batch.offset, JSON.stringify(batch));
+			const replaced = queue.forRun(next.runId)?.replaced;
+			const previous = replaced && record(next.runId, batch.offset);
+			if (previous) {
+				verify(next.runId, batch.offset, previous);
+				check(
+					previous.entries.every((item) => item.kind === "ready") &&
+						isDeepStrictEqual(
+							previous.entries.map((item) => item.call),
+							replaced,
+						),
+					mismatch,
+				);
+				batch.revision = previous.revision + 1;
+				db.prepare(
+					"UPDATE journal SET record=? WHERE session=? AND run=? AND offset=?",
+				).run(JSON.stringify(batch), id, next.runId, batch.offset);
+			} else {
+				db.prepare(
+					"INSERT INTO journal(session,run,offset,record) VALUES(?,?,?,?)",
+				).run(id, next.runId, batch.offset, JSON.stringify(batch));
+			}
 			remember(batch);
 		}
 		return true;
@@ -888,6 +906,7 @@ export function openSession(options: SessionOptions = {}) {
 	function answered(
 		after: number,
 		sources?: Map<ModelMessage, string>,
+		omit?: ReadonlySet<string>,
 	): ModelMessage[] {
 		const turns = db
 			.prepare(
@@ -897,7 +916,11 @@ export function openSession(options: SessionOptions = {}) {
 		const messages: ModelMessage[] = [];
 		for (const row of turns) {
 			const turn = decode(row)?.state;
-			if (turn?.status === "answered" && turn.candidate !== undefined) {
+			if (
+				turn?.status === "answered" &&
+				turn.candidate !== undefined &&
+				!omit?.has(turn.runId)
+			) {
 				const reply: ModelMessage = {
 					role: "assistant",
 					content: turn.candidate,
@@ -937,8 +960,8 @@ export function openSession(options: SessionOptions = {}) {
 		return [...prior.messages, ...answered(prior.position)];
 	}
 
-	function contextHistory() {
-		const prior = summary();
+	function contextHistory(omit?: ReadonlySet<string>) {
+		const prior = omit?.size ? undefined : summary();
 		const sources = new Map<ModelMessage, string>();
 		if (prior) {
 			const rows = db
@@ -951,7 +974,7 @@ export function openSession(options: SessionOptions = {}) {
 				if (reply?.role === "assistant") sources.set(reply, String(row.run));
 			}
 		}
-		const tail = answered(prior?.position ?? 0, sources);
+		const tail = answered(prior?.position ?? 0, sources, omit);
 		return {
 			prior,
 			sources,
@@ -960,13 +983,18 @@ export function openSession(options: SessionOptions = {}) {
 		};
 	}
 
-	const histories = new WeakSet<object>();
-	async function requestHistory(
-		{ tools, connection, verifyResult }: Replay,
+	const histories = new WeakMap<object, Replay>();
+	function requestHistory(options: Replay, signal: AbortSignal) {
+		return replayHistory(options, signal);
+	}
+	async function replayHistory(
+		options: Replay,
 		signal: AbortSignal,
+		omit?: ReadonlySet<string>,
 	) {
+		const { tools, connection, verifyResult } = options;
 		signal.throwIfAborted();
-		const { messages: plain, sources } = contextHistory();
+		const { messages: plain, sources } = contextHistory(omit);
 		const messages: ModelMessage[] = [];
 		const definitions = new Map(
 			tools.map((tool) => [tool.name, structuredClone(tool)]),
@@ -1047,7 +1075,7 @@ export function openSession(options: SessionOptions = {}) {
 			return { ...receipt, result: actionOnly(result), sources: [] };
 		}
 		rememberHistory(messages, resolve);
-		histories.add(resolve);
+		histories.set(resolve, options);
 		for (const [i, message] of plain.entries()) {
 			const run = sources.get(message);
 			const turn = run && lookup(run);
@@ -1533,10 +1561,33 @@ export function openSession(options: SessionOptions = {}) {
 					requests,
 					journal,
 					recordModel,
-					history(messages) {
+					forRun: queue.forRun,
+					async history(messages, signal, current) {
 						const source = historySource(messages);
 						check(!source || histories.has(source), mismatch);
-						return messages ?? modelHistory();
+						const omit = new Set<string>();
+						const history = [];
+						const prior = db
+							.prepare(
+								"SELECT run FROM turns JOIN assignments USING(session,run) WHERE session=? AND json_extract(turns.state,'$.status')='answered' ORDER BY position",
+							)
+							.all(id);
+						for (const row of prior) {
+							const runId = String(row.run);
+							const saved = queue.forRun(runId);
+							if (!saved || !(await current(saved))) omit.add(runId);
+							else history.push({ runId, revision: saved.revision });
+							signal.throwIfAborted();
+						}
+						if (!omit.size)
+							return { history, messages: messages ?? modelHistory() };
+						const options = source && histories.get(source);
+						return {
+							history,
+							messages: options
+								? await replayHistory(options, signal, omit)
+								: answered(0, undefined, omit),
+						};
 					},
 					parent: queue.parent,
 					visible: (runId) => entry(runId)?.state.status,
