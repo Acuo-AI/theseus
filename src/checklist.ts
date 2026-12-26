@@ -85,6 +85,34 @@ function key(runId: string, callId: string) {
 	return JSON.stringify([runId, callId]);
 }
 
+function identity({ runId, call }: ToolResult) {
+	return key(runId, call.id);
+}
+
+function boundCalls(checklist: Checklist) {
+	return new Map(
+		(checklist.bindings ?? []).map((item) => [
+			key(item.runId, item.callId),
+			item,
+		]),
+	);
+}
+
+export function sameObservation(checklist: Checklist) {
+	const bindings = boundCalls(checklist);
+	return (left: ToolResult, right: ToolResult) => {
+		const original = identity(left);
+		const current = identity(right);
+		if (original === current) return true;
+		if (!sameOperation(left.call, right.call)) return false;
+		const first = bindings.get(original);
+		const second = bindings.get(current);
+		return !first || !second || first.stepId === second.stepId;
+	};
+}
+
+export const shownObservations = new WeakMap<ToolCall, string>();
+
 export function validateChecklist(value: Checklist) {
 	if (
 		!plan.safeParse(value).success ||
@@ -159,12 +187,12 @@ export function workingChecklist(
 	proof: ToolResult[],
 	runId: string,
 	requests: string[],
-	observations: ToolResult[] = [],
+	supplied: ToolResult[] = [],
 	accepted: ToolResult[] = [],
 ) {
 	const ordered = validateChecklist(checklist);
 	const signatures = new Map<string, string>();
-	const reads = new Map<string, { operation: Operation; signature: string }>();
+	const reads = new Map<string, { step: ChecklistStep; signature: string }>();
 	for (const step of ordered) {
 		const dependencies = (step.dependsOn ?? [])
 			.map((id) => signatures.get(id))
@@ -177,40 +205,53 @@ export function workingChecklist(
 		]);
 		signatures.set(step.id, signature);
 		if (step.expected === "value") {
-			reads.set(step.id, { signature, operation: step.operation });
+			reads.set(step.id, { signature, step });
 		}
 	}
-	const bindings = new Map(
-		(checklist.bindings ?? []).map((item) => [
-			key(item.runId, item.callId),
-			item,
-		]),
-	);
+	const bindings = boundCalls(checklist);
 	const verified = new Set(
-		proof
-			.filter((result) => result.outcome.kind === "value")
-			.map((result) => key(result.runId, result.call.id)),
+		proof.filter((result) => result.outcome.kind === "value").map(identity),
 	);
 	const unavailable = new Set<string>();
+	const local = new Set(accepted.map(identity));
+	const updated = new Set<string>();
+	for (const result of proof) {
+		const binding = bindings.get(identity(result));
+		const read = binding && reads.get(binding.stepId);
+		if (binding && read && sameOperation(read.step.operation, result.call))
+			updated.add(binding.stepId);
+	}
 	for (const result of accepted) {
-		const request = key(result.runId, result.call.id);
+		const request = identity(result);
 		const binding = bindings.get(request);
-		const operation = binding && reads.get(binding.stepId)?.operation;
+		const operation = binding && reads.get(binding.stepId)?.step.operation;
 		if (!binding || !operation || !sameOperation(operation, result.call))
 			continue;
 		if (verified.has(request)) unavailable.delete(binding.stepId);
 		else unavailable.add(binding.stepId);
 	}
+	const observations = supplied.filter((result) => {
+		const request = identity(result);
+		if (local.has(request)) return false;
+		const assigned = bindings.get(request);
+		if (!assigned) return true;
+		const read = reads.get(assigned.stepId);
+		return (
+			read &&
+			sameOperation(read.step.operation, result.call) &&
+			!updated.has(assigned.stepId)
+		);
+	});
 	const results = [
+		...observations,
 		...proof.filter((result) => {
-			const binding = bindings.get(key(result.runId, result.call.id));
+			const binding = bindings.get(identity(result));
 			return (
 				!binding ||
 				result.outcome.kind !== "value" ||
 				!unavailable.has(binding.stepId)
 			);
 		}),
-		...observations,
 	];
 	const confirmed = new Map<string, number>();
 	const performed = new Map<string, number>();
@@ -219,10 +260,20 @@ export function workingChecklist(
 		!step.dependsOn?.some((id) => !confirmed.has(id));
 	const open = (step: ChecklistStep) =>
 		!confirmed.has(step.id) && !performed.has(step.id) && ready(step);
+	function readHistory() {
+		const prior = [...reads].flatMap(([id, { signature }]) =>
+			confirmed.has(id) ? [signature] : [],
+		);
+		return prior.length ? { reads: prior } : {};
+	}
+	function readBefore(binding: Binding | undefined, id: string) {
+		const signature = reads.get(id)?.signature;
+		return signature && binding?.reads?.includes(signature);
+	}
 	for (const [index, result] of results.entries()) {
 		const { call, outcome } = result;
 		if (outcome.kind !== "value" && outcome.kind !== "effect") continue;
-		const request = key(result.runId, call.id);
+		const request = identity(result);
 		const assigned = bindings.get(request);
 		const candidates = ordered.filter(
 			(step) =>
@@ -244,6 +295,7 @@ export function workingChecklist(
 				runId: result.runId,
 				callId: call.id,
 				stepId: step.id,
+				...readHistory(),
 			},
 		);
 		if (ready(step) && (step.expected ?? "effect") === outcome.kind) {
@@ -261,14 +313,11 @@ export function workingChecklist(
 	for (const step of ordered) {
 		if (confirmed.has(step.id) || !ready(step)) continue;
 		const index = waiting.get(step.id)?.find((index) => {
-			const { runId, call } = results[index];
-			const prior = bindings.get(key(runId, call.id))?.reads;
+			const prior = bindings.get(identity(results[index]));
 			return step.dependsOn?.every((id) => {
 				const position = confirmed.get(id);
-				const signature = reads.get(id)?.signature;
 				return (
-					position !== undefined &&
-					(position < index || (signature && prior?.includes(signature)))
+					position !== undefined && (position < index || readBefore(prior, id))
 				);
 			});
 		});
@@ -277,6 +326,13 @@ export function workingChecklist(
 			performed.delete(step.id);
 		}
 	}
+	const active = observations.filter((result, index) => {
+		const binding = bindings.get(identity(result));
+		if (!binding) return false;
+		if (confirmed.get(binding.stepId) === index) return true;
+		const required = reads.get(binding.stepId)?.step.dependsOn;
+		return required?.length && required.every((id) => readBefore(binding, id));
+	});
 	const early = new Set(
 		ordered
 			.filter(
@@ -338,14 +394,19 @@ export function workingChecklist(
 		const first = messages.findIndex((m) => m.calls?.length);
 		let cursor = first === -1 ? messages.length : first;
 		messages.splice(cursor++, 0, { role: "user", content: definition });
+		const shown = new Map<string, ToolCall>();
+		for (const message of messages) {
+			for (const item of message.calls ?? []) {
+				const digest = shownObservations.get(item);
+				if (digest) shown.set(digest, item);
+			}
+		}
 		for (const { result, content } of updates) {
 			const call =
 				result.runId === runId
 					? result.call
-					: observations.includes(result)
-						? messages
-								.flatMap((message) => message.calls ?? [])
-								.findLast((item) => sameOperation(item, result.call))
+					: shown.size
+						? shown.get(fingerprint(result))
 						: undefined;
 			if (call) {
 				const reply = messages.findIndex(
@@ -411,9 +472,7 @@ export function workingChecklist(
 	function select(requests: ToolCall[], pending = false) {
 		const taken = new Set<string>();
 		const added: Binding[] = [];
-		const prior = [...reads].flatMap(([id, { signature }]) =>
-			confirmed.has(id) ? [signature] : [],
-		);
+		const prior = readHistory();
 		const calls = requests.filter((call) => {
 			if (checklist.retired.some((op) => sameOperation(op, call))) return false;
 			const planned = checklist.steps.filter((s) =>
@@ -440,7 +499,7 @@ export function workingChecklist(
 				runId,
 				callId: call.id,
 				stepId: step.id,
-				...(prior.length ? { reads: prior } : {}),
+				...prior,
 			});
 			return true;
 		});
@@ -453,7 +512,7 @@ export function workingChecklist(
 			saved.set(key(item.runId, item.callId), item);
 		const next = { ...checklist };
 		if (saved.size) next.bindings = [...saved.values()];
-		if (observations.length) next.observations = observations.map(fingerprint);
+		if (active.length) next.observations = active.map(fingerprint);
 		else delete next.observations;
 		return next;
 	}
@@ -468,6 +527,45 @@ export function workingChecklist(
 	}
 	function permits(pending: ToolCall[]) {
 		return select(pending, true).calls.length === pending.length;
+	}
+	const lastEffect = results.findLastIndex(
+		(result) => result.outcome.kind === "effect",
+	);
+	function freshRead(
+		result: ToolResult,
+		requested: boolean,
+		previous: readonly { result: ToolResult }[] = [],
+	) {
+		const matches = ordered.filter(
+			(step) =>
+				step.expected === "value" && sameOperation(step.operation, result.call),
+		);
+		if (!matches.length) return false;
+		const request = identity(result);
+		const assigned = bindings.get(request);
+		const index = results.findIndex((item) => identity(item) === request);
+		if (
+			index < 0
+				? local.has(request)
+				: !isDeepStrictEqual(results[index], result)
+		)
+			return true;
+		if (!requested) return false;
+		if (index < lastEffect) return true;
+		const step = matches.find(open);
+		if (!step) return false;
+		if (assigned && assigned.stepId !== step.id) return true;
+		if (index >= 0) return true;
+		const position = (item: ToolResult) =>
+			previous.findLastIndex((entry) => isDeepStrictEqual(entry.result, item));
+		return (
+			step.dependsOn?.some((id) => {
+				const prior = observations[confirmed.get(id) ?? -1];
+				if (!prior) return true;
+				const before = position(prior);
+				return before < 0 || before >= position(result);
+			}) ?? false
+		);
 	}
 	function background(call: ToolCall, argument: string) {
 		for (const text of requests) {
@@ -498,6 +596,8 @@ export function workingChecklist(
 	}
 	return {
 		items,
+		observations: active,
+		freshRead,
 		expectsRead: (call: ToolCall) =>
 			ordered.some(
 				(step) =>

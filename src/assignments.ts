@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	activeChecklists,
 	reviseChecklist,
+	sameObservation,
 	sameOperation,
 	validateChecklist,
 	workingChecklist,
@@ -564,6 +565,7 @@ export function createAssignment(options: AssignmentOptions) {
 			saved.current,
 			signal,
 			references,
+			sameObservation(saved.checklist),
 		);
 		const values: ToolResult[] = [];
 		const files = fileView(saved.current);
@@ -1344,7 +1346,11 @@ export function createAssignment(options: AssignmentOptions) {
 			const observations = references
 				? await observationsFor(saved, signal)
 				: [];
-			if (references && observations.length !== references.length) return false;
+			if (
+				references &&
+				!isDeepStrictEqual(observations.map(fingerprint), references)
+			)
+				return false;
 			if (history) {
 				const { expired } = fileView(state);
 				const check = externalInputs(saved, signal);
@@ -1620,7 +1626,6 @@ export function createAssignment(options: AssignmentOptions) {
 		let prefix =
 			original?.current.runId === runId ? restoredResults(original) : [];
 		let evidence: ToolResult[] = [];
-		let observations: ToolResult[] = [];
 		let plan: ReturnType<typeof workingChecklist> | undefined;
 		let presented: ToolResult[] = [];
 		const previousEvidence = () =>
@@ -1704,15 +1709,17 @@ export function createAssignment(options: AssignmentOptions) {
 			saved: AssignmentState,
 			pending?: RunState["pending"],
 		) {
+			const observations = plan?.observations;
 			if (
-				observations.length &&
-				(
+				observations?.length &&
+				!isDeepStrictEqual(
 					await observationsFor(
 						saved,
 						controller.signal,
 						observations.map(fingerprint),
-					)
-				).length !== observations.length
+					),
+					observations,
+				)
 			) {
 				interrupted = saved;
 				return true;
@@ -1926,9 +1933,9 @@ export function createAssignment(options: AssignmentOptions) {
 					);
 					if (shown.length) {
 						const references = [
-							...new Set([...observations, ...shown].map(fingerprint)),
+							...new Set([...plan.observations, ...shown].map(fingerprint)),
 						];
-						observations = await observationsFor(
+						const observations = await observationsFor(
 							live,
 							controller.signal,
 							references,
@@ -2042,13 +2049,11 @@ export function createAssignment(options: AssignmentOptions) {
 					interrupted = saved;
 					break;
 				}
-				observations = (await observationsFor(saved, controller.signal)).filter(
-					(observation) =>
-						!retained().some((result) =>
-							sameOperation(result.call, observation.call),
-						),
+				plan = projectChecklist(
+					saved,
+					evidence,
+					await observationsFor(saved, controller.signal),
 				);
-				plan = projectChecklist(saved, evidence, observations);
 			}
 			if (
 				interrupted &&

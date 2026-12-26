@@ -518,6 +518,8 @@ If the plan asks for a page before adding Iris, renewing access to that page kee
 
 A matching value from `selectTools.previous` can confirm a read when the model sees it. Keep the original observation available to the selector on restart. Theseus checks the tool, arguments, independent record, `applies` and current grant again before using it for a pending action or saved reply. Replacing or withdrawing the observation invalidates a request based on the old value.
 
+Give a before and after check separate IDs, even when they read the same page. An earlier observation can satisfy the first check. The second needs a read after the write. If a correction moves the original check after the write, Theseus asks for fresh evidence even when the page still says the same thing.
+
 If a file changes or a worker loses access to an earlier answer, the next request drops the affected observations. Steps that relied on those observations wait for fresh evidence. An existing receipt can still confirm a write without showing the arguments that came from the withdrawn source. Stop leaves the receipts in place and prevents the remaining steps from running.
 
 The model adapter receives `turn.checklist` with the current steps and their status. With the Theseus engine, use `modelMessages(turn, context)` once. The default `placement: "temporary"` adds the plan and confirmations after the rest of the request. With `"recorded"`, the definition precedes the first call and each confirmation follows its verified batch. The two placements use the same text. Neither inserts a checklist into the transcript, engine checkpoint or summary requests.

@@ -178,6 +178,8 @@ In the same exercise, expire one or both selections while their saved results st
 
 Read the page before and after adding Iris. Renew the first read while Fern waits and check that Iris still appears once. Supply an earlier observation through `selectTools`, change its value or grant, then retry approval and delivery. Repeat with both assignment APIs. Check that an unavailable observation can be replaced and a newly required operation still needs its own proof.
 
+Use distinct step IDs for the two page reads, then move a single check across the write in a correction. Compare a supplied first read with a local first read. Reopen with the second check pending and compare both values against the service log. Revoke each grant separately and confirm that only the affected check needs renewal.
+
 Compare the model inputs with just the checklist messages grouped separately. Both placements must contain the same instructions and evidence, including after restart. The fixture reports completion separately from calls, consecutive matching messages and elapsed milliseconds. It estimates input and output tokens as one per four UTF-16 code units of serialized fixture data, rounded up per request and reply. These are local measurements without a provider or cache.
 
 Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and the Theseus engine, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.

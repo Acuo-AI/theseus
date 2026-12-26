@@ -460,6 +460,7 @@ type ReadProvider = {
 		turn: Turn,
 		signal: AbortSignal,
 		references: readonly string[],
+		matches: (left: ToolResult, right: ToolResult) => boolean,
 	): Promise<ToolResult[]>;
 	authorize?(
 		turn: Turn,
@@ -482,9 +483,11 @@ export function selectedObservations(
 	turn: Turn,
 	signal: AbortSignal,
 	references: readonly string[],
+	matches: (left: ToolResult, right: ToolResult) => boolean,
 ) {
 	return (
-		engine && providers.get(engine)?.observations?.(turn, signal, references)
+		engine &&
+		providers.get(engine)?.observations?.(turn, signal, references, matches)
 	);
 }
 

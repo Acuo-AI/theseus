@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { activeChecklists, type ActiveChecklist } from "./checklist.ts";
+import {
+	activeChecklists,
+	shownObservations,
+	type ActiveChecklist,
+} from "./checklist.ts";
 import {
 	copyContext,
 	fileEvidenceModel,
@@ -289,10 +293,14 @@ async function selectReads(
 		if (position < 0) position = requested.length;
 		requested[position] = call;
 		const result = reuse && observation(turn, options, tool, call);
+		const explicit = incoming.includes(call);
 		if (
 			result &&
-			incoming.includes(call) &&
-			turn.results.indexOf(result) < boundary
+			((explicit && turn.results.indexOf(result) < boundary) ||
+				(result.outcome.kind === "value" &&
+					plan.checklist
+						?.current()
+						?.freshRead(result, explicit, options.previous)))
 		) {
 			selected.push({ call });
 			continue;
@@ -301,7 +309,7 @@ async function selectReads(
 			result &&
 			turn.results.includes(result) &&
 			result.outcome.kind !== "value" &&
-			(!incoming.includes(call) || !retryFailure(turn, result))
+			(!explicit || !retryFailure(turn, result))
 		) {
 			observations[position] = result;
 			continue;
@@ -459,6 +467,7 @@ function showPrior(
 		const call = structuredClone(result.call);
 		while (ids.has(call.id)) call.id = randomUUID();
 		ids.add(call.id);
+		shownObservations.set(call, fingerprint(result));
 		const { value } = result.outcome;
 		const position = messages.findIndex((message) =>
 			message.calls?.some((entry) => entry.id === following?.call.id),
@@ -792,7 +801,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 				return !!grant && (await grant.allowed(result));
 			};
 		},
-		async (turn, signal, references) => {
+		async (turn, signal, references, matches) => {
 			const { options, verify, previous } = selections(undefined, turn, signal);
 			if (
 				options?.kind !== "reads" ||
@@ -801,20 +810,16 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			)
 				return [];
 			const results: ToolResult[] = [];
-			for (const digest of references) {
-				const item = options.previous.find(
-					({ result }) => fingerprint(result) === digest,
+			const requested = new Set(references);
+			for (const item of options.previous) {
+				const digest = fingerprint(item.result);
+				if (!requested.delete(digest)) continue;
+				const current = options.previous.findLast((entry) =>
+					matches(item.result, entry.result),
 				);
-				if (!item) continue;
-				const result = observation(
-					{ ...turn, results: [] },
-					options,
-					item.tool,
-					item.result.call,
-				);
+				const result = structuredClone(item.result);
 				if (
-					!result ||
-					fingerprint(result) !== digest ||
+					!isDeepStrictEqual(current, item) ||
 					!(await verifiedObservation(turn, result, verify, signal))
 				)
 					continue;
