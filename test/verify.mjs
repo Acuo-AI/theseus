@@ -213,6 +213,9 @@ function install(record, step) {
 	const manifest = read(join(installed, "package.json"));
 	assert.equal(manifest.name, name);
 	assert.equal(manifest.version, record.version);
+	assert.equal(Object.hasOwn(manifest.exports, "./dsh"), false);
+	for (const file of ["dsh.js", "dsh.d.ts"])
+		assert.equal(existsSync(join(installed, ".build", file)), false);
 	assert.equal(manifest.license, "Apache-2.0");
 	assert.deepEqual(manifest.bin, bin);
 	assert.deepEqual(manifest.dependencies, dependencies);

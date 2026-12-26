@@ -3,12 +3,11 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
 
 const [route, snapshot] = process.argv.slice(2);
 const reference = route === "reference";
 const createEngine = reference
-	? createDshEngine
+	? (await import("@acuo/theseus/dsh")).createDshEngine
 	: (await import("@acuo/theseus/engine")).createEngine;
 const budget = { contextTokens: 8192, outputTokens: 1024 };
 const id = { version: protocolVersion, runId: "notebook" };

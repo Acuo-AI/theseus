@@ -129,8 +129,6 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/deliverables.d.ts",
 		".build/deliverables.js",
 		".build/doctor.js",
-		".build/dsh.d.ts",
-		".build/dsh.js",
 		".build/engine-history.js",
 		".build/engine.d.ts",
 		".build/engine.js",

@@ -343,9 +343,15 @@ To remove Theseus, finish or reconcile pending operations through the original e
 
 Stop the workers. Save the host code, `package.json`, `package-lock.json` and matching archive together. Back up the sessions, run store, journals and host receipts at the same point. Try the upgrade on a copy.
 
-Keep the new archive in a separate folder, especially if two builds share a filename. In the copy of your app, run `npm install --ignore-scripts --save-exact` with the path to the new archive. Check the integrity for `node_modules/@acuo/theseus` in the updated lockfile against the builder's SHA-512 value. Run `npm ci --ignore-scripts` to check the new pin.
+Preview 3 is the last build that exports `@acuo/theseus/dsh`. Before installing preview 4, replace that import and rename `createDshEngine` to `createEngine` and `DshOptions` to `EngineOptions`. In TypeScript, use this line.
 
-For new code, import `createEngine` and the type `EngineOptions` from `@acuo/theseus/engine`. The [engine example](examples/engine.mjs) uses the same token budgets as before. Preview 4 still supports the earlier `@acuo/theseus/dsh` import, `createDshEngine` and `DshOptions`. Both imports use the native TypeScript engine. The CLI and connected model host use it too. Calling `createHarness` without an engine still selects the direct loop.
+```ts
+import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
+```
+
+In JavaScript, import just `createEngine`. You can make this change while still on preview 3. The [engine example](examples/engine.mjs) uses the same token budgets as before. The CLI and connected model host use the native TypeScript engine. Calling `createHarness` without an engine still selects the direct loop.
+
+Keep the new archive in a separate folder, especially if two builds share a filename. In the copy of your app, run `npm install --ignore-scripts --save-exact` with the path to the new archive. Check the integrity for `node_modules/@acuo/theseus` in the updated lockfile against the builder's SHA-512 value. Run `npm ci --ignore-scripts` to check the new pin.
 
 Resume with the original store and result verifier. Preview 4 reads version 1 checkpoints from all three earlier previews, including summaries, and checks them against the run, pending calls and accepted results. Resuming an outstanding approval leaves the checkpoint untouched. The next tool request saves the Theseus checkpoint with the same session identity. An unanswered approval still needs a decision. A lost reply needs the original receipt or reconciliation with the host.
 

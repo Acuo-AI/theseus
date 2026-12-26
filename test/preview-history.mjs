@@ -259,7 +259,7 @@ export function rollback(previous, current, second, native, third) {
 		assert.equal(manifest.version, record.version);
 		const nativeEngine = record === current || record === thirdPreview;
 		assert.equal(Boolean(manifest.exports["./engine"]), nativeEngine);
-		assert.ok(manifest.exports["./dsh"]);
+		assert.equal(Object.hasOwn(manifest.exports, "./dsh"), record !== current);
 		if (nativeEngine) {
 			assert.equal(
 				manifest.dependencies["@deepseek-ai/dsh-agent-loop"],
@@ -359,7 +359,7 @@ export function rollback(previous, current, second, native, third) {
 		const backup = mkdtempSync(join(area, "backup "));
 		const upgraded = join(area, "upgraded");
 		const pending = join(area, "pending");
-		let receipt;
+		const approved = join(area, "approved");
 		function worker(cwd, stage, status = 0) {
 			const child = spawnSync(
 				process.execPath,
@@ -375,12 +375,11 @@ export function rollback(previous, current, second, native, third) {
 			assert.deepEqual(read(join(cwd, "lines.json")), ["Iris"]);
 			const proof = read(join(cwd, "receipt.json"));
 			assert.equal(proof.outcome.receipt.line, 1);
-			receipt ??= proof;
-			assert.deepEqual(proof, receipt);
+			return proof;
 		}
 		install(folder, source);
 		const parity = compare(copy, native, source);
-		worker(backup, "save", 23);
+		const receipt = worker(backup, "save", 23);
 		cpSync(backup, upgraded, { recursive: true });
 		install(process.cwd(), current, true);
 		execFileSync(process.execPath, typecheck, { cwd: copy, stdio: "inherit" });
@@ -391,16 +390,28 @@ export function rollback(previous, current, second, native, third) {
 			}).trim(),
 			"12",
 		);
-		worker(upgraded, "resume");
+		assert.deepEqual(worker(upgraded, "resume"), receipt);
 		cpSync(upgraded, pending, { recursive: true });
-		worker(upgraded, "finish");
+		assert.deepEqual(worker(upgraded, "finish"), receipt);
+		let approvedReceipt;
+		if (nativeCheckpoint) {
+			cpSync(join(backup, "approval"), join(approved, "approval"), {
+				recursive: true,
+			});
+			approvedReceipt = worker(approved, "approve");
+		}
 		install(folder, source);
-		worker(pending, nativeCheckpoint ? "finish" : "incompatible");
-		worker(backup, "rollback");
 		assert.deepEqual(
-			read(join(upgraded, "receipt.json")),
-			read(join(backup, "receipt.json")),
+			worker(pending, nativeCheckpoint ? "finish" : "incompatible"),
+			receipt,
 		);
+		assert.deepEqual(worker(backup, "rollback"), receipt);
+		if (nativeCheckpoint) {
+			assert.deepEqual(worker(approved, "reopen"), approvedReceipt);
+			console.log(
+				"The approved write kept its original receipt after rollback.",
+			);
+		}
 		const lines = read(join(upgraded, "lines.json"));
 		const repeats = lines.length - new Set(lines).size;
 		console.log(

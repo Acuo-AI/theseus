@@ -40,10 +40,6 @@
 		"./engine": {
 			"types": "./.build/engine.d.ts",
 			"import": "./.build/engine.js"
-		},
-		"./dsh": {
-			"types": "./.build/dsh.d.ts",
-			"import": "./.build/dsh.js"
 		}
 	},
 	"files": [
@@ -63,8 +59,6 @@
 		".build/model-credentials.js",
 		".build/model-picker.js",
 		".build/model-discovery.js",
-		".build/dsh.d.ts",
-		".build/dsh.js",
 		".build/engine-history.js",
 		".build/engine.d.ts",
 		".build/engine.js",

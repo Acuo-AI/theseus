@@ -20,7 +20,6 @@ import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
 import { openSession, listSessions } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
-import { createDshEngine, type DshOptions } from "@acuo/theseus/dsh";
 import {
 	loadHost,
 	runHost,
@@ -55,8 +54,6 @@ export async function correct(
 
 const options: EngineOptions = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createEngine(options);
-const previous: DshOptions = options;
-createDshEngine(previous);
 let saved: RunState | undefined;
 const handler: ToolHandler = {
 	tool: {

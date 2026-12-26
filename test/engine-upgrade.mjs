@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
 import { runHost } from "@acuo/theseus/host";
 import { listSessions, openSession } from "@acuo/theseus/sessions";
 import { createRecoverableDispatcher } from "@acuo/theseus/tools";
@@ -10,13 +9,18 @@ import { call, handler, input } from "./session-host.mjs";
 
 const [stage, source = "dsh"] = process.argv.slice(2);
 const saving = stage === "save";
-const legacy =
-	source === "dsh" &&
-	(saving || stage === "rollback" || stage === "incompatible");
-const createEngine = legacy
-	? createDshEngine
+const approving = stage === "approve";
+const reopening = stage === "reopen";
+const earlier =
+	saving || reopening || stage === "rollback" || stage === "incompatible";
+const createEngine = earlier
+	? (await import("@acuo/theseus/dsh")).createDshEngine
 	: (await import("@acuo/theseus/engine")).createEngine;
-if (!legacy) assert.equal(createDshEngine, createEngine);
+if (earlier && source === "theseus")
+	assert.equal(
+		createEngine,
+		(await import("@acuo/theseus/engine")).createEngine,
+	);
 const budget = { contextTokens: 8192, outputTokens: 1024 };
 const next = { ...call, id: "b", arguments: { text: "Moss" } };
 const receipt = () => load("receipt.json");
@@ -34,7 +38,7 @@ async function exercise(directory) {
 		const append = {
 			...handler,
 			authorize(request, signal) {
-				if (saving && interrupted) return signal;
+				if (approving || (saving && interrupted)) return signal;
 				if (stage === "finish" && interrupted) {
 					assert.deepEqual(request.call, next);
 					denied = request;
@@ -42,9 +46,10 @@ async function exercise(directory) {
 				}
 			},
 			execute(request) {
-				assert.ok(saving && interrupted);
+				assert.ok(approving || (saving && interrupted));
 				assert.deepEqual(request.call, call);
-				handler.execute(request);
+				const result = handler.execute(request);
+				if (approving) return result;
 				process.exit(23);
 			},
 		};
@@ -82,7 +87,7 @@ async function exercise(directory) {
 				} else if (saving) {
 					yield { kind: "calls", calls: [call] };
 				} else {
-					assert.ok(interrupted);
+					assert.ok(approving || interrupted);
 					assert.deepEqual(turn.results[0], receipt());
 					if (stage === "resume") yield { kind: "calls", calls: [next] };
 					else yield { kind: "candidate", text: "I added Iris." };
@@ -91,6 +96,14 @@ async function exercise(directory) {
 		});
 		const host = { store, journal, engine, harness, dispatcher };
 		const before = await session.current(host);
+		if (reopening) {
+			assert.equal(before.status, "answered");
+			assert.equal(before.candidate, "I added Iris.");
+			assert.deepEqual(before.results, [receipt()]);
+			await assert.rejects(session.resume(host), /answered/);
+			assert.deepEqual(await session.current(host), before);
+			return;
+		}
 		if (!saving) {
 			assert.equal(before.status, "waiting");
 			const advanced =
@@ -109,7 +122,7 @@ async function exercise(directory) {
 			: await session.resume(host);
 		const result = await runHost(host, command);
 		const state = await session.current(host);
-		if (!interrupted || stage === "resume") {
+		if ((!interrupted && !approving) || stage === "resume") {
 			assert.equal(result.kind, "pending");
 			assert.equal(result.report.status, "needs_approval");
 			assert.deepEqual(state.pending, [interrupted ? next : call]);
@@ -152,4 +165,4 @@ async function exercise(directory) {
 }
 
 if (stage !== "incompatible") await exercise("approval");
-await exercise("interrupted");
+if (!approving && !reopening) await exercise("interrupted");
