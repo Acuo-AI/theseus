@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { background, fitHistory, size, tokens } from "../src/budget.ts";
 import { compactAction, compactConversation } from "../src/compaction.ts";
-import { createDshEngine } from "../src/dsh.ts";
+import { createEngine } from "../src/engine.ts";
 import { runHost } from "../src/host.ts";
 import {
 	createHarness,
@@ -28,6 +28,99 @@ const correction =
 const details = "Moss ships June 18. The carrier is Heron.";
 const summary = "The June shipment is with Heron. Check the corrected order.";
 const signal = new AbortController().signal;
+
+test("only verified, matching observations from the same connection return after a restart", async (t) => {
+	const { session, reopen } = fixture(t);
+	const tools = ["first", "second"].map((name) => ({
+		name,
+		description: "Read a record",
+		schema: {},
+	}));
+	const connection = { name: "archive" };
+	const calls = tools.map(({ name }) => ({ name, id: name, arguments: {} }));
+	const engine = createEngine(budget);
+	const start = await session.start(assignment, undefined, {
+		expected: [],
+		connection,
+	});
+	const results: ToolResult[] = calls.map((call) => ({
+		runId: start.runId,
+		call,
+		outcome: { kind: "value", value: call.name + " private value" },
+	}));
+	const verifyResult = (result: ToolResult) =>
+		results.some((r) => r.call.id === result.call.id);
+	const harness = createHarness({
+		engine,
+		store: session.store,
+		verifyResult,
+		async *model(turn, _, context) {
+			assert.ok(context);
+			if (!turn.results.length) {
+				yield {
+					kind: "calls",
+					calls,
+					text: "Checking both records.",
+					reasoning: "private reasoning",
+				};
+				return;
+			}
+			const limited = structuredClone(context);
+			const hidden = limited.messages.find((m) => m.callId === "second");
+			assert.ok(hidden);
+			hidden.content = "Access changed.";
+			session.recordModel(turn.runId, limited);
+			yield { kind: "candidate", text: details };
+		},
+	});
+	const observed: string[] = [];
+	for await (const event of harness.run({
+		...start,
+		version: protocolVersion,
+		instructions: "",
+		tools,
+	}))
+		observed.push(event.kind);
+	for await (const event of harness.run({
+		...start,
+		kind: "results",
+		version: protocolVersion,
+		revision: 2,
+		results,
+	}))
+		observed.push(event.kind);
+	assert.deepEqual(observed, [
+		"started",
+		"progress",
+		"calls",
+		"accepted",
+		"candidate",
+	]);
+	const restored = reopen();
+	const replay = { tools, verifyResult, connection };
+	const history = await restored.requestHistory(replay, signal);
+	assert.deepEqual(history[1], {
+		role: "assistant",
+		content: "",
+		calls: [calls[0]],
+	});
+	assert.equal(history[2].content, "first private value");
+	assert.doesNotMatch(
+		JSON.stringify(history),
+		/private reasoning|second private value|both records/,
+	);
+	for (const changed of [
+		{ verifyResult: () => false },
+		{ tools: [{ ...tools[0], description: "A replacement tool." }] },
+		{ connection: { name: "other" } },
+		{ tools: [] },
+	])
+		assert.deepEqual(
+			await restored.requestHistory({ ...replay, ...changed }, signal),
+			restored.modelHistory(),
+		);
+	assert.deepEqual((await restored.current())?.results, results);
+});
 
 function fixture(t: TestContext) {
 	const directory = mkdtempSync(join(tmpdir(), "theseus compaction "));
@@ -70,7 +163,7 @@ function fixture(t: TestContext) {
 function source(model: Model) {
 	const harness = createHarness({
 		model,
-		engine: createDshEngine(budget),
+		engine: createEngine(budget),
 		store: {
 			load: () => undefined,
 			commit: () => {
@@ -397,7 +490,7 @@ for (const automatic of [false, true]) {
 			return true;
 		};
 		function host({ store, journal }: typeof session) {
-			const engine = createDshEngine(budget);
+			const engine = createEngine(budget);
 			const harness = createHarness({
 				store,
 				engine,

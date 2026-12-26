@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createHarness, protocolVersion as version } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { openSession } from "@acuo/theseus/sessions";
 import { load, save } from "./recovery-host.mjs";
 import { adapter } from "./session-host.mjs";
@@ -21,7 +21,7 @@ const names =
 const [first, second] = names;
 const people = ["parent", ...names];
 const engine = reverse
-	? createDshEngine({ contextTokens: 8192, outputTokens: 1024 })
+	? createEngine({ contextTokens: 8192, outputTokens: 1024 })
 	: undefined;
 const marker = (name) => `private-${name}`;
 const tool = (name) => ({

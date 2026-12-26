@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHarness, protocolVersion } from "@acuo/theseus";
-import { createDshEngine } from "@acuo/theseus/dsh";
+import { createEngine } from "@acuo/theseus/engine";
 import { createDispatcher } from "@acuo/theseus/tools";
 
 const departure = "The train departure";
@@ -202,7 +202,7 @@ async function exercise(engine, test) {
 
 for (const engine of [
 	undefined,
-	createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+	createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 ]) {
 	const run = (options) => exercise(engine, options);
 	for (const time of ["08:45", "12:10"]) {

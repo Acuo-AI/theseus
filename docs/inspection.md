@@ -14,6 +14,8 @@ Automatic summaries appear with the request that needed them. Summaries you star
 
 A tool proposal explains what the model asked for. Permission can still be denied or withdrawn. An attempt starts when the dispatcher invokes the handler. A read needs a verified value. A verified write needs a matching receipt. A successful local command counts as a completed command. It counts as a write only when the host verifies a change. A user’s confirmation stays separate.
 
+For a file selection, check how many lines the reader returned or counted across. The byte count measures the UTF-8 JSON value returned by that read, including its coverage and source reference. The model can see the same value on several requests. Use the connection’s reported usage to check tokens. The report leaves out file paths, references, search text and file contents.
+
 For example, the notebook can contain two lines after the second reply is lost. The report shows two attempts and one verified write. Recovering the second receipt brings the verified count to two while the attempts stay at two. Check the line and repeated write counts against the notebook itself.
 
 ## Where the time went
@@ -29,7 +31,7 @@ A direct answer has no tool reply time. With an older conversation or an interru
 
 ## Read the totals
 
-Theseus uses the reported token total, or adds input and output when both are available. Cached and reasoning tokens are shown separately and aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
+Theseus uses the reported token total, or adds input and output when both are available. Tokens read from cache, tokens written to cache and reasoning tokens are shown separately when reported. They aren’t added a second time. A summary and a failed attempt count when the adapter reports usage for them.
 
 Each partial figure shows how many requests supplied it. Older conversations can also have gaps. A reported zero counts. A missing price stays unknown. Cost uses the amount supplied by the connection, without applying a price list or converting currencies. Treat a provider’s estimate as an estimate. Check the provider’s bill for the final charge.
 

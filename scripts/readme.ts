@@ -5,9 +5,13 @@ export function readme(target: "package" | "preview") {
 	const instructions = preview
 		? "After [verifying this folder](#try-the-standalone-preview), run the examples here."
 		: "The examples and tests come with the [standalone preview](#try-the-standalone-preview). Run these commands in that folder after verification.";
-	const examples = ["collect", "calculator", "dispatch", "dsh", "recovery"].map(
-		(name) => `node ${name}.mjs`,
-	);
+	const examples = [
+		"collect",
+		"calculator",
+		"dispatch",
+		"engine",
+		"recovery",
+	].map((name) => `node ${name}.mjs`);
 	return readFileSync("README.md", "utf8")
 		.replace(/^<h1>.*?<\/h1>/s, "# Theseus by Acuo")
 		.replace(

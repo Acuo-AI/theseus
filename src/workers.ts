@@ -7,7 +7,21 @@ import type {
 	AssignmentState,
 	Delivery,
 } from "./assignments.js";
+import { visibleMessages } from "./engine-history.ts";
+import {
+	actionOnly,
+	actionRecord,
+	currentReads,
+	fileView,
+	historyReads,
+	isFileRead,
+	recordedAction,
+	referenceFor,
+	retainHistory,
+	unavailableFile,
+} from "./file-evidence.ts";
 import type {
+	Json,
 	Model,
 	ModelContext,
 	ModelMessage,
@@ -30,6 +44,7 @@ export type WorkerOptions = Omit<
 	"store" | "model" | "recovery"
 > & {
 	parent?: ParentRequest;
+	connection?: Json;
 	recovery?: Omit<Recovery, "journal"> & { journal?: RecoveryJournal };
 	model(
 		turn: WorkerTurn,
@@ -42,7 +57,8 @@ type Session = {
 	id: string;
 	requests: ConversationQueue;
 	journal: RecoveryJournal;
-	modelHistory(): ModelMessage[];
+	history(messages?: ModelMessage[]): ModelMessage[];
+	recordModel(runId: string, context: ModelContext): void;
 	parent(id: string): ParentRequest | undefined;
 	visible(runId: string): RunState["status"] | undefined;
 };
@@ -65,10 +81,19 @@ type Grant =
 	| undefined;
 
 function evidence(saved: AssignmentState) {
+	const files = fileView(saved.current);
+	const hidden = new Set(saved.proposal?.withheld);
 	return [
 		...(saved.proposal?.evidence ?? []),
 		...(saved.proposal?.retained ?? saved.current.results),
-	];
+	].flatMap((result) => {
+		if (
+			files.eligible(result) &&
+			(!hidden.size || !hidden.has(referenceFor(result).digest))
+		)
+			return [result];
+		return actionRecord(result) ? [actionOnly(result)] : [];
+	});
 }
 
 export function bindWorker(
@@ -76,6 +101,7 @@ export function bindWorker(
 	{
 		assignmentId,
 		parent,
+		connection,
 		model,
 		recovery,
 		engine,
@@ -113,7 +139,10 @@ export function bindWorker(
 	}
 	async function verified(results: ToolResult[]) {
 		for (const result of results) {
-			if ((await verifyResult(structuredClone(result))) !== true) return false;
+			if (
+				(await verifyResult(structuredClone(recordedAction(result)))) !== true
+			)
+				return false;
 		}
 		return true;
 	}
@@ -131,22 +160,60 @@ export function bindWorker(
 		recovery: recovery && { ...recovery, journal },
 		async *model(turn, signal, context) {
 			const revision = load()?.revision;
-			await requireAccess([...turn.evidence, ...turn.results]);
+			const history = session.history(context?.history);
+			const permitted =
+				recovery?.mayShowResult && turn.tools.filter(recovery.mayShowResult);
+			if (permitted && permitted.length !== turn.tools.length) {
+				const visible = ({ call, outcome }: ToolResult) =>
+					outcome.kind !== "value" ||
+					permitted.some((tool) => tool.name === call.name);
+				turn = {
+					...turn,
+					results: turn.results.filter(visible),
+					evidence: turn.evidence.filter(visible),
+				};
+				if (context) {
+					const keep = new Set(turn.results.map(({ call }) => call.id));
+					const current =
+						context.history && visibleMessages(history, permitted);
+					retainHistory(context.history, current);
+					context = {
+						...context,
+						history: current,
+						messages: visibleMessages(context.messages, permitted, keep),
+					};
+				}
+			}
+			const results = [...turn.evidence, ...turn.results];
+			await requireAccess(results.filter((result) => !isFileRead(result)));
+			const current = currentReads(
+				results,
+				verifyResult,
+				signal,
+				true,
+				historyReads(context?.history),
+			);
+			if (current && !(await current())) {
+				yield { kind: "candidate", text: unavailableFile };
+				return;
+			}
 			const latest = load();
 			if (
 				!signal.aborted &&
 				latest?.current.runId === turn.runId &&
 				latest.revision === revision
-			)
+			) {
+				if (context) session.recordModel(turn.runId, context);
 				yield* model(
 					{
 						...turn,
 						sessionId: session.id,
-						history: session.modelHistory(),
+						history: context?.history ?? history,
 					},
 					signal,
 					context,
 				);
+			}
 		},
 	})({
 		assignmentId,
@@ -159,14 +226,33 @@ export function bindWorker(
 		},
 	});
 
-	async function publish(answer: Answer) {
-		const saved = load();
-		if (
-			!saved ||
-			!(await verified(evidence(saved))) ||
-			!(await assignment.isCurrent(answer))
-		)
+	async function currentAnswer(
+		answer: Answer,
+		saved = load(),
+		confirmed?: Parameters<typeof assignment.isCurrent>[1],
+	) {
+		if (!saved) return false;
+		const results = evidence(saved);
+		if (answer.text !== unavailableFile && !(await verified(results)))
 			return false;
+		const allowed = recovery?.mayShowResult;
+		return (
+			(await assignment.isCurrent(answer, confirmed)) &&
+			(answer.text === unavailableFile ||
+				!allowed ||
+				results.every(
+					({ call, outcome }) =>
+						outcome.kind !== "value" ||
+						saved.current.tools.some(
+							(tool) => tool.name === call.name && allowed(tool),
+						),
+				)) &&
+			saved.revision === load()?.revision
+		);
+	}
+
+	async function publish(answer: Answer) {
+		if (!(await currentAnswer(answer))) return false;
 		if (session.visible(answer.runId) === "running") requests.deliver(answer);
 		return session.visible(answer.runId) === "answered";
 	}
@@ -189,11 +275,23 @@ export function bindWorker(
 				: saved?.current.runId === command.runId &&
 					saved.current.revision === command.revision;
 		if (matches && command.kind !== "cancel") {
-			if (command.kind === "resume" && saved && !saved.previous.length)
-				await requireAccess(saved.current.results);
+			if (
+				command.kind === "resume" &&
+				saved &&
+				!saved.previous.length &&
+				saved.current.status !== "answered"
+			)
+				await requireAccess(
+					evidence(saved).filter((result) => !isFileRead(result)),
+				);
 			const runId =
 				command.kind === "correct" ? command.nextRunId : command.runId;
-			await requests.bind({ engine, journal }, runId, saved);
+			await requests.bind(
+				{ engine, journal },
+				runId,
+				saved,
+				connection === undefined ? undefined : { connection, expected: [] },
+			);
 		}
 		for await (const event of assignment.run(command)) {
 			if (event.kind !== "candidate" || (await publish(event)))
@@ -209,8 +307,18 @@ export function bindWorker(
 		if (!saved) throw new Error("Choose a saved assignment.");
 		const { version, runId, status } = saved.current;
 		if (status === "answered") {
-			const answer = await retryDelivery(runId);
-			if (answer) yield answer;
+			const answer = await assignment.retryDelivery(runId);
+			if (answer) {
+				if (answer.kind !== "saved" || (await publish(answer)))
+					yield scoped(answer);
+			} else {
+				yield* run({
+					version,
+					runId,
+					revision: saved.current.revision,
+					kind: "resume",
+				});
+			}
 			return;
 		}
 		if (status === "cancelled") throw new Error("This assignment was stopped.");
@@ -266,7 +374,8 @@ export function bindWorker(
 		if (
 			!revision ||
 			saved?.current.status !== "answered" ||
-			!(await assignment.isCurrent(reply))
+			(source && reply.text === unavailableFile) ||
+			!(await currentAnswer(reply, saved))
 		)
 			return;
 		const results = evidence(saved);
@@ -275,14 +384,9 @@ export function bindWorker(
 			results.find(
 				(item) =>
 					item.runId === source.runId &&
-					isDeepStrictEqual(item.call, source.call),
+					isDeepStrictEqual(recordedAction(item).call, source.call),
 			);
-		if (
-			(source && !result) ||
-			!(await verified(results)) ||
-			saved.revision !== load()?.revision
-		)
-			return;
+		if (source && !result) return;
 		const grant = await authorize(
 			structuredClone({
 				parent: target,
@@ -310,8 +414,8 @@ export function bindWorker(
 						receipt: structuredClone(grant.outcome.receipt),
 					};
 		if (
-			!(await verified(results)) ||
-			!(await assignment.isCurrent(reply)) ||
+			(await pending()) !== revision ||
+			!(await currentAnswer(reply, saved)) ||
 			(await pending()) !== revision ||
 			saved.revision !== load()?.revision ||
 			access.aborted
@@ -335,7 +439,11 @@ export function bindWorker(
 		retryDelivery,
 		handoff,
 		async isCurrent(...args: Parameters<typeof assignment.isCurrent>) {
-			return owns(args[0]) && assignment.isCurrent(...args);
+			const event = args[0];
+			if (!owns(event)) return false;
+			if (event.kind === "candidate" || event.kind === "saved")
+				return currentAnswer(event, load(), args[1]);
+			return assignment.isCurrent(...args);
 		},
 		dispatcher: dispatcher && {
 			discover: dispatcher.discover,

@@ -1,4 +1,30 @@
+import {
+	checkDeliveries,
+	priorFacts,
+	type CheckedPolicy,
+} from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
+import {
+	actionOnly,
+	actionRecord,
+	answerReads,
+	carryInputs,
+	closeDependencies,
+	currentReads,
+	type Dependency,
+	fileView,
+	hasFileReads,
+	inheritReads,
+	isFileRead,
+	proposalInput,
+	readAccess,
+	readHistory,
+	recordBatch,
+	referenceFor,
+	savePreviousInputs,
+	suppliedReads,
+	unavailableFile,
+} from "./file-evidence.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -9,6 +35,7 @@ import {
 	type Model,
 	type ModelContext,
 	type RunState,
+	type Tool,
 	type ToolResult,
 	type Turn,
 } from "./index.ts";
@@ -33,9 +60,12 @@ export type AssignmentState = {
 	proposal?: {
 		evidence: ToolResult[];
 		retained?: ToolResult[];
+		withheld?: string[];
 		checkpoint?: RunState["checkpoint"];
 	};
 	restored?: number;
+	answerInputs?: RunState["fileDependencies"];
+	reviewDelivery?: true;
 	replaced?: RunState["pending"];
 };
 export interface AssignmentStore {
@@ -51,7 +81,9 @@ export interface AssignmentOptions extends Omit<Adapters, "model" | "store"> {
 		context?: ModelContext,
 	): ReturnType<Model>;
 	applies(request: ToolRequest, input: string): Awaitable<boolean>;
-	recovery?: Omit<RecoveryOptions, "store" | "verifyResult">;
+	recovery?: Omit<RecoveryOptions, "store" | "verifyResult"> & {
+		mayShowResult?(definition: Tool): boolean;
+	};
 }
 
 export type AssignmentCommand =
@@ -97,6 +129,26 @@ function proposalEvidence(record: AssignmentState) {
 		...proposal.evidence,
 		...(proposal.retained ?? record.current.results),
 	];
+}
+
+function withPending(run: RunState, evidence: ToolResult[]) {
+	if (!run.pending.length) return run;
+	const pending = run.pending.map(
+		(call): ToolResult =>
+			evidence.find(
+				(result) =>
+					result.runId === run.runId && isDeepStrictEqual(result.call, call),
+			) ?? {
+				runId: run.runId,
+				call,
+				outcome: { kind: "failed", reason: unavailableFile },
+			},
+	);
+	return {
+		...run,
+		...recordBatch(run, pending),
+		results: [...run.results, ...pending],
+	};
 }
 
 function checkRecord(record: AssignmentState, id: string) {
@@ -145,6 +197,11 @@ function checkRecord(record: AssignmentState, id: string) {
 	if (record.proposal) {
 		if (
 			!Array.isArray(record.proposal.evidence) ||
+			(record.proposal.withheld !== undefined &&
+				(!Array.isArray(record.proposal.withheld) ||
+					!record.proposal.withheld.every(
+						(entry) => typeof entry === "string",
+					))) ||
 			(!record.proposal.evidence.length && !record.current.results.length) ||
 			(record.proposal.retained !== undefined &&
 				(!Array.isArray(record.proposal.retained) ||
@@ -174,11 +231,21 @@ function checkRecord(record: AssignmentState, id: string) {
 function withEvidence(
 	context: ModelContext | undefined,
 	evidence: ToolResult[],
+	tools: Tool[],
+	mayShowResult?: (definition: Tool) => boolean,
 ) {
 	if (!context || !evidence.length || context.purpose !== "conversation")
 		return context;
+	if (mayShowResult) {
+		evidence = evidence.filter(
+			({ call, outcome }) =>
+				outcome.kind !== "value" ||
+				tools.some((tool) => tool.name === call.name && mayShowResult(tool)),
+		);
+		if (!evidence.length) return context;
+	}
 	const messages = context.messages.slice();
-	const index = messages.findLastIndex((m) => m.role === "user");
+	const index = messages.findIndex((m) => m.role === "user");
 	messages.splice(index < 0 ? messages.length : index, 0, {
 		role: "user",
 		content:
@@ -198,19 +265,21 @@ function assignmentEngine(
 	engine: Engine | undefined,
 	local: AbortSignal,
 	restored: number,
+	visible: (result: ToolResult) => ToolResult,
+	mayShowResult?: (definition: Tool) => boolean,
 ) {
 	if (!engine) return;
 	const continued: Engine = (turn, model, signal, session) => {
 		const combined = AbortSignal.any([signal, local]);
 		if (!restored) return engine(turn, model, combined, session);
-		const prior = turn.results.slice(0, restored);
+		const prior = turn.results.slice(0, restored).map(visible);
 		return engine(
 			{ ...turn, results: turn.results.slice(restored) },
 			(next, active, context) =>
 				model(
 					{ ...next, results: [...prior, ...next.results] },
 					active,
-					withEvidence(context, prior),
+					withEvidence(context, prior, next.tools, mayShowResult),
 				),
 			combined,
 			session,
@@ -218,7 +287,7 @@ function assignmentEngine(
 	};
 	continued.validate = (state) =>
 		engine.validate?.({ ...state, results: state.results.slice(restored) });
-	return continued;
+	return inheritReads(engine, continued);
 }
 
 export function createAssignment(options: AssignmentOptions) {
@@ -302,6 +371,218 @@ export function createAssignment(options: AssignmentOptions) {
 		if (saved?.current.runId === runId) return saved.current;
 	}
 
+	function externalInputs(saved: AssignmentState, signal: AbortSignal) {
+		const { version, runId, input, instructions, tools } = saved.current;
+		const turn = { version, runId, input, instructions, tools, results: [] };
+		let source: ReturnType<typeof suppliedReads>;
+		return async (key: Dependency, earlier = false) => {
+			try {
+				source ??= suppliedReads(adapters.engine, turn, signal);
+				const records = await (await source)?.(key);
+				if (!records?.length) return false;
+				for (const { result } of records) {
+					const tool = tools.find((item) => item.name === result.call.name);
+					if (
+						!tool ||
+						(recovery?.mayShowResult && !recovery.mayShowResult(tool))
+					)
+						return false;
+					if (
+						earlier &&
+						!(await applies(
+							structuredClone({ runId: result.runId, call: result.call }),
+							input,
+						))
+					)
+						return false;
+				}
+				const check = currentReads(
+					[],
+					adapters.verifyResult,
+					signal,
+					true,
+					undefined,
+					records,
+				);
+				return !!check && check();
+			} catch {
+				signal.throwIfAborted();
+				return false;
+			}
+		};
+	}
+
+	const protectedActions = new WeakSet<ToolResult>();
+	function withheld(results: ToolResult[]) {
+		return results.flatMap((result) =>
+			protectedActions.has(result) ? [referenceFor(result).digest] : [],
+		);
+	}
+	function safeResult(result: ToolResult) {
+		return protectedActions.has(result) ? actionOnly(result) : result;
+	}
+
+	async function originalGroups(state: RunState) {
+		const { runId, results } = state;
+		if (
+			!recovery ||
+			state.fileBatches?.length ||
+			results.length < 2 ||
+			!hasFileReads(results)
+		)
+			return state;
+		const fileBatches: string[][] = [];
+		for (let offset = 0; offset < results.length; ) {
+			const batch = await recovery.journal.load(runId, offset);
+			if (
+				batch?.runId === runId &&
+				batch.offset === offset &&
+				batch.entries.length &&
+				batch.entries.every(({ call }, index) =>
+					isDeepStrictEqual(call, results[offset + index]?.call),
+				)
+			) {
+				fileBatches.push(batch.entries.map(({ call }) => call.id));
+				offset += batch.entries.length;
+			} else offset++;
+		}
+		return fileBatches.length ? { ...state, fileBatches } : state;
+	}
+
+	function usesFiles(run: RunState) {
+		return (
+			run.fileInputs?.length ||
+			run.fileDependencies?.length ||
+			hasFileReads(run.results)
+		);
+	}
+
+	async function supported(
+		saved: AssignmentState,
+		evidence: ToolResult[],
+		signal: AbortSignal,
+	) {
+		const attempts = [...saved.previous, saved.current];
+		if (!hasFileReads(evidence) && !attempts.some(usesFiles)) return evidence;
+		const identity = (result: ToolResult) =>
+			JSON.stringify([result.runId, result.call.id]);
+		const verified = new Map(
+			evidence.map((result) => [identity(result), result]),
+		);
+		const available = new Set<string>();
+		const local = new Set(attempts.map((item) => item.runId));
+		const verifyInput = externalInputs(saved, signal);
+		const authorize = readAccess(adapters.engine, saved.current, signal);
+		const keep = new Map<ToolResult, ToolResult>();
+		for (const run of attempts) {
+			const state = withPending(await originalGroups(run), evidence);
+			const view = fileView(state);
+			for (const [index, result] of state.results.entries()) {
+				const item = verified.get(identity(result));
+				if (!item || !isDeepStrictEqual(item.call, result.call)) continue;
+				if (
+					run === saved.current &&
+					index >= (saved.restored ?? 0) &&
+					view.retired.has(result)
+				) {
+					keep.set(item, item);
+					continue;
+				}
+				if (isFileRead(result)) {
+					const tool = run.tools.find((tool) => tool.name === result.call.name);
+					if (
+						!tool ||
+						!saved.current.tools.some((entry) =>
+							isDeepStrictEqual(entry, tool),
+						) ||
+						(recovery?.mayShowResult && !recovery.mayShowResult(tool)) ||
+						(authorize && !(await authorize(result, tool)))
+					)
+						continue;
+				}
+				const sources = view.origins(index);
+				for (const key of sources ?? [])
+					if (
+						!available.has(key.digest) &&
+						!local.has(key.runId) &&
+						(await verifyInput(key, run !== saved.current))
+					)
+						available.add(key.digest);
+				if (!sources?.every((source) => available.has(source.digest))) {
+					if (actionRecord(item)) {
+						const receipt = { ...item };
+						if (Object.keys(item.call.arguments).length)
+							protectedActions.add(receipt);
+						keep.set(item, receipt);
+					}
+					continue;
+				}
+				carryInputs(item, sources);
+				available.add(referenceFor(item).digest);
+				keep.set(item, item);
+			}
+		}
+		return evidence.flatMap((result) => keep.get(result) ?? []);
+	}
+
+	async function currentDelivery(saved: AssignmentState) {
+		const {
+			deliveries,
+			version,
+			runId,
+			input,
+			instructions,
+			tools,
+			results,
+			revision,
+		} = saved.current;
+		const policy = adapters.answers;
+		if (!policy) return !deliveries;
+		if (deliveries && !deliveries.length) return false;
+		const visible = saved.proposal?.retained ?? results;
+		const files = fileView(saved.current);
+		const turn = {
+			version,
+			runId,
+			input,
+			instructions,
+			tools,
+			results: visible.flatMap((result) =>
+				files.eligible(result)
+					? [safeResult(result)]
+					: actionRecord(result)
+						? [actionOnly(result)]
+						: [],
+			),
+		};
+		const signal = active.controller.signal;
+		try {
+			const subjects = structuredClone(policy.subjects(structuredClone(turn)));
+			if (!deliveries) {
+				if (subjects.some((item) => item.kind === "deliverable")) return false;
+			} else {
+				const checked = await checkDeliveries(policy, subjects, turn, signal);
+				if (
+					!isDeepStrictEqual(deliveries, checked) ||
+					(await current(runId))?.revision !== revision
+				)
+					return false;
+			}
+			if (
+				saved.answerInputs?.length ||
+				usesFiles(saved.current) ||
+				(saved.proposal && saved.previous.some(usesFiles)) ||
+				hasFileReads(saved.proposal?.evidence ?? [])
+			)
+				return validProposal(saved);
+			return true;
+		} catch (error) {
+			if (signal.aborted || (await current(runId))?.revision !== revision)
+				return false;
+			throw error;
+		}
+	}
+
 	async function isCurrent(
 		event: AssignmentEvent | Delivery,
 		verified?: (previous: ToolResult[]) => void,
@@ -324,7 +605,9 @@ export function createAssignment(options: AssignmentOptions) {
 			if (
 				!saved ||
 				state.status !== "suspended" ||
-				!isDeepStrictEqual(saved.unresolved, event.request)
+				!isDeepStrictEqual(saved.unresolved, event.request) ||
+				(await supported(saved, event.evidence, new AbortController().signal))
+					.length !== event.evidence.length
 			)
 				return false;
 			try {
@@ -336,6 +619,12 @@ export function createAssignment(options: AssignmentOptions) {
 					);
 					for (const result of event.evidence) {
 						const { runId, call } = result;
+						if (
+							isFileRead(result) &&
+							runId !== state.runId &&
+							!(await applies(structuredClone({ runId, call }), state.input))
+						)
+							return false;
 						const checked = await inspect.check({ runId, call });
 						if (
 							checked
@@ -367,7 +656,10 @@ export function createAssignment(options: AssignmentOptions) {
 		if (saved && !(await validProposal(saved))) return false;
 		if (
 			(event.kind === "candidate" || event.kind === "saved") &&
-			(state.status !== "answered" || state.candidate !== event.text)
+			(state.status !== "answered" ||
+				state.candidate !== event.text ||
+				!saved ||
+				!(await currentDelivery(saved)))
 		)
 			return false;
 		if (typeof verified === "function" && saved?.previous.length) {
@@ -379,9 +671,11 @@ export function createAssignment(options: AssignmentOptions) {
 				);
 				if ((await current(state.runId))?.revision !== state.revision)
 					return false;
-				verified(evidence.filter((item) => item.runId !== state.runId));
+				verified(
+					evidence.filter((item) => item.runId !== state.runId).map(safeResult),
+				);
 			} else if (saved.proposal)
-				verified(structuredClone(saved.proposal.evidence));
+				verified(structuredClone(saved.proposal.evidence.map(safeResult)));
 		}
 		return true;
 	}
@@ -408,7 +702,8 @@ export function createAssignment(options: AssignmentOptions) {
 		if (
 			status === "answered" &&
 			typeof candidate === "string" &&
-			(await validProposal(saved))
+			(await validProposal(saved)) &&
+			(await currentDelivery(saved))
 		)
 			return {
 				...position(saved.current),
@@ -594,6 +889,7 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		signal: AbortSignal,
 		recheck?: ToolResult[] | "journal",
+		pendingCalls?: RunState["pending"],
 	) {
 		const snapshots: {
 			runId: string;
@@ -697,19 +993,17 @@ export function createAssignment(options: AssignmentOptions) {
 		async function collect(retry?: ToolRequest) {
 			const evidence: ToolResult[] = [];
 			const checked = retry && (await checkRequested(retry, false));
-			function blocked(request: ToolRequest) {
+			async function blocked(request: ToolRequest) {
 				for (const result of checked?.results ?? []) {
 					if (!evidence.includes(result)) evidence.push(result);
 				}
-				return { evidence, request };
+				return { evidence: await supported(saved, evidence, signal), request };
 			}
 			const attempts = [...saved.previous];
 			if (saved.previous.length || saved.restored)
 				attempts.push({
 					...saved.current,
-					results: saved.previous.length
-						? saved.current.results
-						: restoredResults(saved),
+					results: saved.current.results,
 					pending: [],
 				});
 			for (const previous of attempts) {
@@ -740,7 +1034,14 @@ export function createAssignment(options: AssignmentOptions) {
 						}
 						return blocked(request);
 					}
-					if ((await adapters.verifyResult(structuredClone(result))) === true)
+					if (
+						(await adapters.verifyResult(
+							proposalInput(result, pendingCalls),
+							runId === saved.current.runId
+								? readHistory(result, () => previous.results.slice(index + 1))
+								: undefined,
+						)) === true
+					)
 						evidence.push(result);
 					else if (result.outcome.kind !== "value") return blocked(request);
 				}
@@ -779,7 +1080,10 @@ export function createAssignment(options: AssignmentOptions) {
 					if (result) evidence.push(result);
 				}
 			}
-			return { evidence, request: undefined };
+			return {
+				evidence: await supported(saved, evidence, signal),
+				request: undefined,
+			};
 		}
 		return {
 			unchanged,
@@ -803,9 +1107,10 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		evidence: ToolResult[] | "journal",
 		signal: AbortSignal,
+		pending = saved.current.pending,
 	) {
 		for (;;) {
-			const inspect = inspection(saved, signal, evidence);
+			const inspect = inspection(saved, signal, evidence, pending);
 			const checked = await inspect.collect();
 			if (await inspect.unchanged()) return checked;
 		}
@@ -813,14 +1118,51 @@ export function createAssignment(options: AssignmentOptions) {
 
 	async function validProposal(saved: AssignmentState) {
 		const state = saved.current;
+		const sources = [
+			...(state.fileDependencies ?? []),
+			...(saved.answerInputs ?? []),
+		];
+		const checkFiles =
+			!saved.proposal &&
+			(state.pending.length || state.status === "answered") &&
+			state.candidate !== unavailableFile &&
+			hasFileReads(state.results);
+		const history =
+			(state.pending.length || state.status === "answered") &&
+			state.candidate !== unavailableFile &&
+			sources.length;
 		const journal =
 			saved.previous.length &&
 			state.pending.length &&
 			state.status !== "cancelled" &&
 			recovery?.journal;
-		if (!saved.proposal && !journal) return true;
+		if (!saved.proposal && !journal && !checkFiles && !history) return true;
 		const signal = new AbortController().signal;
 		try {
+			if (history) {
+				const { expired } = fileView(state);
+				const check = externalInputs(saved, signal);
+				for (const key of sources) {
+					if (!expired.has(key.digest) && !(await check(key))) return false;
+				}
+			}
+			if (checkFiles) {
+				const view = fileView(state);
+				for (const result of state.results) {
+					if (view.retired.has(result) || !isFileRead(result)) continue;
+					if (
+						(await adapters.verifyResult(
+							proposalInput(result, state.pending),
+						)) !== true
+					)
+						return false;
+				}
+				if (
+					(await supported(saved, state.results, signal)).length !==
+					state.results.length
+				)
+					return false;
+			}
 			if (journal) {
 				const batch = await journal.load(state.runId, state.results.length);
 				const stored = new Set(
@@ -843,8 +1185,17 @@ export function createAssignment(options: AssignmentOptions) {
 			if (saved.proposal) {
 				const evidence = proposalEvidence(saved);
 				const checked = await review(saved, evidence, signal);
-				if (checked.request || !isDeepStrictEqual(checked.evidence, evidence))
+				if (
+					checked.request ||
+					!isDeepStrictEqual(checked.evidence, evidence) ||
+					!isDeepStrictEqual(
+						withheld(checked.evidence),
+						saved.proposal.withheld ?? [],
+					)
+				)
 					return false;
+				for (const [index, item] of checked.evidence.entries())
+					if (protectedActions.has(item)) protectedActions.add(evidence[index]);
 			}
 		} catch (error) {
 			if (
@@ -889,6 +1240,7 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		suspend = false,
 		retry?: ToolRequest,
+		reviewDelivery = false,
 	): AsyncGenerator<AssignmentEvent, void> {
 		const prior = saved.current;
 		const next: RunState = {
@@ -901,6 +1253,7 @@ export function createAssignment(options: AssignmentOptions) {
 			revision: saved.revision + 1,
 			current: next,
 			previous: saved.previous,
+			...(reviewDelivery ? { reviewDelivery: true } : {}),
 			...(saved.restored ? { restored: saved.restored } : {}),
 		};
 		let retained: ToolResult[] = [];
@@ -923,13 +1276,20 @@ export function createAssignment(options: AssignmentOptions) {
 		}
 		if (!updated.unresolved) {
 			delete next.candidate;
+			delete next.deliveries;
 			delete next.checkpoint;
 			next.pending = [];
+			if (retained.length) Object.assign(next, recordBatch(prior, retained));
+			else if (prior.pending.length && next.fileInputs)
+				next.fileInputs = next.fileInputs.filter(
+					({ first }) => first !== prior.pending[0].id,
+				);
 			if (prior.results.length || retained.length) {
 				next.results = [...prior.results, ...retained];
 				updated.restored = next.results.length;
 			} else if (saved.proposal?.checkpoint !== undefined)
 				next.checkpoint = saved.proposal.checkpoint;
+			closeDependencies(next);
 		}
 		if (!(await persist(updated, new AbortController(), true)))
 			throw new Error("Stale revision. Reload this assignment.");
@@ -945,7 +1305,11 @@ export function createAssignment(options: AssignmentOptions) {
 				assignmentId,
 				kind: "unresolved" as const,
 				request: updated.unresolved,
-				evidence: [...proof.evidence, ...retained],
+				evidence: await supported(
+					updated,
+					[...proof.evidence, ...retained],
+					new AbortController().signal,
+				),
 			};
 			if (await isCurrent(event)) yield event;
 			else if ((await current(next.runId))?.revision === next.revision)
@@ -983,6 +1347,14 @@ export function createAssignment(options: AssignmentOptions) {
 					!(await validProposal(original))))
 		) {
 			yield* rewind(original, command.kind === "suspend");
+			return;
+		}
+		if (
+			original?.current.status === "answered" &&
+			(command.kind === "resume" || command.kind === "suspend") &&
+			!(await currentDelivery(original))
+		) {
+			yield* rewind(original, command.kind === "suspend", undefined, true);
 			return;
 		}
 		if (command.kind === "retryReceipt") {
@@ -1032,8 +1404,25 @@ export function createAssignment(options: AssignmentOptions) {
 		let prefix =
 			original?.current.runId === runId ? restoredResults(original) : [];
 		let evidence: ToolResult[] = [];
+		let presented: ToolResult[] = [];
 		const previousEvidence = () =>
 			evidence.filter((item) => item.runId !== runId);
+		function present(result: ToolResult) {
+			if (
+				actionRecord(result) &&
+				evidence.some(
+					(item) =>
+						item.runId === result.runId &&
+						item.call.id === result.call.id &&
+						protectedActions.has(item),
+				)
+			)
+				return actionOnly(result);
+			return result;
+		}
+		function presentedTurn(turn: Turn) {
+			return { ...turn, results: turn.results.map(present) };
+		}
 		const retained = () => evidence.filter((item) => item.runId === runId);
 		let modelRevision: number;
 		let unresolved = original?.unresolved;
@@ -1046,7 +1435,7 @@ export function createAssignment(options: AssignmentOptions) {
 		];
 		let rebuild = false;
 		if (
-			original?.previous.length &&
+			(original?.previous.length || original?.restored) &&
 			(action.kind === "resume" || action.kind === "results")
 		) {
 			const { current } = original;
@@ -1056,28 +1445,45 @@ export function createAssignment(options: AssignmentOptions) {
 					: prefix.length;
 			if (count) {
 				const verified = await inspection(
-					{ ...original, previous: [], restored: count },
+					{
+						...original,
+						current: { ...current, results: current.results.slice(0, count) },
+						previous: current.fileInputs?.some((item) => item.previous?.length)
+							? original.previous
+							: [],
+						restored: count,
+					},
 					controller.signal,
 					"journal",
 				).collect();
-				visible = verified.evidence.filter((item) =>
+				const currentEvidence = verified.evidence.filter(
+					(item) => item.runId === runId,
+				);
+				visible = currentEvidence.filter((item) =>
 					prefix.some((r) => r.call.id === item.call.id),
 				);
 				if (
 					count > prefix.length &&
-					!isDeepStrictEqual(verified.evidence, view(current))
+					!isDeepStrictEqual(currentEvidence, view(current))
 				) {
 					rebuild = true;
 					prefix = current.results;
-					visible = verified.evidence;
+					visible = currentEvidence;
 				}
 			}
 		}
 		let interrupted: AssignmentState | undefined;
-		async function changed(saved: AssignmentState) {
+		async function changed(
+			saved: AssignmentState,
+			pending?: RunState["pending"],
+		) {
 			if (!evidence.length && !prefix.length) return false;
-			const checked = await review(saved, evidence, controller.signal);
-			if (!checked.request && isDeepStrictEqual(checked.evidence, evidence))
+			const checked = await review(saved, evidence, controller.signal, pending);
+			if (
+				!checked.request &&
+				isDeepStrictEqual(checked.evidence, evidence) &&
+				isDeepStrictEqual(withheld(checked.evidence), withheld(evidence))
+			)
 				return false;
 			evidence = checked.evidence;
 			unresolved = checked.request;
@@ -1085,29 +1491,62 @@ export function createAssignment(options: AssignmentOptions) {
 			return true;
 		}
 		const { answers } = adapters;
+		const reviewDelivery =
+			original?.reviewDelivery && original.current.runId === runId;
+		const refresh: Engine = async function* () {
+			yield { kind: "candidate", text: "I can’t confirm delivery." };
+		};
+		const checkedAnswers: CheckedPolicy | undefined = answers && {
+			[priorFacts]: () => previousEvidence().map(safeResult),
+			subjects: (turn) => answers.subjects(presentedTurn(turn)),
+			claims: (text, turn) =>
+				reviewDelivery ? undefined : answers.claims(text, presentedTurn(turn)),
+			inspectDelivery:
+				answers.inspectDelivery &&
+				((target, turn, signal) =>
+					answers.inspectDelivery?.(
+						target,
+						presentedTurn(turn),
+						AbortSignal.any([signal, controller.signal]),
+					)),
+			correct:
+				!reviewDelivery && answers.correct
+					? (request, signal) =>
+							answers.correct?.(
+								{ ...request, turn: presentedTurn(request.turn) },
+								AbortSignal.any([signal, controller.signal]),
+							)
+					: undefined,
+		};
+		const delivery = { [answerReads]: [] as Dependency[] };
 		const worker = createHarness({
 			...adapters,
-			engine: assignmentEngine(
-				adapters.engine,
-				controller.signal,
-				visible.length,
-			),
-			answers: answers?.correct
-				? {
-						subjects: (turn) => answers.subjects(turn),
-						claims: (text, turn) => answers.claims(text, turn),
-						correct: (request, signal) =>
-							answers.correct?.(
-								request,
-								AbortSignal.any([signal, controller.signal]),
-							),
-					}
-				: answers,
+			engine: reviewDelivery
+				? refresh
+				: assignmentEngine(
+						adapters.engine,
+						controller.signal,
+						visible.length,
+						present,
+						recovery?.mayShowResult,
+					),
+			answers: checkedAnswers,
 			store: {
+				...delivery,
 				async load(id) {
 					const state = await current(id);
 					if (!state || !prefix.length) return state;
 					const projected = { ...state, results: view(state) };
+					if (projected.fileDependencies && prefix.length !== visible.length)
+						projected.fileDependencies = projected.fileDependencies.map(
+							(key) =>
+								key.position >= prefix.length
+									? {
+											...key,
+											position: key.position - prefix.length + visible.length,
+										}
+									: key,
+						);
 					if (rebuild && state.revision === original?.current.revision)
 						delete projected.checkpoint;
 					return projected;
@@ -1124,6 +1563,15 @@ export function createAssignment(options: AssignmentOptions) {
 							...next,
 							results: [...prefix, ...next.results.slice(visible.length)],
 						};
+						if (next.fileDependencies && prefix.length !== visible.length)
+							next.fileDependencies = next.fileDependencies.map((key) =>
+								key.position >= visible.length
+									? {
+											...key,
+											position: key.position - visible.length + prefix.length,
+										}
+									: key,
+							);
 					}
 					const saved = await load();
 					const revision = saved?.revision ?? 0;
@@ -1136,7 +1584,7 @@ export function createAssignment(options: AssignmentOptions) {
 						if (
 							saved.current.status === "running" &&
 							(next.status === "waiting" || next.status === "answered") &&
-							(await changed(saved))
+							(await changed(saved, next.pending))
 						)
 							return false;
 					} else if (command.kind === "correct") {
@@ -1161,14 +1609,24 @@ export function createAssignment(options: AssignmentOptions) {
 						(evidence.length || prefix.length)
 					) {
 						proposal = { evidence: previousEvidence() };
+						const hidden = withheld(evidence);
+						if (hidden.length) proposal.withheld = hidden;
+						if (next.pending.length) savePreviousInputs(next, presented);
 						if (next.results.length) proposal.retained = retained();
 						if (saved?.current.checkpoint !== undefined)
 							proposal.checkpoint = saved.current.checkpoint;
 					}
-					const state = {
+					const state: AssignmentState = {
 						assignmentId,
 						revision: revision + 1,
 						current: next,
+						...(next.status === "answered" && delivery[answerReads].length
+							? { answerInputs: delivery[answerReads] }
+							: {}),
+						...(reviewDelivery &&
+						(next.status === "running" || next.status === "suspended")
+							? { reviewDelivery: true }
+							: {}),
 						...(previous && prefix.length ? { restored: prefix.length } : {}),
 						...(previous &&
 						saved?.replaced &&
@@ -1201,14 +1659,16 @@ export function createAssignment(options: AssignmentOptions) {
 					signal.aborted
 				)
 					return;
+				presented = previousEvidence();
+				const prior = structuredClone(presented).map(present);
 				yield* model(
 					{
-						...turn,
+						...presentedTurn(turn),
 						assignmentId,
-						evidence: structuredClone(previousEvidence()),
+						evidence: prior,
 					},
 					AbortSignal.any([signal, controller.signal]),
-					withEvidence(context, previousEvidence()),
+					withEvidence(context, prior, turn.tools, recovery?.mayShowResult),
 				);
 			},
 		});
@@ -1230,6 +1690,11 @@ export function createAssignment(options: AssignmentOptions) {
 					yield* rewind(saved);
 					return;
 				}
+				if (event.kind === "candidate" && !(await currentDelivery(saved))) {
+					if ((await current(runId))?.revision !== modelRevision) break;
+					yield* rewind(saved, !!reviewDelivery, undefined, true);
+					return;
+				}
 				const inspect = inspection(saved, controller.signal);
 				const requested =
 					command.kind === "retryReceipt" && event.kind === "resumed"
@@ -1238,10 +1703,18 @@ export function createAssignment(options: AssignmentOptions) {
 				if (requested) await inspect.retry(requested);
 				if (requested && (await current(runId))?.revision !== modelRevision)
 					break;
+				if (
+					event.kind === "progress" &&
+					(hasFileReads(evidence) ||
+						saved.previous.some(usesFiles) ||
+						usesFiles(saved.current)) &&
+					(await changed(saved))
+				)
+					break;
 				yield { ...event, assignmentId };
 				if (
 					saved.current.status !== "running" ||
-					!saved.previous.length ||
+					(!saved.previous.length && !saved.restored) ||
 					(await current(runId))?.revision !== modelRevision
 				)
 					continue;

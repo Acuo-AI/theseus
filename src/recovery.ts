@@ -1,4 +1,5 @@
 import { activeInspection } from "./inspection.ts";
+import { readHistory } from "./file-evidence.ts";
 import { isDeepStrictEqual } from "node:util";
 import type {
 	Adapters,
@@ -498,7 +499,7 @@ export function recoverySession(
 		index: number,
 		result: ToolResult,
 	): Promise<Halt | undefined> {
-		if (await verify(result)) return;
+		if (await verify(result, index)) return;
 		return (await remember(index, "unexpected")) ? "unexpected" : "stale";
 	}
 
@@ -655,7 +656,7 @@ export function recoverySession(
 		} else if (entry.kind === "stored") {
 			const result = restored(entry, request);
 			if (!scope) return (await recheck(index, result)) ?? result;
-			if (await verify(result)) {
+			if (await verify(result, index)) {
 				if ((!retry && !wasWaiting(request)) || !negative(result))
 					return result;
 				report = result;
@@ -797,10 +798,25 @@ export function recoverySession(
 		};
 	}
 
-	async function verify(result: ToolResult) {
+	async function verify(result: ToolResult, index?: number) {
 		const done = activeInspection()?.verifying();
 		try {
-			return (await options.verifyResult(structuredClone(result))) === true;
+			const history =
+				index === undefined
+					? undefined
+					: readHistory(result, () =>
+							record.entries
+								.slice(index + 1)
+								.filter((entry) => entry.kind !== "ready")
+								.map((entry) =>
+									"result" in entry && entry.result
+										? entry.result
+										: { call: entry.call },
+								),
+						);
+			return (
+				(await options.verifyResult(structuredClone(result), history)) === true
+			);
 		} finally {
 			done?.();
 		}

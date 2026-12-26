@@ -5,7 +5,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createDshEngine } from "../src/dsh.ts";
+import { createEngine } from "../src/engine.ts";
+import { readAccess } from "../src/file-evidence.ts";
 import { runHost } from "../src/host.ts";
 import {
 	createHarness,
@@ -15,6 +16,7 @@ import {
 	type ToolResult,
 } from "../src/index.ts";
 import { createToolAccess, type ApproveTool } from "../src/permissions.ts";
+import { selectTools } from "../src/selection.ts";
 import { openSession } from "../src/sessions.ts";
 import { createToolSettings } from "../src/tool-settings.ts";
 import { createRecoverableDispatcher } from "../src/tools.ts";
@@ -548,7 +550,7 @@ test("a page instruction cannot approve a new tool call", async (t) => {
 test("offering web tools preserves the initial request budget", async (t) => {
 	const f = await fixture(
 		t,
-		createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+		createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 	);
 	const input = "Answer briefly.";
 	const { state } = await f.run(
@@ -567,10 +569,10 @@ test("offering web tools preserves the initial request budget", async (t) => {
 	assert.deepEqual(f.requests, []);
 });
 
-test("the DSH model receives untrusted text as a tool reply and only the current page supports the answer", async (t) => {
+test("the model receives untrusted text as a tool reply and only the current page supports the answer", async (t) => {
 	const f = await fixture(
 		t,
-		createDshEngine({ contextTokens: 8192, outputTokens: 1024 }),
+		createEngine({ contextTokens: 8192, outputTokens: 1024 }),
 	);
 	const { state } = await f.run(
 		"Find the ferry gate.",
@@ -643,6 +645,48 @@ test("a model cannot stream a snippet as a verified page when no source was open
 	assert.equal(messages[0].kind, "candidate");
 	assert.ok(messages[0].text?.includes(f.url("/moved")));
 	assert.doesNotMatch(JSON.stringify(messages), /Gate C1/);
+});
+
+test("adding web tools preserves the host's live grant for selected file results", async () => {
+	const tool = { name: "read_file", description: "Read a file", schema: {} };
+	const prior: ToolResult = {
+		runId: "previous",
+		call: { name: tool.name, id: "first", arguments: { path: "route.txt" } },
+		outcome: { kind: "value", value: { content: "Express", version: "first" } },
+	};
+	const grant = new AbortController();
+	const { engine } = selectTools(
+		{
+			store: { load: () => undefined, commit: () => false },
+			verifyResult: () => true,
+			async *model() {
+				yield { kind: "candidate", text: "Ready." };
+			},
+		},
+		() => ({
+			kind: "reads",
+			reads: [tool],
+			current: () => grant.signal,
+			answer: () => "Ready.",
+		}),
+	);
+	assert.ok(engine);
+	const allowed = readAccess(
+		webEngine(engine),
+		{
+			version: 1,
+			runId: "next",
+			input: "Which train?",
+			instructions: "",
+			tools: [tool],
+			results: [],
+		},
+		new AbortController().signal,
+	);
+	assert.ok(allowed);
+	assert.equal(await allowed(prior, tool), true);
+	grant.abort();
+	assert.equal(await allowed(prior, tool), false);
 });
 
 test("an empty search stays empty when its tool reply leaves the active context", async (t) => {

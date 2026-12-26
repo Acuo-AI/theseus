@@ -15,7 +15,12 @@ import {
 	type DispatchReport,
 	type ToolHandler,
 } from "@acuo/theseus/tools";
-import { selectTools, type Selection } from "@acuo/theseus/selection";
+import {
+	createFileReader,
+	selectTools,
+	type Selection,
+	type FileReaderOptions,
+} from "@acuo/theseus/selection";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
 import {
 	openSession,
@@ -23,6 +28,7 @@ import {
 	type WorkerOptions,
 } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
 import { createDshEngine, type DshOptions } from "@acuo/theseus/dsh";
 import {
 	loadHost,
@@ -54,8 +60,10 @@ export async function correct(
 	return { events, saved };
 }
 
-const options: DshOptions = { contextTokens: 8192, outputTokens: 1024 };
-const engine = createDshEngine(options);
+const options: EngineOptions = { contextTokens: 8192, outputTokens: 1024 };
+const engine = createEngine(options);
+const previous: DshOptions = options;
+createDshEngine(previous);
 let saved: RunState | undefined;
 const handler: ToolHandler = {
 	tool: {
@@ -136,6 +144,19 @@ export async function connect() {
 }
 export function configured(adapters: Adapters, options: Selection) {
 	return createHarness(selectTools(adapters, () => options));
+}
+
+export function files(adapters: Adapters, options: FileReaderOptions) {
+	const reader = createFileReader(options);
+	const model = reader.model(adapters.model);
+	const { store } = adapters;
+	const dispatcher = createDispatcher({ ...reader, store });
+	const harness = createHarness({
+		...adapters,
+		model,
+		verifyResult: reader.verifyResult,
+	});
+	return { dispatcher, harness } satisfies Host;
 }
 const harness = createHarness({
 	engine,

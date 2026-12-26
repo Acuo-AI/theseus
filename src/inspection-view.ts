@@ -79,6 +79,7 @@ function purpose(request: Request) {
 }
 
 function operation(tool: Operation, index: number) {
+	const { file } = tool;
 	return [
 		`Tool ${index + 1}`,
 		tool.permission && permissions[tool.permission],
@@ -103,6 +104,13 @@ function operation(tool: Operation, index: number) {
 			: tool.attempts && !tool.outcome && tool.confirmation === undefined
 				? "no verified result"
 				: undefined,
+		file &&
+			(file.kind === "count"
+				? `count across ${count(file.lines, "line")}`
+				: file.kind === "full"
+					? `whole file, ${count(file.lines, "line")}`
+					: `${file.kind}, ${file.returned} of ${count(file.lines, "line")}`),
+		file && `${count(file.bytes, "byte")} returned`,
 	]
 		.filter(Boolean)
 		.join("  ");
@@ -143,6 +151,7 @@ function usage(requests: Request[], partial: boolean) {
 		total("inputTokens", "input"),
 		total("outputTokens", "output"),
 		total("cachedTokens", "cached"),
+		total("cacheWriteTokens", "written to cache"),
 		total("reasoningTokens", "reasoning"),
 		total("cost", "") ?? "Cost unknown",
 	].filter(Boolean);

@@ -1,4 +1,32 @@
+import {
+	checkDeliveries,
+	priorFacts,
+	type CheckedPolicy,
+	type Deliverable,
+	type DeliveryCheck,
+	type DeliveryEvidence,
+} from "./deliverables.ts";
+export type { Deliverable, DeliveryEvidence } from "./deliverables.ts";
 import { activeInspection, measuredModel } from "./inspection.ts";
+import {
+	afterEdits,
+	answerReads,
+	type AnswerStore,
+	currentReads,
+	fileView,
+	historyReads,
+	noteInputs,
+	observedReads,
+	recordBatch,
+	type Replay,
+	readHistory,
+	proposalInput,
+	resolvedTarget,
+	restoredReads,
+	saveReads,
+	saveInputs,
+	unavailableFile,
+} from "./file-evidence.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export function collectText(chunks: readonly string[]): string {
@@ -47,6 +75,29 @@ export type RunState = Turn &
 		status: "running" | "waiting" | "suspended" | "cancelled" | "answered";
 		pending: ToolCall[];
 		candidate?: string;
+		fileBatches?: string[][];
+		fileInputs?: {
+			first: string;
+			reads: string[];
+			previous?: {
+				runId: string;
+				callId: string;
+				digest: string;
+				external?: true;
+			}[];
+			repeated?: { id: string; original: string }[];
+		}[];
+		fileTargets?: { id: string; target: string }[];
+		fileDependencies?: {
+			runId: string;
+			callId: string;
+			digest: string;
+			position: number;
+			external?: true;
+			target?: string;
+			parents?: string[];
+		}[];
+		deliveries?: DeliveryCheck[];
 		checkpoint?: Json;
 	};
 type Awaitable<T> = T | Promise<T>;
@@ -63,6 +114,8 @@ export type ModelMessage = {
 };
 export type ModelContext = {
 	messages: ModelMessage[];
+	history?: ModelMessage[];
+	temporary?: string[];
 	purpose: "conversation" | "compaction";
 	toolChoice: "auto" | "none";
 	contextTokens: number;
@@ -85,6 +138,8 @@ export interface Compaction {
 }
 export interface EngineSession {
 	candidateAccess?: AbortSignal;
+	candidateEvidence?: ToolResult[];
+	checkHistory?(messages?: ModelMessage[]): Promise<boolean>;
 	checkpoint?: Json;
 	originalTools?: Tool[];
 	save(checkpoint: Json): void;
@@ -100,8 +155,10 @@ export interface Engine {
 	compaction?(model: Model): Compaction;
 }
 export type FactSource =
-	{ document: string; value: string } | { callId: string; path?: string[] };
+	| { document: string; value: string }
+	| { callId: string; runId?: string; path?: string[] };
 export type AnswerSubject =
+	| Deliverable
 	| { kind: "fact"; label: string; sources: FactSource[] }
 	| { kind: "action"; label: string; callId?: string };
 export type AnswerClaim =
@@ -111,12 +168,18 @@ export type AnswerClaim =
 				| "conflict"
 				| "missing"
 				| "completed"
+				| "draft"
 				| "failed"
 				| "denied"
 				| "unconfirmed";
 			label: string;
 	  };
 export interface AnswerPolicy {
+	inspectDelivery?(
+		target: Deliverable,
+		turn: Turn,
+		signal: AbortSignal,
+	): Awaitable<DeliveryEvidence | undefined>;
 	subjects(turn: Turn): AnswerSubject[];
 	claims(text: string, turn: Turn): AnswerClaim[] | undefined;
 	correct?(
@@ -129,7 +192,10 @@ export interface Adapters {
 	store: Store;
 	model: Model;
 	engine?: Engine;
-	verifyResult(result: ToolResult): Awaitable<boolean>;
+	verifyResult(
+		result: ToolResult,
+		history?: { followingEdits: ToolCall[]; followingReads?: ToolCall[] },
+	): Awaitable<boolean>;
 }
 
 function requireValid(condition: unknown, reason: string): asserts condition {
@@ -230,6 +296,82 @@ function checkState(state: RunState, id: string) {
 		"Invalid stored calls",
 	);
 	for (const result of state.results) checkOutcome(result, id);
+	if (state.fileBatches !== undefined)
+		requireValid(
+			Array.isArray(state.fileBatches) &&
+				state.fileBatches.every(
+					(batch) =>
+						Array.isArray(batch) && batch.length > 0 && batch.every(identifier),
+				),
+			"Invalid saved file batches",
+		);
+	if (state.fileDependencies !== undefined)
+		requireValid(
+			Array.isArray(state.fileDependencies) &&
+				state.fileDependencies.every(
+					(key) =>
+						key &&
+						identifier(key.runId) &&
+						identifier(key.callId) &&
+						typeof key.digest === "string" &&
+						(key.external === undefined || key.external === true) &&
+						(key.parents === undefined ||
+							(Array.isArray(key.parents) &&
+								key.parents.every(
+									(digest) =>
+										typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest),
+								))) &&
+						(key.target === undefined ||
+							(typeof key.target === "string" &&
+								/^[0-9a-f]{64}$/.test(key.target))) &&
+						/^[0-9a-f]{64}$/.test(key.digest) &&
+						Number.isSafeInteger(key.position) &&
+						key.position >= 0 &&
+						key.position < state.results.length + state.pending.length,
+				),
+			"Invalid saved file records",
+		);
+	if (state.fileTargets !== undefined)
+		requireValid(
+			Array.isArray(state.fileTargets) &&
+				state.fileTargets.every(
+					(entry) =>
+						entry &&
+						identifier(entry.id) &&
+						typeof entry.target === "string" &&
+						/^[0-9a-f]{64}$/.test(entry.target),
+				),
+			"Invalid saved file targets",
+		);
+	if (state.fileInputs !== undefined)
+		requireValid(
+			Array.isArray(state.fileInputs) &&
+				state.fileInputs.every(
+					(input) =>
+						input &&
+						identifier(input.first) &&
+						Array.isArray(input.reads) &&
+						input.reads.every(identifier) &&
+						(input.previous === undefined ||
+							(Array.isArray(input.previous) &&
+								input.previous.every(
+									(key) =>
+										key &&
+										identifier(key.runId) &&
+										identifier(key.callId) &&
+										(key.external === undefined || key.external === true) &&
+										typeof key.digest === "string" &&
+										/^[0-9a-f]{64}$/.test(key.digest),
+								))) &&
+						(input.repeated === undefined ||
+							(Array.isArray(input.repeated) &&
+								input.repeated.every(
+									(pair) =>
+										pair && identifier(pair.id) && identifier(pair.original),
+								))),
+				),
+			"Invalid saved file inputs",
+		);
 	checkCalls(state.tools, [
 		...state.results.map((r) => r.call),
 		...state.pending,
@@ -255,18 +397,35 @@ function checkState(state: RunState, id: string) {
 async function verifyResults(
 	results: ToolResult[],
 	verify: Adapters["verifyResult"],
+	pending: ToolCall[] = [],
 ) {
-	for (const result of results) {
+	const targets: NonNullable<RunState["fileTargets"]> = [];
+	for (const [index, result] of results.entries()) {
 		const done = activeInspection()?.verifying();
 		try {
+			const history = readHistory(result, () => [
+				...results.slice(index + 1),
+				...pending.map((call) => ({ call })),
+			]);
+			const original = pending.length
+				? proposalInput(result, pending)
+				: copy(result);
 			requireValid(
-				(await verify(copy(result))) === true,
+				(await verify(original, history)) === true,
 				"Host could not verify the result",
 			);
+			const target = resolvedTarget(original.call);
+			if (
+				target &&
+				result.call.arguments.select === undefined &&
+				result.call.arguments.reference === undefined
+			)
+				targets.push({ id: result.call.id, target });
 		} finally {
 			done?.();
 		}
 	}
+	return targets;
 }
 
 async function transition(
@@ -316,8 +475,14 @@ async function transition(
 				current.status === "suspended",
 				"Suspend the run before resuming it",
 			);
-			if (current.checkpoint !== undefined)
-				await verifyResults(current.results, verify);
+			if (current.checkpoint !== undefined) {
+				const targets = await verifyResults(
+					current.results,
+					verify,
+					current.pending,
+				);
+				if (targets.length) next.fileTargets = targets;
+			}
 			return [
 				{ ...next, status: next.pending.length ? "waiting" : "running" },
 				{ ...position, kind: "resumed", pending: next.pending },
@@ -342,11 +507,14 @@ async function transition(
 					"Match the original calls in order, including their arguments",
 				);
 			}
-			await verifyResults(results, verify);
+			const targets = await verifyResults(results, verify);
+			if (targets.length)
+				next.fileTargets = [...(next.fileTargets ?? []), ...targets];
 			return [
 				{
 					...next,
 					status: "running",
+					...recordBatch(current, results),
 					results: [...next.results, ...results],
 					pending: [],
 				},
@@ -363,7 +531,13 @@ function factValue(source: FactSource, results: ToolResult[]) {
 		requireValid(identifier(source.document), "Identify the supplied document");
 		return source.value;
 	}
-	const result = results.find((r) => r.call.id === source.callId);
+	const matches = results.filter(
+		(r) =>
+			r.call.id === source.callId &&
+			(source.runId === undefined || r.runId === source.runId),
+	);
+	if (matches.length !== 1) return;
+	const [result] = matches;
 	if (result?.outcome.kind !== "value") return;
 	let value: Json = result.outcome.value;
 	for (const key of source.path ?? []) {
@@ -382,7 +556,10 @@ function factValue(source: FactSource, results: ToolResult[]) {
 		return String(value);
 }
 
-function establish(subject: AnswerSubject, results: ToolResult[]): AnswerClaim {
+function establish(
+	subject: Exclude<AnswerSubject, Deliverable>,
+	results: ToolResult[],
+): AnswerClaim {
 	const { label } = subject;
 	requireValid(identifier(label), "Name the subject of the answer");
 	if (subject.kind === "action") {
@@ -416,6 +593,8 @@ function describeClaim(claim: AnswerClaim) {
 			return `The sources disagree about ${subject}.`;
 		case "missing":
 			return `I can’t determine ${subject}.`;
+		case "draft":
+			return `I verified a draft. I can’t confirm the request to ${label}.`;
 		case "completed":
 			return `The request to ${label} succeeded.`;
 		case "denied":
@@ -428,15 +607,30 @@ function describeClaim(claim: AnswerClaim) {
 }
 
 async function reconcile(
-	policy: AnswerPolicy,
+	policy: CheckedPolicy,
 	turn: Turn,
 	draft: string,
 	signal: AbortSignal,
+	facts: ToolResult[],
+	current?: () => Promise<boolean>,
 ) {
-	const evidence = policy
-		.subjects(copy(turn))
-		.map((s) => establish(s, turn.results));
-	if (!evidence.length) return draft;
+	if (current && !(await current()))
+		return { text: unavailableFile, deliveries: [] };
+	const subjects = structuredClone(policy.subjects(copy(turn)));
+	if (!subjects.length) return { text: draft, deliveries: [] };
+	let deliveries = await checkDeliveries(policy, subjects, turn, signal);
+	if (deliveries.length && current && !(await current()))
+		return { text: unavailableFile, deliveries };
+	function checked() {
+		let index = 0;
+		return subjects.map(
+			(s): AnswerClaim =>
+				s.kind === "deliverable"
+					? { kind: deliveries[index++].verdict, label: s.label }
+					: establish(s, s.kind === "fact" ? facts : turn.results),
+		);
+	}
+	let evidence = checked();
 	function supported(text: string) {
 		try {
 			const claims = policy.claims(text, copy(turn));
@@ -455,11 +649,11 @@ async function reconcile(
 		}
 	}
 	const observation = activeInspection();
-	const uncertain = evidence.find(
-		({ kind }) =>
-			kind === "conflict" || kind === "missing" || kind === "unconfirmed",
-	)?.kind;
 	function describe(result: "supported" | "corrected" | "fallback") {
+		const uncertain = evidence.find(
+			({ kind }) =>
+				kind === "conflict" || kind === "missing" || kind === "unconfirmed",
+		)?.kind;
 		observation?.evidence(
 			uncertain === "conflict" ||
 				uncertain === "missing" ||
@@ -470,26 +664,37 @@ async function reconcile(
 	}
 	if (supported(draft)) {
 		describe("supported");
-		return draft;
+		return { text: draft, deliveries };
 	}
 	if (policy.correct) {
 		signal.throwIfAborted();
+		if (current && !(await current()))
+			return { text: unavailableFile, deliveries };
+		let revised: string | undefined;
 		try {
 			const correct = () =>
 				policy.correct?.(copy({ turn, draft, evidence }), signal);
-			const revised = observation
+			revised = observation
 				? await observation.correct(correct, signal)
 				: await correct();
-			if (typeof revised === "string" && revised.trim() && supported(revised)) {
-				describe("corrected");
-				return revised;
-			}
 		} catch {
 			signal.throwIfAborted();
 		}
+		if (current && !(await current()))
+			return { text: unavailableFile, deliveries };
+		if (deliveries.length) {
+			deliveries = await checkDeliveries(policy, subjects, turn, signal);
+			if (current && !(await current()))
+				return { text: unavailableFile, deliveries };
+			evidence = checked();
+		}
+		if (typeof revised === "string" && revised.trim() && supported(revised)) {
+			describe("corrected");
+			return { text: revised, deliveries };
+		}
 	}
 	describe("fallback");
-	return evidence.map(describeClaim).join(" ");
+	return { text: evidence.map(describeClaim).join(" "), deliveries };
 }
 
 function finish(
@@ -617,9 +822,49 @@ export function createHarness({
 				};
 			}
 			if (visible) session.originalTools = copy(turn.tools);
-			const source: Model = visible
-				? (request, ...args) => model(currentTurn(request), ...args)
-				: model;
+			const files = fileView(state, session);
+			const { retired } = files;
+			let dependencies = [...(state.fileDependencies ?? [])];
+			let carried: (Replay | undefined)[] = dependencies.map(() => undefined);
+			if (dependencies.length)
+				session.checkHistory = async (messages) => {
+					({ dependencies, carried } = await restoredReads(
+						dependencies,
+						messages,
+						results,
+						files,
+						session,
+					));
+					const check = currentReads(
+						[],
+						verifyResult,
+						signal,
+						true,
+						undefined,
+						carried,
+					);
+					return !check || check();
+				};
+			let history: ReturnType<typeof historyReads>;
+			const source: Model = (request, step, context) => {
+				const view = afterEdits(
+					currentTurn(request),
+					context,
+					retired,
+					files.obsolete,
+					files.comparison,
+				);
+				noteInputs(files.inputs, view.turn);
+				if (context?.purpose === "conversation") {
+					if (history?.reads.length) {
+						saveReads(dependencies, results.length, history);
+						carried.push(...history.reads);
+					}
+					history = historyReads(context.history);
+				}
+				const replies = model(files.present(view.turn), step, view.context);
+				return retired.size ? files.renew(replies) : replies;
+			};
 			for await (const output of engine(
 				currentTurn(turn),
 				source,
@@ -627,7 +872,27 @@ export function createHarness({
 				session,
 			)) {
 				if (!(await current(state)) || signal.aborted) return;
-				const proposal = copy(output);
+				let proposal = copy(output);
+				const observed = observedReads(session);
+				const required = [...carried, ...observed];
+				if (proposal.kind !== "candidate") {
+					const currentHistory = currentReads(
+						results.filter((result) => !retired.has(result)),
+						verifyResult,
+						signal,
+						true,
+						history,
+						required,
+					);
+					if (
+						currentHistory &&
+						!(await currentHistory(
+							proposal.kind === "calls" ? proposal.calls : undefined,
+						))
+					)
+						proposal = { kind: "candidate", text: unavailableFile };
+					if (signal.aborted) return;
+				}
 				if (proposal.kind === "progress") {
 					requireValid(
 						typeof proposal.text === "string",
@@ -643,30 +908,76 @@ export function createHarness({
 					if (!(await current(state)) || signal.aborted) return;
 					continue;
 				}
+				let deliveries: DeliveryCheck[] = [];
 				if (
-					answers &&
-					!session.candidateAccess?.aborted &&
 					proposal.kind === "candidate" &&
-					typeof proposal.text === "string"
+					typeof proposal.text === "string" &&
+					!session.candidateAccess?.aborted
 				) {
-					proposal.text = await reconcile(
-						answers,
-						{
-							version,
-							runId,
-							input: state.input,
-							instructions: state.instructions,
-							tools: state.tools,
-							results: state.results,
-						},
-						proposal.text,
-						signal,
+					const view = files.present(
+						afterEdits(
+							{
+								version,
+								runId,
+								input: state.input,
+								instructions: state.instructions,
+								tools: state.tools,
+								results: state.results,
+							},
+							undefined,
+							retired,
+						).turn,
 					);
-					if (signal.aborted || !(await current(state))) return;
+					const policy: CheckedPolicy | undefined = answers;
+					const earlier = (policy?.[priorFacts]?.() ?? []).filter(
+						files.eligible,
+					);
+					const facts = [...earlier, ...view.results];
+					const checkFiles = currentReads(
+						[...facts, ...(session.candidateEvidence ?? [])],
+						verifyResult,
+						signal,
+						true,
+						history,
+						required,
+					);
+					if (policy) {
+						const answer = await reconcile(
+							policy,
+							view,
+							proposal.text,
+							signal,
+							facts,
+							checkFiles,
+						);
+						proposal.text = answer.text;
+						deliveries = answer.deliveries;
+						if (signal.aborted || !(await current(state))) return;
+					}
+					if (checkFiles && !(await checkFiles())) {
+						activeInspection()?.evidence("missing");
+						proposal.text = unavailableFile;
+					}
+					if (signal.aborted) return;
 				}
 				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
 					continue;
 				const [next, update] = finish(state, proposal);
+				const delivery: AnswerStore = store;
+				if (next.status === "waiting") {
+					saveInputs(next, files);
+					saveReads(dependencies, results.length, history);
+					saveReads(dependencies, results.length, { reads: observed });
+					if (dependencies.length) next.fileDependencies = dependencies;
+					else delete next.fileDependencies;
+				} else if (
+					delivery[answerReads] &&
+					next.candidate !== unavailableFile
+				) {
+					saveReads(delivery[answerReads], results.length, history);
+					saveReads(delivery[answerReads], results.length, { reads: observed });
+				}
+				if (deliveries.length) next.deliveries = deliveries;
 				if (next.status === "waiting" && checkpoint !== undefined)
 					next.checkpoint = checkpoint;
 				else delete next.checkpoint;

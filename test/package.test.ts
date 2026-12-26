@@ -86,6 +86,20 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	const lock = readJSON("package-lock.json");
 	assert.deepEqual(lock.packages[""].bin, source.bin);
 	assert.equal(lock.version, source.version);
+	const notices = readFileSync("THIRD-PARTY-NOTICES.md", "utf8");
+	assert.match(notices, /Copyright \(c\) 2026 DeepSeek/);
+	for (const path of Object.keys(lock.packages)) {
+		assert.doesNotMatch(path, /node_modules\/@deepseek-ai\//);
+		const entry = lock.packages[path];
+		if (!path || entry.dev) continue;
+		const name = path.split("node_modules/").at(-1);
+		assert.ok(name);
+		const dependency = name.startsWith("@napi-rs/keyring-")
+			? "@napi-rs/keyring"
+			: name;
+		const label = `${dependency} ${entry.version}`;
+		assert.ok(notices.includes(label), label);
+	}
 	for (const field of ["name", "version", "license"]) {
 		assert.equal(lock.packages[""][field], source[field]);
 	}
@@ -112,11 +126,17 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/commands.js",
 		".build/compaction.js",
 		".build/connections.js",
+		".build/deliverables.d.ts",
+		".build/deliverables.js",
 		".build/doctor.js",
 		".build/dsh.d.ts",
 		".build/dsh.js",
+		".build/engine-history.js",
+		".build/engine.d.ts",
+		".build/engine.js",
 		".build/file-claims.js",
 		".build/file-edits.js",
+		".build/file-evidence.js",
 		".build/file-paths.js",
 		".build/file-records.js",
 		".build/files.js",
@@ -163,6 +183,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/recovery.d.ts",
 		".build/recovery.js",
 		".build/run.js",
+		".build/selection-checkpoint.js",
 		".build/selection.d.ts",
 		".build/selection.js",
 		".build/session-path.js",
@@ -242,6 +263,13 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		originalLock,
 	);
 	const installed = join(consumer, "node_modules", source.name);
+	for (const history of ["stable-history.mjs", "retained-evidence.mjs"]) {
+		copyFileSync(join("test", history), join(consumer, history));
+		execFileSync(process.execPath, [history], {
+			cwd: consumer,
+			stdio: "inherit",
+		});
+	}
 	const manifest = readJSON(join(installed, "package.json"));
 	assert.deepEqual(manifest.bin, source.bin);
 	assert.deepEqual(manifest.exports, source.exports);

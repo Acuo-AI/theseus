@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { sessionFolder as folder } from "./session-path.ts";
 import { join } from "node:path";
@@ -7,14 +7,30 @@ import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { bindWorker, type WorkerOptions } from "./workers.ts";
 import { protocolVersion } from "./index.ts";
+import { replayBatch, savedBatches } from "./engine-history.ts";
+import {
+	actionOnly,
+	actionRecord,
+	hasFileReads,
+	historySource,
+	referenceFor,
+	rememberHistory,
+	rememberRead,
+	resolveReads,
+	type Replay as Read,
+} from "./file-evidence.ts";
+import { historyState } from "./selection-checkpoint.ts";
+import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
 	Command,
 	Engine,
 	Event,
 	Json,
+	Tool,
 	ToolCall,
 	ToolResult,
+	ModelContext,
 	ModelMessage,
 	RunState,
 	Store,
@@ -55,6 +71,19 @@ export type RequestSettings = {
 	context?: string;
 	expected: Pick<ToolCall, "name" | "arguments">[];
 };
+type Replay = {
+	tools: readonly Tool[];
+	connection?: Json;
+	verifyResult(result: ToolResult, tool: Tool): boolean | Promise<boolean>;
+};
+
+function destination(connection?: Json) {
+	return connection === undefined
+		? ""
+		: createHash("sha256")
+				.update(JSON.stringify(ordered(connection)))
+				.digest("hex");
+}
 type Review = (text: string, results: ToolResult[]) => string;
 type Progress = { kinds: string[]; release?: Release };
 type Source = "session" | "host" | "untracked";
@@ -119,6 +148,22 @@ function database(path: string) {
 				revision INTEGER NOT NULL,
 				messages TEXT NOT NULL CHECK(json_valid(messages)),
 				FOREIGN KEY (session, run) REFERENCES turns(session, run)
+			);
+			CREATE TABLE IF NOT EXISTS model_turns (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				destination TEXT NOT NULL,
+				batches TEXT NOT NULL CHECK(json_valid(batches)),
+				PRIMARY KEY (session,run),
+				FOREIGN KEY (session,run) REFERENCES turns(session,run)
+			);
+			CREATE TABLE IF NOT EXISTS summary_replies (
+				session TEXT NOT NULL,
+				run TEXT NOT NULL,
+				revision INTEGER NOT NULL,
+				reply INTEGER NOT NULL,
+				PRIMARY KEY (session,reply),
+				FOREIGN KEY (session,run) REFERENCES model_turns(session,run)
 			);
 			CREATE TABLE IF NOT EXISTS handoffs (
 				session TEXT NOT NULL,
@@ -361,10 +406,21 @@ export function openSession(options: SessionOptions = {}) {
 			release(): void;
 			settings?: RequestSettings;
 			review?: Review;
+			messages?: ModelMessage[];
 		}
 	>();
 
 	let activity = 0;
+
+	function recordModel(runId: string, context: ModelContext) {
+		const binding = active.get(runId);
+		if (binding && context.purpose === "conversation")
+			binding.messages = structuredClone(
+				context.messages.filter(
+					(message) => message.calls?.length || message.role === "tool",
+				),
+			);
+	}
 
 	function lastTurn() {
 		const state = last()?.state;
@@ -419,6 +475,14 @@ export function openSession(options: SessionOptions = {}) {
 		}
 	}
 
+	function saveSettings(state: Turn) {
+		const settings = active.get(state.runId)?.settings;
+		if (settings && !finished(state))
+			db.prepare(
+				"INSERT OR REPLACE INTO requests(session,run,settings) VALUES(?,?,?)",
+			).run(id, state.runId, JSON.stringify(settings));
+	}
+
 	function add(state: Turn, external: boolean) {
 		queue.take(state.runId);
 		const prior = last();
@@ -430,11 +494,7 @@ export function openSession(options: SessionOptions = {}) {
 		db.prepare(
 			"INSERT INTO turns(session,run,title,external,state) VALUES (?,?,?,?,?)",
 		).run(id, state.runId, title, Number(external), JSON.stringify(state));
-		const settings = active.get(state.runId)?.settings;
-		if (settings && !finished(state))
-			db.prepare(
-				"INSERT INTO requests(session,run,settings) VALUES(?,?,?)",
-			).run(id, state.runId, JSON.stringify(settings));
+		saveSettings(state);
 		db.prepare("INSERT INTO handoffs(session,run,source) VALUES (?,?,?)").run(
 			id,
 			state.runId,
@@ -635,6 +695,47 @@ export function openSession(options: SessionOptions = {}) {
 		return target;
 	}
 
+	function withBatches(
+		state: RunState,
+		recorded?: ReturnType<typeof savedBatches>,
+	) {
+		const { results, runId } = state;
+		if (state.fileBatches || results.length < 2 || !hasFileReads(results))
+			return state;
+		const batches: string[][] = [];
+		const rows = db
+			.prepare(
+				"SELECT offset,record FROM journal WHERE session=? AND run=? ORDER BY offset",
+			)
+			.all(id, runId);
+		for (const row of rows) {
+			const batch = JSON.parse(String(row.record)) as RecoveryRecord;
+			if (
+				batch.runId !== runId ||
+				batch.offset !== row.offset ||
+				!batch.entries.length ||
+				!batch.entries.every(({ call }, i) =>
+					isDeepStrictEqual(call, results[batch.offset + i]?.call),
+				)
+			)
+				continue;
+			batches.push(batch.entries.map(({ call }) => call.id));
+		}
+		if (!batches.length) {
+			if (!recorded) {
+				const row = db
+					.prepare("SELECT batches FROM model_turns WHERE session=? AND run=?")
+					.get(id, runId);
+				if (row) recorded = JSON.parse(String(row.batches));
+			}
+			for (const { first, ids } of recorded ?? []) {
+				if (ids.length)
+					batches.push(first ? [...new Set([first, ...ids])] : ids);
+			}
+		}
+		return batches.length ? { ...state, fileBatches: batches } : state;
+	}
+
 	function load(runId: string) {
 		const saved = entry(runId);
 		if (!saved) return;
@@ -646,7 +747,7 @@ export function openSession(options: SessionOptions = {}) {
 			check(batch, missing);
 			verify(runId, offset, batch);
 		}
-		return state;
+		return withBatches(state);
 	}
 
 	function write(next: RunState, previous: number) {
@@ -658,6 +759,26 @@ export function openSession(options: SessionOptions = {}) {
 		)
 			return false;
 		const review = active.get(next.runId)?.review;
+		if (prior && next.candidate !== undefined && next.results.length) {
+			const assignment = queue.forRun(next.runId);
+			const state = assignment?.current ?? prior;
+			const current = assignment?.restored
+				? { ...state, results: state.results.slice(assignment.restored) }
+				: state;
+			const batches = savedBatches(
+				historyState(current),
+				active.get(next.runId)?.messages,
+			);
+			if (batches.length || next.fileBatches?.length)
+				db.prepare(
+					"INSERT OR REPLACE INTO model_turns(session,run,destination,batches) VALUES (?,?,?,?)",
+				).run(
+					id,
+					next.runId,
+					destination(pendingSettings()?.connection),
+					JSON.stringify(batches),
+				);
+		}
 		if (review && next.status === "answered" && next.candidate !== undefined)
 			next = {
 				...next,
@@ -764,20 +885,25 @@ export function openSession(options: SessionOptions = {}) {
 		});
 	}
 
-	function answered(after: number): ModelMessage[] {
+	function answered(
+		after: number,
+		sources?: Map<ModelMessage, string>,
+	): ModelMessage[] {
 		const turns = db
 			.prepare(
-				"SELECT run,external,state FROM turns WHERE session=? AND position>? ORDER BY position",
+				"SELECT turns.run,external,state,model_turns.run AS recorded FROM turns LEFT JOIN model_turns USING(session,run) WHERE session=? AND position>? ORDER BY position",
 			)
 			.all(id, after);
 		const messages: ModelMessage[] = [];
 		for (const row of turns) {
 			const turn = decode(row)?.state;
 			if (turn?.status === "answered" && turn.candidate !== undefined) {
-				messages.push(
-					{ role: "user", content: turn.input },
-					{ role: "assistant", content: turn.candidate },
-				);
+				const reply: ModelMessage = {
+					role: "assistant",
+					content: turn.candidate,
+				};
+				if (row.recorded) sources?.set(reply, turn.runId);
+				messages.push({ role: "user", content: turn.input }, reply);
 			}
 		}
 		return messages;
@@ -811,8 +937,162 @@ export function openSession(options: SessionOptions = {}) {
 		return [...prior.messages, ...answered(prior.position)];
 	}
 
-	function stageContext() {
+	function contextHistory() {
 		const prior = summary();
+		const sources = new Map<ModelMessage, string>();
+		if (prior) {
+			const rows = db
+				.prepare(
+					"SELECT run,reply FROM summary_replies WHERE session=? AND revision=?",
+				)
+				.all(id, prior.revision);
+			for (const row of rows) {
+				const reply = prior.messages[Number(row.reply)];
+				if (reply?.role === "assistant") sources.set(reply, String(row.run));
+			}
+		}
+		const tail = answered(prior?.position ?? 0, sources);
+		return {
+			prior,
+			sources,
+			messages: [...(prior?.messages ?? []), ...tail],
+			summarized: prior !== undefined && !tail.length,
+		};
+	}
+
+	const histories = new WeakSet<object>();
+	async function requestHistory(
+		{ tools, connection, verifyResult }: Replay,
+		signal: AbortSignal,
+	) {
+		signal.throwIfAborted();
+		const { messages: plain, sources } = contextHistory();
+		const messages: ModelMessage[] = [];
+		const definitions = new Map(
+			tools.map((tool) => [tool.name, structuredClone(tool)]),
+		);
+		const saved = db.prepare(`
+			SELECT run,external,state,batches,destination FROM turns
+			JOIN model_turns USING(session,run)
+			WHERE session=? AND run=? AND json_extract(state, '$.status')='answered'
+		`);
+		const target = destination(connection);
+		function load(run: string) {
+			const row = saved.get(id, run);
+			if (!row || typeof row.batches !== "string" || row.destination !== target)
+				return;
+			const turn = decode(row);
+			if (!turn || turn.external) return;
+			const batches: ReturnType<typeof savedBatches> = JSON.parse(row.batches);
+			const state = withBatches(turn.state, batches);
+			const results = new Map(
+				state.results.map((result) => [result.call.id, result]),
+			);
+			return {
+				state,
+				results,
+				batches: batches.filter(({ first, ids }) =>
+					results.has(first ?? ids[0]),
+				),
+			};
+		}
+		const cache = new Map<string, ReturnType<typeof load>>();
+		function lookup(run: string) {
+			if (!cache.has(run)) cache.set(run, load(run));
+			return cache.get(run);
+		}
+		const resolve = resolveReads(
+			(run) => lookup(run)?.state,
+			(result, prior) => {
+				const tool = definitions.get(result.call.name);
+				if (!tool || !isDeepStrictEqual(tool, prior)) return;
+				return {
+					result,
+					allowed: (record) => verifyResult(record, structuredClone(tool)),
+				};
+			},
+		);
+		const verified = new Map<Read, boolean>();
+		async function allowed(read: Read) {
+			if (!verified.has(read)) {
+				verified.set(
+					read,
+					(await read.allowed(structuredClone(read.result))) === true,
+				);
+				signal.throwIfAborted();
+			}
+			return verified.get(read);
+		}
+		async function checked(result: ToolResult) {
+			const [record, ...sources] = (await resolve(referenceFor(result))) ?? [];
+			if (record) {
+				if (!(await allowed(record))) return;
+				let valid = true;
+				for (const source of sources)
+					if (!(await allowed(source))) valid = false;
+				if (valid) return { ...record, sources };
+			}
+			if (!actionRecord(result)) return;
+			const tool = definitions.get(result.call.name);
+			const original = lookup(result.runId)?.state.tools.find(
+				(item) => item.name === result.call.name,
+			);
+			if (!tool || !isDeepStrictEqual(tool, original)) return;
+			const receipt = record ?? {
+				result,
+				allowed: (value: ToolResult) =>
+					verifyResult(value, structuredClone(tool)),
+			};
+			if (!(await allowed(receipt))) return;
+			return { ...receipt, result: actionOnly(result), sources: [] };
+		}
+		rememberHistory(messages, resolve);
+		histories.add(resolve);
+		for (const [i, message] of plain.entries()) {
+			const run = sources.get(message);
+			const turn = run && lookup(run);
+			if (
+				turn &&
+				plain[i - 1]?.role === "user" &&
+				turn.state.input === plain[i - 1].content &&
+				turn.state.candidate === message.content
+			) {
+				for (const { ids, text } of turn.batches) {
+					const visible: (Read & { sources: Read[] })[] = [];
+					for (const id of ids) {
+						const result = turn.results.get(id);
+						const record = result && (await checked(result));
+						if (record) visible.push(record);
+					}
+					if (!visible.length) continue;
+					const batch = replayBatch(
+						visible.map(({ result }) => result),
+						visible.length === ids.length &&
+							visible.every(
+								({ result }) => result === turn.results.get(result.call.id),
+							)
+							? text
+							: "",
+					);
+					for (const [index, record] of visible.entries())
+						rememberRead(
+							batch[index + 1],
+							record.result,
+							record.allowed,
+							record.sources,
+							record.parents,
+							record.target,
+						);
+					messages.push(...batch);
+				}
+			}
+			messages.push(message);
+		}
+		return messages;
+	}
+
+	function stageContext() {
+		const { prior, sources, messages, summarized } = contextHistory();
 		const lastAnswered = db
 			.prepare(`
 			SELECT run FROM turns WHERE session=? AND json_extract(state, '$.status')='answered'
@@ -835,17 +1115,29 @@ export function openSession(options: SessionOptions = {}) {
 			if (!lastAnswered || !db.isOpen || !validContext(messages)) return false;
 			return save(() => {
 				if (!current()) return false;
-				db.prepare(`
+				const stored = db
+					.prepare(`
 					INSERT INTO summaries(session,run,revision,messages) VALUES(?,?,1,?)
 					ON CONFLICT(session) DO UPDATE SET run=excluded.run,revision=revision+1,messages=excluded.messages
-				`).run(id, lastAnswered.run, JSON.stringify(messages));
+					RETURNING revision
+				`)
+					.get(id, lastAnswered.run, JSON.stringify(messages));
+				check(stored, "Couldn't save the summary.");
+				db.prepare("DELETE FROM summary_replies WHERE session=?").run(id);
+				const keep = db.prepare(
+					"INSERT INTO summary_replies(session,run,revision,reply) VALUES(?,?,?,?)",
+				);
+				for (const [i, reply] of messages.entries()) {
+					const run = sources.get(reply);
+					if (run && messages[i - 1]?.role === "user")
+						keep.run(id, run, stored.revision, i);
+				}
 				return true;
 			});
 		}
-		const tail = answered(prior?.position ?? 0);
 		return {
-			messages: [...(prior?.messages ?? []), ...tail],
-			summarized: prior !== undefined && !tail.length,
+			messages,
+			summarized,
 			current,
 			commit,
 		};
@@ -909,7 +1201,7 @@ export function openSession(options: SessionOptions = {}) {
 		);
 	}
 
-	async function validate(saved: RunState, owner: Owner) {
+	async function validate(saved: RunState, owner: Owner, restored = 0) {
 		const { runId } = saved;
 		const target = original(runId, owner);
 		let advanced: RecoveryRecord | undefined;
@@ -938,7 +1230,10 @@ export function openSession(options: SessionOptions = {}) {
 			saved.checkpoint === undefined || owner.engine,
 			"Use the original engine to resume this checkpoint.",
 		);
-		owner.engine?.validate?.(structuredClone(saved));
+		if (!finished(saved))
+			owner.engine?.validate?.(
+				structuredClone({ ...saved, results: saved.results.slice(restored) }),
+			);
 		if (advanced) save(() => remember(advanced));
 	}
 
@@ -1140,7 +1435,11 @@ export function openSession(options: SessionOptions = {}) {
 			if (prior) {
 				for (const attempt of [...prior.previous, prior.current]) {
 					if (attempt.pending.length || attempt.runId === runId)
-						await validate(attempt, owner);
+						await validate(
+							attempt,
+							owner,
+							attempt === prior.current ? prior.restored : 0,
+						);
 				}
 			}
 			watch(
@@ -1167,6 +1466,33 @@ export function openSession(options: SessionOptions = {}) {
 							superseded: true,
 						};
 						replace(superseded);
+					}
+					if (
+						prior?.current.runId === visible.runId &&
+						prior.current.status === "answered" &&
+						visible.status === "suspended"
+					) {
+						const turn = last()?.state;
+						check(
+							turn?.runId === visible.runId &&
+								turn.revision === visible.revision - 1 &&
+								turn.status !== "cancelled",
+							mismatch,
+						);
+						db.prepare("DELETE FROM summaries WHERE session=? AND run=?").run(
+							id,
+							turn.runId,
+						);
+						db.prepare(
+							"DELETE FROM summary_replies WHERE session=? AND run=?",
+						).run(id, turn.runId);
+						db.prepare("DELETE FROM model_turns WHERE session=? AND run=?").run(
+							id,
+							turn.runId,
+						);
+						replace(visible);
+						saveSettings(visible);
+						return;
 					}
 					const turn: RunState =
 						visible.status === "answered"
@@ -1206,7 +1532,12 @@ export function openSession(options: SessionOptions = {}) {
 					id,
 					requests,
 					journal,
-					modelHistory,
+					recordModel,
+					history(messages) {
+						const source = historySource(messages);
+						check(!source || histories.has(source), mismatch);
+						return messages ?? modelHistory();
+					},
 					parent: queue.parent,
 					visible: (runId) => entry(runId)?.state.status,
 				},
@@ -1227,9 +1558,11 @@ export function openSession(options: SessionOptions = {}) {
 		journal,
 		history,
 		modelHistory,
+		requestHistory,
 		stageContext,
 		transcript: () => transcript(db, id),
 		recordActivity,
+		recordModel,
 		lastTurn,
 		pendingSettings,
 		canReplacePrompt,
