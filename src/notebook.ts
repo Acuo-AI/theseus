@@ -245,10 +245,7 @@ export function openNotebook(
 					return {
 						lines: lines.length,
 						repeats,
-						complete: complete(
-							[...(current?.results ?? []), ...results],
-							service.exercise.model,
-						),
+						complete: complete(results, service.exercise.model),
 					};
 				},
 				signal,

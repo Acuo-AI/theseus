@@ -46,6 +46,7 @@ export function observe(evidence: Evidence, format?: Format) {
 			evidence.inspect,
 		);
 	let sawCandidate = false;
+	let settled = false;
 	let batch: { runId: string; calls: ToolCall[] } | undefined;
 	const emit = (item: object) => {
 		if (format === "jsonl") console.log(quote(item));
@@ -70,7 +71,7 @@ export function observe(evidence: Evidence, format?: Format) {
 	}
 	return {
 		output({ text }: ProcessOutput) {
-			progress(text);
+			if (!settled && !sawCandidate) progress(text);
 		},
 		approval(request: ToolRequest) {
 			if (
@@ -82,9 +83,10 @@ export function observe(evidence: Evidence, format?: Format) {
 			return labelFor(request.call);
 		},
 		dispatch(report: NonNullable<HostResult["report"]>) {
-			pending = report;
+			if (!settled && !sawCandidate) pending = report;
 		},
 		event(event: Event) {
+			if (settled || sawCandidate) return;
 			runId ??= event.runId;
 			if (event.runId !== runId || event.revision < revision) return;
 			revision = event.revision;
@@ -120,6 +122,7 @@ export function observe(evidence: Evidence, format?: Format) {
 			session?: Conversation,
 			previous: Evidence["results"] = [],
 		) {
+			settled = true;
 			const report = result?.report ?? pending;
 			const approval =
 				!aborted &&
@@ -212,7 +215,9 @@ export function observe(evidence: Evidence, format?: Format) {
 export async function run(args: string[]) {
 	const { format, options } = parseRun(args);
 	const evidence: Evidence = { results: [], expected: [] };
+	let delivered: number | undefined;
 	const finish = (result: ReturnType<typeof resultFor>) => {
+		if (delivered !== undefined) return delivered;
 		if (format === "text") {
 			if (result.outcome === "answered") console.log(result.answer);
 			else console.error(result.message);
@@ -226,6 +231,7 @@ export async function run(args: string[]) {
 		finish(resultFor(evidence, undefined, status, message));
 	if (!options) return fail("invalid");
 	const controller = new AbortController();
+	const pendingMaintenance: Promise<unknown>[] = [];
 	const { signal } = controller;
 	const stop = () => controller.abort();
 	process.once("SIGINT", stop);
@@ -250,6 +256,7 @@ export async function run(args: string[]) {
 				session = openConversation(options);
 				completed = await perform({
 					options,
+					pendingMaintenance,
 					session,
 					signal,
 					input: request.input,
@@ -260,6 +267,9 @@ export async function run(args: string[]) {
 					onDispatch: view.dispatch,
 					onOutput: view.output,
 					onEvent: view.event,
+					onAnswer(answer) {
+						delivered = finish(view.finish(answer, signal.aborted, session));
+					},
 				});
 			} catch (error) {
 				if (!signal.aborted && error instanceof ConnectionError) {
@@ -276,7 +286,9 @@ export async function run(args: string[]) {
 				if (!signal.aborted && error instanceof SetupError)
 					return fail("configuration", error.message);
 			}
-			return finish(view.finish(completed, signal.aborted, session));
+			return (
+				delivered ?? finish(view.finish(completed, signal.aborted, session))
+			);
 		} finally {
 			session?.close();
 		}
@@ -285,7 +297,12 @@ export async function run(args: string[]) {
 			return fail("failed", error.message);
 		return fail(signal.aborted ? "cancelled" : "failed");
 	} finally {
-		process.removeListener("SIGINT", stop);
-		process.removeListener("SIGTERM", stop);
+		const release = () => {
+			process.removeListener("SIGINT", stop);
+			process.removeListener("SIGTERM", stop);
+		};
+		if (pendingMaintenance.length)
+			void Promise.allSettled(pendingMaintenance).then(release);
+		else release();
 	}
 }

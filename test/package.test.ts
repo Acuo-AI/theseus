@@ -5,6 +5,7 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -131,8 +132,6 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/deliverables.d.ts",
 		".build/deliverables.js",
 		".build/doctor.js",
-		".build/dsh.d.ts",
-		".build/dsh.js",
 		".build/engine-history.js",
 		".build/engine.d.ts",
 		".build/engine.js",
@@ -152,6 +151,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/inspection-store.js",
 		".build/inspection-view.js",
 		".build/inspection.js",
+		".build/maintenance.js",
 		".build/mcp-actions.js",
 		".build/mcp-settings.d.ts",
 		".build/mcp-settings.js",
@@ -268,19 +268,32 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		originalLock,
 	);
 	const installed = join(consumer, "node_modules", source.name);
-	for (const history of [
+	const results = join(consumer, "verification");
+	const [run] = readdirSync(results);
+	const { checks } = readJSON(join(results, run, "comparison.json"));
+	for (const script of [
+		"delivery.mjs",
+		"summary-usage.mjs",
+		"assignment-evidence.mjs",
+		"foreground-evidence.mjs",
+		"evidence.mjs",
+		"continued-evidence.mjs",
+		"reused-evidence.mjs",
+		"file-client.mjs",
+		"permissions-client.mjs",
+		"workers.mjs",
+		"worker-access.mjs",
+		"worker-evidence.mjs",
+		"worker-receipts.mjs",
+		"worker-recovery.mjs",
+		"worker-restart.mjs",
 		"stable-history.mjs",
 		"retained-evidence.mjs",
 		"preference-context.mjs",
 		"checklist.mjs",
 		"checklist-order.mjs",
-	]) {
-		copyFileSync(join("test", history), join(consumer, history));
-		execFileSync(process.execPath, [history], {
-			cwd: consumer,
-			stdio: "inherit",
-		});
-	}
+	])
+		assert.ok(checks.includes(script), script);
 	const manifest = readJSON(join(installed, "package.json"));
 	assert.deepEqual(manifest.bin, source.bin);
 	assert.deepEqual(manifest.exports, source.exports);

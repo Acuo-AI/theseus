@@ -1,9 +1,6 @@
 import { exitStatus } from "./commands.ts";
-import {
-	isDeepStrictEqual,
-	parseArgs,
-	stripVTControlCharacters,
-} from "node:util";
+import { parseArgs, stripVTControlCharacters } from "node:util";
+import { checkCompletion } from "./validation.ts";
 import { approvalFields } from "./approval.ts";
 import { fileDiagnostic, fileTitle } from "./files.ts";
 import { mcpDiagnostic } from "./mcp-tools.ts";
@@ -231,26 +228,18 @@ export function resultFor(
 	stop?: Exclude<Outcome, "answered">,
 	diagnostic?: string,
 ) {
-	const changes = results.filter((r) => r.outcome.kind === "effect");
-	const effects = changes.length;
+	const { effects, missing, denied, failed } = checkCompletion(
+		results,
+		expected,
+	);
 	const commandFailure = command
 		? results.map((result) => processDiagnostic(result, command)).find(Boolean)
 		: undefined;
-	const missing = expected.some((expectedCall) => {
-		const found = changes.findIndex(
-			({ call }) =>
-				call.name === expectedCall.name &&
-				isDeepStrictEqual(call.arguments, expectedCall.arguments),
-		);
-		if (found < 0) return true;
-		changes.splice(found, 1);
-		return false;
-	});
 	const status =
 		stop ??
-		(results.some((r) => r.outcome.kind === "denied")
+		(denied
 			? "denied"
-			: commandFailure || results.some((r) => r.outcome.kind === "failed")
+			: commandFailure || failed
 				? "failed"
 				: missing || unconfirmed
 					? "unresolved"

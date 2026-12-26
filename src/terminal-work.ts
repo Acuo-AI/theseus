@@ -6,7 +6,12 @@ import {
 } from "./client.ts";
 import { appendAttachments, type Attachment } from "./attachments.ts";
 import type { HostResult } from "./host.js";
-import { publicText, reviewTarget, type Evidence } from "./output.ts";
+import {
+	publicText,
+	resultFor,
+	reviewTarget,
+	type Evidence,
+} from "./output.ts";
 import type { QueuedRequest } from "./queue.js";
 import { observe } from "./run.ts";
 import type { ApprovalLabel } from "./sessions.js";
@@ -22,6 +27,7 @@ type Options = {
 	session: Conversation;
 	options: ClientOptions;
 	signal: AbortSignal;
+	pendingMaintenance?: Promise<unknown>[];
 	replacePrompt: boolean;
 	context?: string;
 	attachments?: readonly Attachment[];
@@ -41,6 +47,7 @@ export function foreground({
 	session,
 	options,
 	signal,
+	pendingMaintenance,
 	replacePrompt,
 	context,
 	attachments,
@@ -56,6 +63,11 @@ export function foreground({
 	const view = observe(evidence);
 	let active: ReturnType<typeof steer> | undefined;
 	let loaded = false;
+	let awaitingDelivery = false;
+	function deliver() {
+		answered();
+		awaitingDelivery = false;
+	}
 	const corrections: string[] = [];
 	const additions: Attachment[] = [];
 	let attached: string | undefined;
@@ -88,6 +100,7 @@ export function foreground({
 				session,
 				input,
 				signal,
+				pendingMaintenance,
 				evidence,
 				context,
 				attachments,
@@ -98,11 +111,14 @@ export function foreground({
 				queued: queued?.id,
 				approve: permission,
 				onDispatch: view.dispatch,
+				onAnswer: deliver,
 				onCompaction,
 				onEvent(event) {
 					loaded = true;
+					if (event.kind === "candidate")
+						awaitingDelivery =
+							resultFor(evidence, event.text).outcome === "answered";
 					view.event(event);
-					if (event.kind === "candidate" && !signal.aborted) answered();
 					if (event.kind === "progress" && !signal.aborted)
 						progress(publicText(event.text));
 				},
@@ -115,23 +131,24 @@ export function foreground({
 						binding,
 						queue: session.requests,
 						signal,
+						pendingMaintenance,
+						saved() {
+							awaitingDelivery = true;
+						},
+						answered: deliver,
 						current,
 						progress,
 					});
 					active = job;
-					try {
-						const result = job.start(input, queued, session.lastTurn()?.input);
-						if (
-							corrections.length &&
-							job.correct(corrections.join("\n"), attached, additions)
-						)
-							corrections.length = 0;
-						const response = await result;
-						summary = response;
-						return response.completed;
-					} finally {
-						await job.settle();
-					}
+					const result = job.start(input, queued, session.lastTurn()?.input);
+					if (
+						corrections.length &&
+						job.correct(corrections.join("\n"), attached, additions)
+					)
+						corrections.length = 0;
+					const response = await result;
+					summary = response;
+					return response.completed;
 				},
 			});
 		} finally {
@@ -155,5 +172,10 @@ export function foreground({
 		return true;
 	}
 
-	return { run, correct, editable: () => !!active || !loaded };
+	return {
+		run,
+		correct,
+		editable: () => !!active || !loaded,
+		awaitingDelivery: () => awaitingDelivery,
+	};
 }

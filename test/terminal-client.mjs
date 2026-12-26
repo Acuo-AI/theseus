@@ -15,8 +15,8 @@ const emulate = [
 	"const write=process.stdout.write.bind(process.stdout)",
 	"process.stdout.write=(data,...rest)=>{if(String(data).includes('\x1b[1;1H') && !process.stdin.isRaw)throw new Error('First screen appeared before keyboard input was ready.');return write(data,...rest)}",
 ].join(";");
-export function interactive({ fixture, timeout, ...options }, ...args) {
-	const worker = spawn(
+export function interactive({ fixture, ...options }, ...args) {
+	const session = startTerminal(
 		process.execPath,
 		[
 			"--import",
@@ -26,6 +26,28 @@ export function interactive({ fixture, timeout, ...options }, ...args) {
 		],
 		options,
 	);
+	const { see, send, done, finish } = session;
+	async function leave(status = 0) {
+		if (!status) send("\x04");
+		const screen = await finish(status);
+		const cwd = options.cwd;
+		const visible = cwd?.includes("private")
+			? stripVTControlCharacters(screen)
+					.replaceAll(/\\+/g, "/")
+					.replaceAll(cwd.replaceAll("\\", "/"), "")
+			: screen;
+		assert.doesNotMatch(visible, /private/);
+		assert.doesNotMatch(screen, /786501|Obsolete reply/);
+		assert.ok(!screen.includes("\x1b[33m"));
+		assert.ok(screen.endsWith("\x1b[?2004l\x1b[?25h\x1b[?1049l"));
+		assert.equal(session.errors.length > 0, status !== 0, session.errors);
+		return screen;
+	}
+	return { see, send, done, finish, leave };
+}
+
+export function startTerminal(program, args, { timeout, ...options }) {
+	const worker = spawn(program, args, options);
 	let screen = "",
 		errors = "",
 		from = 0;
@@ -57,7 +79,8 @@ export function interactive({ fixture, timeout, ...options }, ...args) {
 	}
 	async function see(value, keys) {
 		if (keys) send(keys);
-		while (!screen.slice(from).includes(value)) {
+		let index = screen.indexOf(value, from);
+		while (index === -1) {
 			assert.ok(
 				!closed,
 				"Missing " +
@@ -68,25 +91,12 @@ export function interactive({ fixture, timeout, ...options }, ...args) {
 					diagnostic(),
 			);
 			await delay(10);
+			index = screen.indexOf(value, from);
 		}
-		from = screen.indexOf(value, from) + value.length;
+		const start = from;
+		from = index + value.length;
 		progress();
-	}
-	async function leave(status = 0) {
-		if (!status) send("\x04");
-		await finish(status);
-		const cwd = options.cwd;
-		const visible = cwd?.includes("private")
-			? stripVTControlCharacters(screen)
-					.replaceAll(/\\+/g, "/")
-					.replaceAll(cwd.replaceAll("\\", "/"), "")
-			: screen;
-		assert.doesNotMatch(visible, /private/);
-		assert.doesNotMatch(screen, /786501|Obsolete reply/);
-		assert.ok(!screen.includes("\x1b[33m"));
-		assert.ok(screen.endsWith("\x1b[?2004l\x1b[?25h\x1b[?1049l"));
-		assert.equal(errors.length > 0, status !== 0, errors);
-		return screen;
+		return screen.slice(start, from);
 	}
 	async function finish(status) {
 		const [code] = await done;
@@ -94,5 +104,19 @@ export function interactive({ fixture, timeout, ...options }, ...args) {
 		assert.equal(code, status, diagnostic());
 		return screen;
 	}
-	return { see, leave, send, done, finish };
+	async function close() {
+		worker.stdin.end();
+		if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+		await done;
+	}
+	return {
+		see,
+		send,
+		done,
+		finish,
+		close,
+		get errors() {
+			return errors;
+		},
+	};
 }

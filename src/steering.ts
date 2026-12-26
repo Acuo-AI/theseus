@@ -1,4 +1,5 @@
 import { recordAssignment } from "./inspection-store.ts";
+import { maintenance } from "./maintenance.ts";
 import type { Inspection } from "./inspection.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -35,6 +36,7 @@ type Worker = {
 	pending?: Event;
 	view: View;
 	access: AbortController;
+	work?: ReturnType<typeof maintenance>;
 	asked: Set<string>;
 };
 
@@ -45,6 +47,9 @@ type Options = {
 	session?: Conversation;
 	binding?: AssignmentBinding;
 	signal: AbortSignal;
+	pendingMaintenance?: Promise<unknown>[];
+	saved?(): void;
+	answered?(): void;
 	progress(text: string): void;
 	current(prompt: string): void;
 };
@@ -56,6 +61,9 @@ export function steer({
 	session,
 	binding,
 	signal,
+	pendingMaintenance,
+	saved: onSaved,
+	answered,
 	progress,
 	current,
 }: Options) {
@@ -67,6 +75,7 @@ export function steer({
 	let inspection: Inspection | undefined;
 	let changes: string[] = [];
 	let finished = false;
+	let started = false;
 
 	function visible(next: RunState) {
 		const state = { ...next, input: worker.prompt };
@@ -147,6 +156,25 @@ export function steer({
 		);
 		if (active !== worker) return;
 		const view = active.view;
+		const complete = (result: HostResult) => {
+			finished = true;
+			active.evidence.results.push(...active.prior);
+			const response = view.finish(
+				result,
+				signal.aborted,
+				session,
+				active.prior,
+			);
+			if (response.outcome === "answered") onSaved?.();
+			done.resolve({ ...response, completed: result });
+		};
+		active.work = maintenance(
+			host,
+			{
+				signal: AbortSignal.any([signal, active.access.signal]),
+			},
+			pendingMaintenance,
+		);
 		const verified = (results: ToolResult[]) => evidence(active.runId, results);
 		const connected = assignment.dispatcher;
 		if (!connected)
@@ -176,20 +204,15 @@ export function steer({
 			)
 				return;
 			queue.deliver(saved);
+			finished = true;
 			return { ...saved, kind: "candidate" as const };
 		}
 		if (request.kind === "resume" && prior?.current.status === "answered") {
 			const saved = await publish();
 			if (active !== worker) return;
 			if (saved) {
-				inspection?.event(saved);
 				view.event(saved);
-				finished = true;
-				active.evidence.results.push(...active.prior);
-				done.resolve({
-					...view.finish(saved, false, session, active.prior),
-					completed: saved,
-				});
+				complete(saved);
 				return;
 			}
 		}
@@ -224,7 +247,18 @@ export function steer({
 					return;
 				}
 				if (event.kind === "unresolved") {
-					active.prior = event.evidence;
+					const accepted = new Map(
+						active.evidence.results.map((result) => [result.call.id, result]),
+					);
+					active.prior = [];
+					for (const result of event.evidence) {
+						if (result.runId === event.runId)
+							accepted.set(result.call.id, result);
+						else active.prior.push(result);
+					}
+					if (event.request.runId === event.runId)
+						accepted.delete(event.request.call.id);
+					active.evidence.results = [...accepted.values()];
 					yield { ...event, kind: "suspended" };
 					return;
 				}
@@ -243,7 +277,11 @@ export function steer({
 			},
 			onEvent(event) {
 				if (active !== worker) return;
-				inspection?.event(event);
+				if (event.kind !== "candidate") inspection?.event(event);
+				if (event.kind === "started" && request.kind === "start") {
+					active.work?.start({ ...request, input: active.prompt }, started);
+					started = true;
+				}
 				view.event(event);
 				if (event.kind === "calls" || event.kind === "resumed")
 					binding?.propose(event);
@@ -263,12 +301,7 @@ export function steer({
 			},
 		});
 		if (active !== worker) return;
-		finished = true;
-		active.evidence.results.push(...active.prior);
-		done.resolve({
-			...view.finish(result, signal.aborted, session, active.prior),
-			completed: result,
-		});
+		complete(result);
 	}
 
 	function launch(
@@ -311,6 +344,7 @@ export function steer({
 		const action = () => execute(active, request, override, prior);
 		const execution = inspection ? inspection.observe(action) : action();
 		execution.catch((error) => {
+			active.work?.finish();
 			if (active === worker) {
 				finished = true;
 				try {
@@ -348,10 +382,18 @@ export function steer({
 		return true;
 	}
 
-	function start(input?: string, queued?: QueuedRequest, prompt?: string) {
+	const settle = () => Promise.allSettled(pending);
+
+	async function start(
+		input?: string,
+		queued?: QueuedRequest,
+		prompt?: string,
+	) {
 		const prior = input === undefined ? queue.current() : undefined;
+		let delivered: Extract<Event, { kind: "candidate" }> | undefined;
+		started = !!prior;
 		assignmentId = prior?.assignmentId ?? queued?.id ?? randomUUID();
-		const startWork = (record?: Inspection) => {
+		const startWork = async (record?: Inspection) => {
 			inspection = record;
 			assignment = factory({
 				assignmentId,
@@ -382,16 +424,50 @@ export function steer({
 					input,
 				);
 			} else throw new Error("Choose a conversation with unfinished work.");
-			return done.promise;
+			const response = await done.promise.finally(() => binding && settle());
+			if (binding) {
+				try {
+					await binding.close();
+				} catch (error) {
+					if (
+						response.outcome !== "denied" &&
+						response.outcome !== "unresolved"
+					)
+						throw error;
+				}
+			}
+			if (
+				response.outcome === "answered" &&
+				response.completed.kind === "candidate"
+			) {
+				const candidate = { ...response.completed, text: response.answer };
+				if (binding) {
+					const current = queue.current()?.current;
+					if (
+						current?.runId !== candidate.runId ||
+						current.revision !== candidate.revision ||
+						current.status !== "answered"
+					)
+						throw new Error("Restore the saved request before delivery.");
+				}
+				inspection?.event(candidate);
+				answered?.();
+				delivered = candidate;
+			}
+			return response;
 		};
-		if (!binding?.inspection) return startWork();
-		return recordAssignment(
-			binding.inspection,
-			assignmentId,
-			!!prior,
-			signal,
-			startWork,
-		);
+		try {
+			if (!binding?.inspection) return await startWork();
+			return await recordAssignment(
+				binding.inspection,
+				assignmentId,
+				!!prior,
+				signal,
+				startWork,
+			);
+		} finally {
+			worker?.work?.finish(delivered);
+		}
 	}
 
 	return {
@@ -402,6 +478,6 @@ export function steer({
 		approval: (request: ToolRequest) => worker.view.approval(request),
 		tool: (name: string) =>
 			worker.evidence.tools?.find((item) => item.name === name),
-		settle: () => Promise.allSettled(pending),
+		settle,
 	};
 }

@@ -8,6 +8,7 @@ import {
 } from "./deliverables.ts";
 export type { Deliverable, DeliveryEvidence } from "./deliverables.ts";
 import { activeInspection, measuredModel } from "./inspection.ts";
+import { harnessStores } from "./validation.ts";
 import { pendingProjection, projectMessages } from "./preferences.ts";
 import {
 	afterEdits,
@@ -1010,8 +1011,10 @@ export function createHarness({
 			if (active.get(runId)?.controller === controller) active.delete(runId);
 		}
 	}
-	return {
+	const harness = {
 		run,
 		...(engine.compaction && { compaction: engine.compaction(model) }),
 	};
+	harnessStores.set(harness, store);
+	return harness;
 }

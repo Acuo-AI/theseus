@@ -75,19 +75,33 @@ jobs:
           mise exec -- npm --prefix .build/second ci --prefer-offline --ignore-scripts --no-audit --no-fund
           mise exec -- npm --prefix .build/second run build
           mise exec -- npm --prefix .build/second run preview
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cd91bf93fc976202b2937707b5f216ae5b308535
+          path: .build/third
+          persist-credentials: false
+      - name: Rebuild the third preview from its original lock
+        id: third
+        shell: bash
+        run: |
+          mise exec -- npm --prefix .build/third ci --prefer-offline --ignore-scripts --no-audit --no-fund
+          mise exec -- npm --prefix .build/third run build
+          mise exec -- npm --prefix .build/third run preview
       - name: Compare the local archive and isolate the consumer
         shell: bash
         env:
           PREVIEW: ${{ steps.pack.outputs.directory }}
           PREVIOUS: .build/history/${{ steps.history.outputs.directory }}
           SECOND: .build/second/${{ steps.second.outputs.directory }}
+          THIRD: .build/third/${{ steps.third.outputs.directory }}
         run: |
           archive=$(mise exec -- node -p 'require("./" + process.env.PREVIEW + "/preview.json").original.filename')
           cmp ".build/$archive" "$PREVIEW/$archive"
           cp -R "$PREVIEW" "$RUNNER_TEMP/standalone"
-          mkdir "$RUNNER_TEMP/standalone/previous" "$RUNNER_TEMP/standalone/second"
+          mkdir "$RUNNER_TEMP/standalone"/{previous,second,third}
           cp "$PREVIOUS"/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.1.tgz} "$RUNNER_TEMP/standalone/previous/"
           cp "$SECOND"/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.2.tgz} "$RUNNER_TEMP/standalone/second/"
+          cp "$THIRD"/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.3.tgz} "$RUNNER_TEMP/standalone/third/"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24.20.0
@@ -103,6 +117,7 @@ jobs:
           npm config get cache
           npm --prefix ./previous ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
           npm --prefix ./second ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
+          npm --prefix ./third ci --omit=dev --prefer-offline --ignore-scripts --no-fund --no-audit
           npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
           probe=$(node -p 'require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "first preview "))')
           cp ./previous/{package.json,package-lock.json,acuo-theseus-0.1.0-preview.1.tgz} "$probe/"
@@ -111,4 +126,4 @@ jobs:
             npm config get cache
             npm ci --offline --omit=dev --ignore-scripts --no-fund --no-audit
           )
-          npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous ./second
+          npm --offline --ignore-scripts run verify -- "$ORIGINAL" "$UPGRADE" ./previous ./second ./third

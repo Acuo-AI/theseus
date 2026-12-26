@@ -1,4 +1,5 @@
 import type {
+	MaintenanceRecord,
 	Measurement,
 	Operation,
 	Request,
@@ -7,7 +8,7 @@ import type {
 
 const outcomes = {
 	answered: "Answered.",
-	interrupted: "The request was interrupted.",
+	interrupted: "No final result has been recorded.",
 	cancelled: "Stopped.",
 	needs_approval: "Waiting for permission.",
 	denied: "Permission was denied.",
@@ -116,7 +117,7 @@ function operation(tool: Operation, index: number) {
 		.join("  ");
 }
 
-function usage(requests: Request[], partial: boolean) {
+function usage(requests: Pick<Request, "usage">[], partial: boolean) {
 	if (!requests.length) return [];
 	const amounts = requests.map((request): Usage => {
 		const counts = request.usage ?? {};
@@ -158,30 +159,62 @@ function usage(requests: Request[], partial: boolean) {
 	].filter(Boolean);
 }
 
+function charges(task: MaintenanceRecord): Pick<Request, "usage">[] {
+	return task.usage
+		? [{ usage: task.usage }]
+		: task.requests.filter(modelRequest);
+}
+
+function maintenance(task: MaintenanceRecord) {
+	const label = {
+		title: "Title",
+		summary: "Presentation summary",
+		maintenance: "Maintenance",
+	}[task.purpose];
+	const owner =
+		task.owner === "independent" ? "separate request" : "for this reply";
+	const counts = charges(task);
+	return [
+		[
+			label,
+			owner,
+			task.result ?? "completion unrecorded",
+			task.end !== undefined && duration(task.end),
+		]
+			.filter(Boolean)
+			.join("  "),
+		...usage(counts, false),
+	].join("  ");
+}
+
 export function describeUsage(records: Measurement[]) {
 	if (!records.length)
 		return "No usage has been recorded for this conversation.";
 	const requests = records
 		.flatMap((facts) => facts.requests)
 		.filter(modelRequest);
+	const tasks = records.flatMap((facts) => facts.maintenance ?? []);
+	const all = [...requests, ...tasks.flatMap(charges)];
 	const corrections = records.reduce(
 		(n, facts) => n + (facts.corrections ?? 0),
 		0,
 	);
 	const queued = records.filter((facts) => facts.queued).length;
-	const summaries = requests.filter(
-		(item) => item.purpose === "summary",
-	).length;
-	const partial = records.some(
-		(facts) => facts.partial || facts.earlierUnmeasured,
-	);
+	const summaries =
+		requests.filter((item) => item.purpose === "summary").length +
+		tasks
+			.filter((task) => task.purpose === "summary")
+			.reduce((sum, task) => sum + charges(task).length, 0);
+	const partial =
+		tasks.some((task) => !task.result) ||
+		records.some((facts) => facts.partial || facts.earlierUnmeasured);
 	return [
-		count(requests.length, "model request"),
+		count(all.length, "model request"),
 		queued && count(queued, "queued request"),
 		corrections && count(corrections, "user correction"),
 		summaries && count(summaries, "summary request"),
 		partial && "Some measurements are missing. Totals are partial.",
-		...usage(requests, partial),
+		...usage(all, partial),
 	]
 		.filter(Boolean)
 		.join("\n");
@@ -200,6 +233,10 @@ export function describeRun(facts?: Measurement) {
 		notebook,
 	} = facts;
 	const model = requests.filter(modelRequest);
+	const tasks = facts.maintenance ?? [];
+	const all = [...model, ...tasks.flatMap(charges)];
+	const complete =
+		tasks.length && tasks.every((item) => item.end !== undefined);
 	const modelWait = model.reduce((sum, request) => sum + request.wait, 0);
 	const reads = tools.filter((tool) => tool.outcome === "read").length;
 	const attempts = tools.reduce((sum, tool) => sum + tool.attempts, 0);
@@ -211,7 +248,7 @@ export function describeRun(facts?: Measurement) {
 		facts.evidence && evidence[facts.evidence],
 		facts.resumes && `Resumed ${count(facts.resumes, "time")}.`,
 		facts.partial && "Measurements are partial.",
-		count(model.length, "model request"),
+		count(all.length, "model request"),
 		...requests.map(purpose),
 		tools.length &&
 			[
@@ -225,6 +262,10 @@ export function describeRun(facts?: Measurement) {
 			`Notebook  ${count(notebook.lines, "line")}  ${count(notebook.repeats, "repeated write")}`,
 		reply !== undefined && `Last tool reply ${duration(reply)}`,
 		accepted !== undefined && `Results accepted ${duration(accepted)}`,
+		facts.firstAnswer !== undefined &&
+			`First useful answer ${duration(facts.firstAnswer)}`,
+		facts.stableAnswer !== undefined &&
+			`Stable answer ${duration(facts.stableAnswer)}`,
 		reply !== undefined && `After the last reply ${duration(elapsed - reply)}`,
 		`Total ${duration(elapsed)}`,
 		[
@@ -235,7 +276,10 @@ export function describeRun(facts?: Measurement) {
 		]
 			.filter(Boolean)
 			.join("  "),
-		...usage(model, !!facts.partial),
+		...tasks.map(maintenance),
+		complete &&
+			`Maintenance finished ${duration(tasks.reduce((latest, item) => Math.max(latest, item.end ?? 0), 0))}`,
+		...usage(all, !!facts.partial || (tasks.length > 0 && !complete)),
 	]
 		.filter(Boolean)
 		.join("\n");

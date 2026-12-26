@@ -2,7 +2,9 @@ import { Ajv } from "ajv";
 import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { fullFormats } from "ajv-formats/dist/formats.js";
-import type { Turn, ToolCall } from "./index.js";
+import { isDeepStrictEqual } from "node:util";
+import type { Host, HostRequest } from "./host.js";
+import type { Turn, ToolCall, Store, Event } from "./index.js";
 
 export function fields(value: unknown) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -13,6 +15,61 @@ export function identifier(value: unknown) {
 }
 
 type Batch = Pick<Turn, "tools" | "results">;
+
+export const harnessStores = new WeakMap<Host["harness"], Store>();
+
+export async function completionEvidence(
+	host: Host,
+	request: HostRequest,
+	event: Event,
+) {
+	const results: Turn["results"] = [];
+	let input = request.kind === "start" ? request.input : undefined;
+	let unconfirmed = false;
+	if (request.kind === "resume") {
+		const store = host.store ?? harnessStores.get(host.harness);
+		const saved = await store?.load(request.runId);
+		if (
+			saved?.runId === request.runId &&
+			saved.revision === event.revision &&
+			event.kind === "resumed"
+		) {
+			input = saved.input;
+			results.push(...structuredClone(saved.results));
+		} else unconfirmed = !!store || !!host.expectedEffects;
+	}
+	return {
+		results,
+		expected: structuredClone(
+			input === undefined ? [] : (host.expectedEffects?.(input) ?? []),
+		),
+		unconfirmed,
+	};
+}
+
+export function checkCompletion(
+	results: Turn["results"],
+	expected: Pick<ToolCall, "name" | "arguments">[],
+) {
+	const changes = results.filter((result) => result.outcome.kind === "effect");
+	const effects = changes.length;
+	const missing = expected.some((expectedCall) => {
+		const found = changes.findIndex(
+			({ call }) =>
+				call.name === expectedCall.name &&
+				isDeepStrictEqual(call.arguments, expectedCall.arguments),
+		);
+		if (found < 0) return true;
+		changes.splice(found, 1);
+		return false;
+	});
+	return {
+		effects,
+		missing,
+		denied: results.some((result) => result.outcome.kind === "denied"),
+		failed: results.some((result) => result.outcome.kind === "failed"),
+	};
+}
 
 export function validateBatch(state: Batch, calls: ToolCall[]) {
 	try {

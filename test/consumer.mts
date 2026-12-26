@@ -29,12 +29,13 @@ import {
 } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
-import { createDshEngine, type DshOptions } from "@acuo/theseus/dsh";
 import {
 	loadHost,
 	runHost,
 	type Host,
 	type HostOptions,
+	type Maintenance,
+	type MaintenanceReport,
 	type ManagedTool,
 } from "@acuo/theseus/host";
 import {
@@ -75,8 +76,6 @@ export async function correct(
 
 const options: EngineOptions = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createEngine(options);
-const previous: DshOptions = options;
-createDshEngine(previous);
 let saved: RunState | undefined;
 const handler: ToolHandler = {
 	tool: {
@@ -238,6 +237,28 @@ export async function reopen(project: string) {
 	} finally {
 		session.close();
 	}
+}
+
+export async function withTitle(host: Host, reports: MaintenanceReport[]) {
+	const title: Maintenance = {
+		owner: "reply",
+		after: "start",
+		purpose: "title",
+		authorize: (_, signal) => signal,
+		run(_, { signal, reportUsage }) {
+			signal.throwIfAborted();
+			reportUsage({ totalTokens: 4, cacheWriteTokens: 2, uncachedTokens: 1 });
+		},
+	};
+	return runHost(
+		{ ...host, maintenance: [title] },
+		{ kind: "start", runId: "title", input: "Read the order." },
+		{
+			onMaintenance(report) {
+				reports.push(report);
+			},
+		},
+	);
 }
 
 export async function resumeWorker(

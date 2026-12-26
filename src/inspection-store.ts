@@ -18,8 +18,17 @@ import {
 	type HostResult,
 	type RunOptions,
 } from "./host.ts";
-import { record, type Measurement } from "./inspection-record.ts";
+import {
+	maintenanceRecord,
+	record,
+	usage,
+	type Measurement,
+	type Request,
+	type MaintenanceRecord,
+} from "./inspection-record.ts";
 import { Inspection } from "./inspection.ts";
+import { maintenance } from "./maintenance.ts";
+import { completionEvidence } from "./validation.ts";
 import { resultFor, type Evidence, type Outcome } from "./output.ts";
 
 export interface InspectionScope {
@@ -31,8 +40,10 @@ export type InspectionOwner = InspectionScope & {
 	session: string;
 	previousTurns?: number;
 	queued?: boolean;
-	preparation?: Measurement;
+	preparation?: Inspection;
 };
+
+const timeout = 5000;
 
 function path({ directory, project }: InspectionScope) {
 	const root = directory ?? join(homedir(), ".theseus", "sessions");
@@ -47,12 +58,47 @@ function read(scope: InspectionScope, query: string, ...values: string[]) {
 		return [];
 	const file = path(scope);
 	if (!existsSync(file)) return [];
-	const db = new DatabaseSync(file, { readOnly: true });
+	const db = new DatabaseSync(file, { readOnly: true, timeout });
 	try {
-		return db
+		db.exec("BEGIN");
+		const table = db.prepare(
+			"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+		);
+		const tasks = table.get("maintenance")
+			? db.prepare("SELECT facts FROM maintenance WHERE run=? ORDER BY rowid")
+			: undefined;
+		const receipts = table.get("late_usage")
+			? db.prepare("SELECT request,usage FROM late_usage WHERE run=?")
+			: undefined;
+		const rows = db
 			.prepare(query)
 			.all(...values)
-			.map((row) => record.parse(JSON.parse(String(row.facts))));
+			.map(({ run, facts }) => ({
+				facts,
+				receipts: receipts?.all(run),
+				jobs: tasks?.all(run),
+			}));
+		db.exec("COMMIT");
+		return rows.map((row) => {
+			const facts = record.parse(JSON.parse(String(row.facts)));
+			const late = new Map(
+				row.receipts?.map(({ request, usage }) => [request, usage]),
+			);
+			for (const request of facts.requests) {
+				const receipt = request.id && late.get(request.id);
+				if (receipt)
+					request.usage = {
+						...request.usage,
+						...usage.parse(JSON.parse(String(receipt))),
+					};
+				delete request.id;
+			}
+			if (row.jobs?.length)
+				facts.maintenance = row.jobs.map((job) =>
+					maintenanceRecord.parse(JSON.parse(String(job.facts))),
+				);
+			return facts;
+		});
 	} finally {
 		db.close();
 	}
@@ -61,7 +107,7 @@ function read(scope: InspectionScope, query: string, ...values: string[]) {
 export function measurements(scope: InspectionOwner) {
 	return read(
 		scope,
-		"SELECT facts FROM reports WHERE session=? ORDER BY position",
+		"SELECT run,facts FROM reports WHERE session=? ORDER BY position",
 		scope.session,
 	);
 }
@@ -70,12 +116,12 @@ export function lastRequest(scope: InspectionScope & { session?: string }) {
 	const rows = scope.session
 		? read(
 				scope,
-				"SELECT facts FROM reports WHERE summary=0 AND session=? ORDER BY position DESC LIMIT 1",
+				"SELECT run,facts FROM reports WHERE summary=0 AND session=? ORDER BY position DESC LIMIT 1",
 				scope.session,
 			)
 		: read(
 				scope,
-				"SELECT facts FROM reports WHERE summary=0 ORDER BY position DESC LIMIT 1",
+				"SELECT run,facts FROM reports WHERE summary=0 ORDER BY position DESC LIMIT 1",
 			);
 	return rows.at(0);
 }
@@ -90,7 +136,7 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			0o600,
 		),
 	);
-	const db = new DatabaseSync(file, { timeout: 5000 });
+	const db = new DatabaseSync(file, { timeout });
 	try {
 		db.exec(`CREATE TABLE IF NOT EXISTS reports (
 			position INTEGER PRIMARY KEY,
@@ -99,12 +145,24 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			summary INTEGER NOT NULL,
 			facts TEXT NOT NULL CHECK(json_valid(facts)),
 			UNIQUE(session, run)
+		);
+		CREATE TABLE IF NOT EXISTS maintenance (
+			run TEXT NOT NULL,
+			task TEXT NOT NULL,
+			facts TEXT NOT NULL CHECK(json_valid(facts)),
+			PRIMARY KEY(run,task)
+		);
+		CREATE TABLE IF NOT EXISTS late_usage (
+			run TEXT NOT NULL,
+			request TEXT NOT NULL,
+			usage TEXT NOT NULL CHECK(json_valid(usage)),
+			PRIMARY KEY(run,request)
 		)`);
 		const reference = createHash("sha256")
 			.update(JSON.stringify([scope.session, run]))
 			.digest("hex");
 		const saved = db
-			.prepare("SELECT facts FROM reports WHERE session=? AND run=?")
+			.prepare("SELECT position,facts FROM reports WHERE session=? AND run=?")
 			.get(scope.session, reference);
 		const history = db
 			.prepare(
@@ -116,17 +174,67 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			? record.parse(JSON.parse(String(saved.facts)))
 			: undefined;
 		const replace = db.prepare(
-			"INSERT OR REPLACE INTO reports(session,run,summary,facts) VALUES (?,?,?,?)",
+			"INSERT OR REPLACE INTO reports(session,run,summary,facts) SELECT ?,?,?,? WHERE (SELECT position FROM reports WHERE session=? AND run=?) IS ?",
 		);
+		const update = db.prepare(
+			"UPDATE reports SET facts=? WHERE position=? AND run=?",
+		);
+		const tasks = new WeakMap<MaintenanceRecord, string>();
+		let position: number | bigint | undefined;
+		function write(action: (connection: DatabaseSync) => void) {
+			if (db.isOpen) return action(db);
+			if (!existsSync(file)) return;
+			const connection = new DatabaseSync(file, { timeout });
+			try {
+				action(connection);
+			} finally {
+				connection.close();
+			}
+		}
 		return {
 			prior,
-			save(facts: Measurement) {
+			save(facts: Measurement, changed?: Request) {
 				if (incomplete) facts.earlierUnmeasured = true;
-				replace.run(
-					scope.session,
-					reference,
-					Number(summary),
-					JSON.stringify(record.parse(facts)),
+				if (db.isOpen) {
+					for (const request of facts.requests) request.id ??= randomUUID();
+					const snapshot = JSON.stringify(
+						record.parse({ ...facts, maintenance: undefined }),
+					);
+					const result =
+						position === undefined
+							? replace.run(
+									scope.session,
+									reference,
+									Number(summary),
+									snapshot,
+									scope.session,
+									reference,
+									saved?.position ?? null,
+								)
+							: update.run(snapshot, position, reference);
+					if (result.changes) {
+						position ??= result.lastInsertRowid;
+						return;
+					}
+				}
+				if (!changed?.id || !changed.usage) return;
+				const { id, usage: counts } = changed;
+				write((connection) => {
+					const merge = connection.prepare(
+						"INSERT INTO late_usage(run,request,usage) VALUES (?,?,?) ON CONFLICT(run,request) DO UPDATE SET usage=json_patch(usage,excluded.usage)",
+					);
+					merge.run(reference, id, JSON.stringify(usage.parse(counts)));
+				});
+			},
+			saveMaintenance(task: MaintenanceRecord) {
+				const key = tasks.get(task) ?? randomUUID();
+				tasks.set(task, key);
+				write((connection) =>
+					connection
+						.prepare(
+							"INSERT INTO maintenance(run,task,facts) VALUES (?,?,?) ON CONFLICT(run,task) DO UPDATE SET facts=excluded.facts",
+						)
+						.run(reference, key, JSON.stringify(maintenanceRecord.parse(task))),
 				);
 			},
 			close() {
@@ -144,23 +252,30 @@ async function capture<T>(
 	request: { runId: string; kind: HostRequest["kind"] } | undefined,
 	action: (inspection: Inspection) => Promise<T>,
 ) {
+	const inspection = scope.preparation ?? new Inspection();
 	let store: ReturnType<typeof writer> | undefined;
 	try {
 		store = writer(scope, request?.runId ?? randomUUID(), !request);
 	} catch {
-		return action(new Inspection());
+		return action(inspection);
 	}
 	const target = store;
 	try {
-		const inspection = new Inspection({
+		inspection.record({
 			prior: target.prior,
-			preparation: scope.preparation,
 			queued: scope.queued,
-			save(facts) {
+			saveMaintenance(task) {
+				try {
+					target.saveMaintenance(task);
+				} catch {
+					inspection.partial();
+				}
+			},
+			save(facts, changed) {
 				if (!request && !facts.requests.length) return;
 				if (request?.kind === "resume" && !target.prior) facts.partial = true;
 				try {
-					target.save(facts);
+					target.save(facts, changed);
 				} catch {
 					facts.partial = true;
 				}
@@ -172,18 +287,14 @@ async function capture<T>(
 	}
 }
 
-export function savePreparation(scope: InspectionOwner, facts: Measurement) {
-	if (!facts.requests.length) return;
-	try {
-		const store = writer(scope, randomUUID(), true);
-		try {
-			store.save(facts);
-		} finally {
-			store.close();
-		}
-	} catch {
-		return;
-	}
+export async function savePreparation(
+	scope: InspectionOwner,
+	outcome: "cancelled" | "failed",
+) {
+	if (!scope.preparation?.hasRequests) return;
+	await capture(scope, undefined, async (inspection) => {
+		inspection.finish(outcome);
+	});
 }
 
 export async function recordAssignment<T extends { outcome: Outcome }>(
@@ -235,6 +346,10 @@ export async function recordSummary<T>(
 
 type Options = RunOptions & {
 	evidence?: Evidence;
+	onAnswer?(
+		event: Extract<HostResult, { kind: "candidate" }>,
+	): void | Promise<void>;
+	pendingMaintenance?: Promise<unknown>[];
 	notebook?: (
 		results: Evidence["results"],
 	) => NonNullable<Measurement["notebook"]> & { complete?: boolean };
@@ -270,29 +385,63 @@ export async function recordRun(
 	scope: InspectionOwner,
 	host: Host,
 	request: HostRequest,
-	{ evidence, signal, onEvent, onDispatch, notebook }: Options = {},
+	{
+		evidence,
+		signal,
+		onEvent,
+		onAnswer,
+		onDispatch,
+		onMaintenance,
+		pendingMaintenance,
+		notebook,
+	}: Options = {},
 ) {
 	return capture<HostResult>(scope, request, async (inspection) => {
-		const proof: Evidence = evidence ?? { expected: [], results: [] };
+		let proof = evidence;
+		const work = maintenance(
+			host,
+			{ signal, onMaintenance },
+			pendingMaintenance,
+		);
 		let result: HostResult | undefined;
+		let sawCandidate = false;
 		try {
-			const resultFromHost = await runHost(host, request, {
-				signal,
-				onEvent(event) {
-					inspection.event(event);
-					if (!evidence && event.kind === "accepted")
-						proof.results.push(...event.results);
-					return onEvent?.(event);
+			const resultFromHost = await runHost(
+				{
+					harness: host.harness,
+					dispatcher: host.dispatcher,
+					close: () => host.close?.(),
 				},
-				onDispatch(report) {
-					inspection.dispatch(report);
-					onDispatch?.(report);
+				request,
+				{
+					signal,
+					async onEvent(event) {
+						proof ??= await completionEvidence(host, request, event);
+						if (event.kind === "candidate") sawCandidate = true;
+						if (event.kind !== "candidate" || !onAnswer)
+							inspection.event(event);
+						if (event.kind === "started" && request.kind === "start")
+							work?.start(request);
+						if (!evidence && event.kind === "accepted")
+							proof.results.push(...structuredClone(event.results));
+						return onEvent?.(event);
+					},
+					onDispatch(report) {
+						inspection.dispatch(report);
+						onDispatch?.(report);
+					},
 				},
-			});
+			);
 			result = resultFromHost;
 			return resultFromHost;
 		} finally {
+			proof ??= { expected: [], results: [] };
 			let status = outcome(result, proof, signal?.aborted);
+			if (!result && sawCandidate) {
+				const withheld = resultFor(proof).outcome;
+				if (withheld === "unresolved" || withheld === "denied")
+					status = withheld;
+			}
 			let state: ReturnType<NonNullable<Options["notebook"]>> | undefined;
 			try {
 				state = notebook?.(proof.results);
@@ -301,7 +450,21 @@ export async function recordRun(
 			} catch {
 				inspection.partial();
 			}
-			inspection.finish(status, state);
+			const answer =
+				status === "answered" && result?.kind === "candidate"
+					? result
+					: undefined;
+			try {
+				if (answer && onAnswer) {
+					status = "failed";
+					inspection.event(answer);
+					await onAnswer(structuredClone(answer));
+					status = "answered";
+				}
+			} finally {
+				inspection.finish(status, state);
+				work?.finish(status === "answered" ? answer : undefined);
+			}
 		}
 	});
 }

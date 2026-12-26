@@ -103,15 +103,17 @@ const commands: Action[] = [
 
 type PublicTurn = ReturnType<typeof previewSession>[number];
 
-function outcomeText(turn: PublicTurn, compact = false) {
+function outcomeText(turn: PublicTurn, compact = false, hideAnswer = false) {
 	const lines: string[] = [];
 	const action = publicText(turn.approval?.description ?? "").replace(
 		/\s+/g,
 		" ",
 	);
 	const details = publicText(turn.approval?.details.join(", ") ?? "");
-	if (turn.answer !== undefined) lines.push(publicText(turn.answer));
-	else if (turn.stopped) lines.push(compact ? "Stopped." : messages.cancelled);
+	if (turn.answer !== undefined) {
+		if (!hideAnswer) lines.push(publicText(turn.answer));
+	} else if (turn.stopped)
+		lines.push(compact ? "Stopped." : messages.cancelled);
 	else if (turn.approval === undefined) lines.push("Unfinished request.");
 	else if (compact)
 		lines.push(
@@ -224,6 +226,7 @@ export class Terminal {
 	private pending = false;
 	private replaceable = false;
 	private active?: AbortController;
+	private readonly finishing = new Map<string, AbortController>();
 	demo = false;
 	private setup?: "project" | "model";
 	private form?: ModelForm & { editor: Editor };
@@ -609,16 +612,22 @@ export class Terminal {
 		);
 	}
 
-	private restore(session: Conversation, hideLast = false) {
+	private restore(session: Conversation, hide?: "turn" | "answer") {
 		const last = session.lastTurn();
 		this.waiting = session.requests.waiting();
 		const turns = session.transcript();
-		if (hideLast) turns.pop();
-		this.transcript = turns.flatMap((turn, index) => [
-			`> ${publicText(turn.input)}`,
-			...(this.commandLog.get(index) ?? []),
-			outcomeText(turn),
-		]);
+		if (hide === "turn") turns.pop();
+		this.transcript = turns.flatMap((turn, index) =>
+			[
+				`> ${publicText(turn.input)}`,
+				...(this.commandLog.get(index) ?? []),
+				outcomeText(
+					turn,
+					false,
+					hide === "answer" && index === turns.length - 1,
+				),
+			].filter(Boolean),
+		);
 		this.pending =
 			!!last && last.status !== "answered" && last.status !== "cancelled";
 		this.replaceable = this.pending && session.canReplacePrompt();
@@ -751,16 +760,18 @@ export class Terminal {
 	private async send(input?: string, queued?: QueuedRequest, change?: string) {
 		const session = this.session;
 		if (!session) return;
-		const controller = new AbortController();
-		this.active = controller;
-		const { signal } = controller;
+		let withheld = false;
+		let controller = new AbortController();
 		const attachments = queued ? [] : this.attachments;
 		if (!queued) this.attachments = [];
 		try {
-			do {
+			for (;;) {
+				this.active = controller;
+				const { signal } = controller;
+				const pendingMaintenance: Promise<unknown>[] = [];
 				this.notice = "";
 				this.scroll = 0;
-				if (this.pending) this.restore(session, true);
+				if (this.pending) this.restore(session, "turn");
 				const current = (prompt: string) => {
 					this.work = [`> ${publicText(prompt)}`, "In progress"];
 					this.waiting = session.requests
@@ -773,6 +784,7 @@ export class Terminal {
 					: attachmentContext(attachments, undefined, signal);
 				const operation = foreground({
 					options: this.options,
+					pendingMaintenance,
 					context: change ? undefined : context,
 					attachments: change || queued ? undefined : attachments,
 					finished: (evidence) => {
@@ -818,6 +830,7 @@ export class Terminal {
 				const result = operation.run(input, queued);
 				if (change) operation.correct(change, context, attachments);
 				const response = await result;
+				this.trackMaintenance(session.id, controller, pendingMaintenance);
 				if (
 					response.outcome === "unresolved" &&
 					response.completed?.kind === "pending"
@@ -845,8 +858,11 @@ export class Terminal {
 				queued = this.waiting[0];
 				input = queued.input;
 				change = undefined;
-			} while (!signal.aborted);
+				controller = new AbortController();
+			}
 		} catch (error) {
+			const { signal } = controller;
+			withheld = this.operation?.awaitingDelivery() ?? false;
 			if (error instanceof FileError && input && !queued)
 				this.editor.insert(input, true);
 			if (
@@ -859,10 +875,11 @@ export class Terminal {
 				this.editor.insert(input, true);
 				this.attachments = attachments;
 			}
-			this.notice =
-				error instanceof SetupError ||
-				error instanceof ConnectionError ||
-				error instanceof FileError
+			this.notice = withheld
+				? "The request failed. Use Tab in /sessions to check the saved reply."
+				: error instanceof SetupError ||
+						error instanceof ConnectionError ||
+						error instanceof FileError
 					? error.message
 					: signal.aborted
 						? error === signal.reason
@@ -877,10 +894,24 @@ export class Terminal {
 			this.menu = undefined;
 			this.paused = undefined;
 			this.work = [];
-			this.restore(session);
+			this.restore(session, withheld ? "answer" : undefined);
 			this.draw();
 		}
 		return this.resumeInput();
+	}
+
+	private trackMaintenance(
+		session: string,
+		controller: AbortController,
+		work: Promise<unknown>[],
+	) {
+		this.finishing.delete(session);
+		if (!work.length) return;
+		this.finishing.set(session, controller);
+		void Promise.allSettled(work).then(() => {
+			if (this.finishing.get(session) === controller)
+				this.finishing.delete(session);
+		});
 	}
 
 	private enqueue(input: string) {
@@ -1130,6 +1161,8 @@ export class Terminal {
 				if (action)
 					return this.invoke((signal) => action.run(this, "", signal));
 				if (key === "Ctrl+C") {
+					if (this.session && !this.editor.text && !this.attachments.length)
+						this.finishing.get(this.session.id)?.abort();
 					this.editor.take();
 					this.attachments = [];
 					this.pastedPath = undefined;
@@ -1144,6 +1177,7 @@ export class Terminal {
 		this.closed = true;
 		this.endPicker();
 		this.active?.abort();
+		for (const controller of this.finishing.values()) controller.abort();
 		this.screen.close();
 		this.session?.close();
 		this.options.selection?.discard?.();

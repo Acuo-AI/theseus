@@ -1,6 +1,6 @@
 {
 	"name": "@acuo/theseus",
-	"version": "0.1.0-preview.3",
+	"version": "0.1.0-preview.4",
 	"license": "Apache-2.0",
 	"description": "Standalone TypeScript harness for running agents inside an application or on its own.",
 	"private": true,
@@ -40,10 +40,6 @@
 		"./engine": {
 			"types": "./.build/engine.d.ts",
 			"import": "./.build/engine.js"
-		},
-		"./dsh": {
-			"types": "./.build/dsh.d.ts",
-			"import": "./.build/dsh.js"
 		}
 	},
 	"files": [
@@ -65,8 +61,6 @@
 		".build/model-credentials.js",
 		".build/model-picker.js",
 		".build/model-discovery.js",
-		".build/dsh.d.ts",
-		".build/dsh.js",
 		".build/engine-history.js",
 		".build/engine.d.ts",
 		".build/engine.js",
@@ -87,6 +81,7 @@
 		".build/inspection-store.js",
 		".build/inspection-view.js",
 		".build/inspection.js",
+		".build/maintenance.js",
 		".build/mcp-actions.js",
 		".build/mcp-settings.d.ts",
 		".build/mcp-settings.js",

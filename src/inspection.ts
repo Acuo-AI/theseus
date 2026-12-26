@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fileMeasurement } from "./inspection-record.ts";
 import type { Event, Model, ToolResult } from "./index.js";
+import type { Maintenance, MaintenanceReport } from "./host.js";
 import type {
+	MaintenanceRecord,
 	Measurement,
 	Operation,
 	Request,
@@ -13,6 +15,7 @@ type Source = "host" | "connection";
 type Context = {
 	run: Inspection;
 	request?: Request;
+	changed?(): void;
 	source?: Source | "correction";
 	pause?: () => (() => void) | undefined;
 };
@@ -29,8 +32,15 @@ export function activeInspection() {
 }
 
 export function reportUsage(usage: Usage) {
-	const request = shared[key]?.getStore()?.request;
-	if (!request) return;
+	const current = shared[key]?.getStore();
+	if (current?.request) updateUsage(current.request, usage, current.changed);
+}
+
+function updateUsage(
+	target: { usage?: Usage },
+	usage: Usage,
+	changed?: () => void,
+) {
 	const counts: Usage = {};
 	for (const name of [
 		"inputTokens",
@@ -50,7 +60,10 @@ export function reportUsage(usage: Usage) {
 		)
 			counts[name] = value;
 	}
-	if (Object.keys(counts).length) request.usage = counts;
+	if (Object.keys(counts).length) {
+		target.usage = { ...target.usage, ...counts };
+		changed?.();
+	}
 }
 
 export function measuredModel(model: Model, source: Source = "host"): Model {
@@ -66,63 +79,79 @@ export function measuredConnection(model: Model): Model {
 
 type Options = {
 	now?: () => number;
-	save?: (facts: Measurement) => void;
+	save?: (facts: Measurement, changed?: Request) => void;
+	saveMaintenance?: (task: MaintenanceRecord) => void;
 	prior?: Measurement;
-	preparation?: Measurement;
 	queued?: boolean;
 };
 
 export class Inspection {
 	private readonly now: () => number;
-	private readonly save?: Options["save"];
-	private readonly start: number;
-	private readonly data: Measurement;
+	private save?: Options["save"];
+	private saveMaintenance?: Options["saveMaintenance"];
+	private start: number;
+	private data: Measurement = {
+		outcome: "interrupted",
+		elapsed: 0,
+		toolWait: 0,
+		verification: 0,
+		requests: [],
+		tools: [],
+		resumes: 0,
+	};
+	private readonly delegated = new WeakMap<Request, Request>();
 	private batch: Operation[] = [];
 	private readonly operations = new Map<string, Operation>();
 	private revision = 0;
+	private firstAnswer?: number;
 	private end?: number;
 
 	constructor({
 		now = () => performance.now(),
 		save,
-		prior,
-		preparation,
-		queued,
-	}: Options = {}) {
+	}: Pick<Options, "now" | "save"> = {}) {
 		this.now = now;
-		this.start =
-			now() -
-			(prior?.elapsed ?? 0) -
-			(preparation?.requests.length ? preparation.elapsed : 0);
+		this.start = now();
 		this.save = save;
-		this.data = prior
-			? structuredClone(prior)
-			: {
-					outcome: "interrupted",
-					elapsed: 0,
-					toolWait: 0,
-					verification: 0,
-					requests: [],
-					tools: [],
-					resumes: 0,
-				};
-		this.data.outcome = "interrupted";
+	}
+
+	get hasRequests() {
+		return this.data.requests.length > 0;
+	}
+
+	record({ save, saveMaintenance, prior, queued }: Omit<Options, "now">) {
+		if (!this.hasRequests) this.start = this.now();
+		this.save = save;
+		this.saveMaintenance = saveMaintenance;
+		if (prior) {
+			this.start -= prior.elapsed;
+			const previous = structuredClone(prior);
+			previous.requests.push(...this.data.requests);
+			previous.outcome = "interrupted";
+			this.data = previous;
+		}
 		if (queued) this.data.queued = true;
-		if (preparation?.requests.length)
-			this.data.requests.push(...preparation.requests);
 	}
 
 	observe<T>(run: () => T) {
 		return context().run({ run: this }, run);
 	}
 
-	private checkpoint() {
+	private checkpoint(changed?: Request) {
+		while (changed) {
+			const request = this.delegated.get(changed);
+			if (!request) break;
+			request.usage = { ...request.usage, ...changed.usage };
+			delete changed.usage;
+			changed = request;
+		}
 		this.data.elapsed = (this.end ?? this.now()) - this.start;
-		this.save?.(this.data);
+		this.save?.(this.data, changed);
 	}
 
 	corrected() {
 		this.revision++;
+		this.firstAnswer = undefined;
 		this.data.revising = true;
 		this.data.corrections = (this.data.corrections ?? 0) + 1;
 		delete this.data.pending;
@@ -131,11 +160,63 @@ export class Inspection {
 		this.checkpoint();
 	}
 
+	maintenance({ owner, purpose }: Maintenance) {
+		const task: MaintenanceRecord = { owner, purpose, requests: [] };
+		this.data.maintenance ??= [];
+		this.data.maintenance.push(task);
+		const save = () => this.saveMaintenance?.(task);
+		const child = new Inspection({
+			now: this.now,
+			save(facts) {
+				task.requests = facts.requests;
+				const [first] = task.requests;
+				if (first && task.usage) {
+					first.usage = { ...task.usage, ...first.usage };
+					delete task.usage;
+				}
+				save();
+			},
+		});
+		save();
+		return {
+			observe: child.observe.bind(child),
+			reportUsage(usage: Usage) {
+				const current = shared[key]?.getStore();
+				if (current?.run === child && current.request)
+					updateUsage(current.request, usage, current.changed);
+				else updateUsage(task.requests.at(-1) ?? task, usage, save);
+			},
+			finish: (result: MaintenanceReport["result"]): MaintenanceReport => {
+				task.result = result;
+				task.end = this.now() - this.start;
+				save();
+				return {
+					owner,
+					purpose,
+					result,
+					elapsed: task.end,
+					get usage() {
+						return structuredClone(
+							task.usage
+								? [task.usage]
+								: task.requests.flatMap((request) => request.usage ?? []),
+						);
+					},
+				};
+			},
+		};
+	}
+
 	private request(purpose: Request["purpose"], wrapper?: Request) {
 		const current: Request = { purpose, result: "interrupted", wait: 0 };
 		if (wrapper) {
 			const index = this.data.requests.indexOf(wrapper);
 			if (index !== -1) this.data.requests.splice(index, 1);
+			if (wrapper.usage) {
+				current.usage = wrapper.usage;
+				delete wrapper.usage;
+			}
+			this.delegated.set(wrapper, current);
 			if (purpose === "correction") current.modelCalled = true;
 		}
 		this.data.requests.push(current);
@@ -171,6 +252,7 @@ export class Inspection {
 			run: this,
 			request,
 			source,
+			changed: () => this.checkpoint(request),
 			pause() {
 				if (waiting === undefined) return;
 				stop();
@@ -238,7 +320,12 @@ export class Inspection {
 		let answer: string | undefined;
 		try {
 			answer = await context().run(
-				{ run: this, request: correction, source: "correction" },
+				{
+					run: this,
+					request: correction,
+					source: "correction",
+					changed: () => this.checkpoint(correction),
+				},
 				action,
 			);
 			return answer;
@@ -286,8 +373,10 @@ export class Inspection {
 				for (const result of event.results) this.verified(result);
 				break;
 			case "cancelled":
-			case "candidate":
 				this.end = this.now();
+				break;
+			case "candidate":
+				this.firstAnswer ??= this.now() - this.start;
 				break;
 		}
 		this.checkpoint();
@@ -310,6 +399,7 @@ export class Inspection {
 	}
 
 	attempt(index: number) {
+		const revision = this.revision;
 		const operation = this.batch[index];
 		if (operation) operation.attempts++;
 		this.checkpoint();
@@ -317,7 +407,8 @@ export class Inspection {
 		return (received: boolean) => {
 			const end = this.now();
 			this.data.toolWait += end - start;
-			if (received) this.data.reply = end - this.start;
+			if (received && revision === this.revision && this.end === undefined)
+				this.data.reply = end - this.start;
 		};
 	}
 
@@ -383,6 +474,10 @@ export class Inspection {
 	finish(outcome: Measurement["outcome"], notebook?: Measurement["notebook"]) {
 		this.end ??= this.now();
 		this.data.outcome = outcome;
+		if (outcome === "answered" && this.firstAnswer !== undefined) {
+			this.data.firstAnswer = this.firstAnswer;
+			this.data.stableAnswer = this.end - this.start;
+		}
 		if (notebook)
 			this.data.notebook = { lines: notebook.lines, repeats: notebook.repeats };
 		this.checkpoint();

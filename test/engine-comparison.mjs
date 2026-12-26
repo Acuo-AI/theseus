@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHarness, protocolVersion } from "@acuo/theseus";
 import { createEngine } from "@acuo/theseus/engine";
-import { createDshEngine } from "@acuo/theseus/dsh";
 import { createDispatcher } from "@acuo/theseus/tools";
 
 const id = { version: protocolVersion, runId: "example" };
@@ -115,7 +114,7 @@ async function execute(engine, model) {
 const options = { contextTokens: 8192, outputTokens: 1024 };
 const engine = createEngine(options);
 const first = await execute(engine, fromTurn);
-assert.deepEqual(await execute(createDshEngine(options), fromMessages), first);
+assert.deepEqual(await execute(createEngine(options), fromMessages), first);
 assert.deepEqual(await execute(undefined, fromTurn), first);
 assert.deepEqual(await execute(engine, fromMessages), first);
 assert.deepEqual(await execute(substitute, fromTurn), first);

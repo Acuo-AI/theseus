@@ -245,6 +245,7 @@ export async function clientHost(
 		const visible = () => new Set(handlers().map(({ tool }) => tool.name));
 		return {
 			store: host.store,
+			maintenance: host.maintenance,
 			assignment: host.assignment?.bind(host),
 			journal: host.journal,
 			engine: host.engine,
@@ -433,6 +434,7 @@ function observedHost(host: Host, evidence: Evidence): Host {
 	let tools: Evidence["tools"];
 	return {
 		harness,
+		maintenance: host.maintenance,
 		dispatcher: {
 			discover() {
 				tools ??= immutable(structuredClone(dispatcher.discover()));
@@ -525,6 +527,7 @@ export function inspectInput(options: ClientOptions, input: string) {
 export type AssignmentBinding = {
 	inspection: InspectionOwner;
 	host: Host;
+	close(): Promise<void>;
 	factory: NonNullable<Host["assignment"]>;
 	settings: RequestSettings;
 	evidence: Evidence;
@@ -548,6 +551,9 @@ export async function perform({
 	approve,
 	signal,
 	onEvent,
+	onAnswer,
+	onMaintenance,
+	pendingMaintenance,
 	onDispatch,
 	onUsage,
 	onOutput,
@@ -557,6 +563,10 @@ export async function perform({
 	CommandClient & {
 		options: ClientOptions;
 		session: Conversation;
+		pendingMaintenance?: Promise<unknown>[];
+		onAnswer?(
+			event: Extract<HostResult, { kind: "candidate" }>,
+		): void | Promise<void>;
 		onUsage?: (usage: Usage) => void;
 		onCompaction?: (message: string) => void;
 		input?: string;
@@ -603,6 +613,7 @@ export async function perform({
 	let host = await open();
 	const setup = new Inspection();
 	const report: InspectionOwner = {
+		preparation: setup,
 		project: options.project,
 		session: session.id,
 		previousTurns: session.turnCount(),
@@ -711,11 +722,14 @@ export async function perform({
 			const pending = [...(attachments ?? [])];
 			check?.([tools, evidence.expected]);
 			if (replacePrompt) await session.replaceInput(host);
-			report.preparation = setup.finish("answered");
 			measuring = true;
 			return await runAssignment({
 				inspection: report,
 				host,
+				async close() {
+					delegated = true;
+					await host.close?.();
+				},
 				factory: host.assignment,
 				tools,
 				checked,
@@ -763,11 +777,13 @@ export async function perform({
 			}
 		}
 		delegated = true;
-		report.preparation = setup.finish("answered");
 		measuring = true;
 		const result = await recordRun(report, observed, request, {
 			evidence,
 			signal,
+			onAnswer,
+			onMaintenance,
+			pendingMaintenance,
 			onDispatch,
 			async onEvent(event) {
 				if (event.kind === "candidate") event.text = checked(event.text);
@@ -790,10 +806,7 @@ export async function perform({
 			: result;
 	} finally {
 		if (!measuring)
-			savePreparation(
-				report,
-				setup.finish(signal?.aborted ? "cancelled" : "failed"),
-			);
+			await savePreparation(report, signal?.aborted ? "cancelled" : "failed");
 		if (!delegated) await host.close?.();
 	}
 }

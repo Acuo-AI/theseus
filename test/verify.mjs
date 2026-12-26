@@ -30,7 +30,8 @@ const { original, upgrade, bin, dependencies, devDependencies } =
 assert.deepEqual(bin, { theseus: ".build/cli.js" });
 const name = "@acuo/theseus";
 const installed = `node_modules/${name}`;
-const [expected, expectedUpgrade, previous, second] = process.argv.slice(2);
+const [expected, expectedUpgrade, previous, second, third] =
+	process.argv.slice(2);
 assert.equal(
 	original.integrity,
 	expected,
@@ -56,7 +57,7 @@ function checkArchive(record) {
 	);
 }
 assert.match(upgrade.version, /-test-upgrade$/);
-checkHistory(previous, original, second);
+checkHistory(previous, original, second, third);
 checkArchive(original);
 checkArchive(upgrade);
 
@@ -212,6 +213,9 @@ function install(record, step) {
 	const manifest = read(join(installed, "package.json"));
 	assert.equal(manifest.name, name);
 	assert.equal(manifest.version, record.version);
+	assert.equal(Object.hasOwn(manifest.exports, "./dsh"), false);
+	for (const file of ["dsh.js", "dsh.d.ts"])
+		assert.equal(existsSync(join(installed, ".build", file)), false);
 	assert.equal(manifest.license, "Apache-2.0");
 	assert.deepEqual(manifest.bin, bin);
 	assert.deepEqual(manifest.dependencies, dependencies);
@@ -249,6 +253,8 @@ function install(record, step) {
 		run("sessions.mjs");
 		run("notebook.mjs");
 		run("inspection.mjs");
+		run("delivery.mjs");
+		run("summary-usage.mjs");
 		run("evidence.mjs");
 		run("continued-evidence.mjs");
 		run("reused-evidence.mjs");
@@ -339,13 +345,23 @@ try {
 } finally {
 	rmSync(files, { recursive: true, force: true });
 }
+for (const script of [
+	"stable-history.mjs",
+	"retained-evidence.mjs",
+	"preference-context.mjs",
+	"checklist.mjs",
+	"checklist-order.mjs",
+])
+	run(script);
 
 const native = replay(process.cwd(), "native");
 checks.add("engine-parity.mjs");
-const history = previous ? rollback(previous, original, second, native) : null;
+const history = previous
+	? rollback(previous, original, second, native, third)
+	: null;
 if (!history)
 	console.log(
-		"Pass the saved first preview folder after the two digests to check rollback.",
+		"Pass the saved preview folders in order after the two digests to check rollback.",
 	);
 const orders = read(join(output, "orders.json"));
 assert.equal(orders.integrity, expected);

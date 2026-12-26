@@ -8,6 +8,8 @@ import { isDeepStrictEqual } from "node:util";
 import { assignmentFactory } from "../src/assignment-host.ts";
 import type { AssignmentOptions } from "../src/assignments.js";
 import { createHarness, type ToolResult } from "../src/index.ts";
+import type { Maintenance } from "../src/host.ts";
+import { lastRequest, recordAssignment } from "../src/inspection-store.ts";
 import { openSession } from "../src/sessions.ts";
 import { steer } from "../src/steering.ts";
 import {
@@ -78,10 +80,12 @@ function setup(t: TestContext) {
 	function run(
 		model: AssignmentOptions["model"],
 		applies?: AssignmentOptions["applies"],
+		maintenance?: readonly Maintenance[],
 	) {
 		const { journal, store, requests } = session;
 		const recovery = { journal, read: did, handlers: () => [handler] };
 		const host = {
+			maintenance,
 			harness: createHarness({
 				store,
 				model: async function* () {},
@@ -115,6 +119,7 @@ function setup(t: TestContext) {
 		};
 	}
 	return {
+		directory,
 		ledger,
 		handler,
 		run,
@@ -126,6 +131,114 @@ function setup(t: TestContext) {
 		},
 	};
 }
+
+test("correcting a request replaces its title work without restarting a separate assignment", async (t) => {
+	const env = setup(t);
+	const original = Promise.withResolvers<AbortSignal>();
+	const independent = Promise.withResolvers<AbortSignal>();
+	const release = Promise.withResolvers<void>();
+	const stop = new AbortController();
+	const labels: string[] = [];
+	const answers: string[] = [];
+	const prices: (() => void)[] = [];
+	let separate = 0;
+	const active = env.run(
+		async function* ({ input }) {
+			if (!input.includes(change)) {
+				await release.promise;
+				yield { kind: "progress", text: obsolete };
+				yield { kind: "candidate", text: obsolete };
+				return;
+			}
+			yield { kind: "candidate", text: corrected };
+		},
+		undefined,
+		[
+			{
+				after: "start",
+				owner: "reply",
+				purpose: "title",
+				async authorize(request, signal) {
+					if (request.kind === "start" && request.input === guide) {
+						original.resolve(signal);
+						await release.promise;
+					}
+					return signal;
+				},
+				run(request, { reportUsage }) {
+					if (request.kind === "start") labels.push(request.input);
+					reportUsage({ totalTokens: 2 });
+					prices.push(() => reportUsage({ cost: 0.02 }));
+				},
+			},
+			{
+				after: "start",
+				owner: "independent",
+				signal: stop.signal,
+				purpose: "maintenance",
+				authorize: (_, signal) => signal,
+				async run(_, { signal, reportUsage }) {
+					separate++;
+					independent.resolve(signal);
+					reportUsage({ totalTokens: 3 });
+					prices.push(() => reportUsage({ cost: 0.28 }));
+					await release.promise;
+				},
+			},
+			{
+				after: "answer",
+				owner: "reply",
+				purpose: "summary",
+				authorize: (_, signal) => signal,
+				run(request) {
+					if (request.kind === "candidate") answers.push(request.text);
+					throw new Error("Optional summary failed");
+				},
+			},
+		],
+	);
+	const scope = { directory: env.directory, session: env.session.id };
+	const result = await recordAssignment(
+		scope,
+		"guide",
+		false,
+		stop.signal,
+		async () => {
+			const pending = active.start(guide);
+			const [before, other] = await Promise.all([
+				original.promise,
+				independent.promise,
+			]);
+			assert.equal(active.correct(change), true);
+			assert.equal(before.aborted, true);
+			assert.equal(other.aborted, false);
+			return pending;
+		},
+	);
+	assert.equal(result.answer, corrected);
+	release.resolve();
+	await setImmediate();
+	assert.deepEqual(labels, [[guide, change].join("\n")]);
+	assert.deepEqual(answers, [corrected]);
+	assert.equal(separate, 1);
+	assert.equal((await independent.promise).aborted, false);
+	assert.deepEqual(env.progress, []);
+	env.reopen();
+	const saved = lastRequest(scope);
+	assert.ok(saved?.maintenance);
+	assert.deepEqual(
+		saved.maintenance.map((task) => task.result),
+		["cancelled", "completed", "completed", "failed"],
+	);
+	for (const price of prices.reverse()) {
+		price();
+		price();
+	}
+	saved.maintenance[1].usage = { totalTokens: 3, cost: 0.28 };
+	saved.maintenance[2].usage = { totalTokens: 2, cost: 0.02 };
+	assert.deepEqual(lastRequest(scope), saved);
+	assert.deepEqual(env.history(), [labels[0], corrected]);
+});
 
 for (const order of ["old first", "old last"]) {
 	test(`only the corrected guide finishes with verified facts, ${order}`, async (t) => {
@@ -216,6 +329,48 @@ test("stop during a pending decision removes the old approval and preserves the 
 	assert.deepEqual(env.history(), []);
 	assert.deepEqual(env.ledger, []);
 });
+
+for (const sequential of [false, true]) {
+	test(`a restored approval counts each change once across ${sequential ? "two batches" : "one batch"}`, async (t) => {
+		const env = setup(t);
+		const moss = { description: iris.description, details: ["target Moss"] };
+		const calls = [action("Iris"), action("Moss", "second")];
+		const model: AssignmentOptions["model"] = async function* ({ results }) {
+			if (!results.length)
+				yield { kind: "calls", calls: sequential ? calls.slice(0, 1) : calls };
+			else if (results.length === 1)
+				yield { kind: "calls", calls: calls.slice(1) };
+			else {
+				assert.deepEqual(
+					results.map(({ call }) => call),
+					calls,
+				);
+				yield { kind: "candidate", text: "Added both lines." };
+			}
+		};
+		env.handler.authorize = ({ call }, signal) =>
+			call.id === "second" ? undefined : signal;
+		const pending = await env.run(model).start("Add Iris and Moss.");
+		assert.equal(pending.outcome, "needs_approval");
+		assert.equal(pending.effects, 1);
+		env.reopen();
+		const [before] = env.session.transcript();
+		assert.deepEqual(before.changes, [iris]);
+		assert.deepEqual(before.approval, moss);
+		env.handler.authorize = (_, signal) => signal;
+		const restored = await env.run(model).resume();
+		assert.equal(restored.outcome, "answered");
+		assert.equal(restored.effects, 2);
+		env.reopen();
+		const [after] = env.session.transcript();
+		assert.deepEqual(after.changes, [iris, moss]);
+		assert.equal(after.answer, "Added both lines.");
+		assert.deepEqual(
+			env.ledger.map(({ call }) => call),
+			calls,
+		);
+	});
+}
 
 test("a late receipt is reconciled once after restart and can't authorize a second write", async (t) => {
 	const env = setup(t);
@@ -352,6 +507,72 @@ test("a saved approval no longer shows an earlier change if the receipt expires 
 	assert.equal(suspended.approval, undefined);
 	assert.deepEqual(env.ledger, []);
 });
+
+for (const [index, name] of ["Iris", "Clover", "Rose"].entries()) {
+	test(`a restored correction shows each verified change once while ${name} is unconfirmed`, async (t) => {
+		const env = setup(t);
+		const ready = Promise.withResolvers<void>();
+		const calls = [
+			action("Clover"),
+			action("Rose", "second"),
+			action("Moss", "third"),
+		];
+		const changes = [
+			iris,
+			...calls.map(({ arguments: { target } }) => ({
+				description: iris.description,
+				details: [`target ${target}`],
+			})),
+		];
+		env.handler.authorize = ({ call }, signal) =>
+			call.id === "third" ? undefined : signal;
+		const model: AssignmentOptions["model"] = async function* (
+			{ input, results },
+			signal,
+		) {
+			if (input.includes(change)) {
+				const call = calls[results.length];
+				if (call) yield { kind: "calls", calls: [call] };
+				else yield { kind: "candidate", text: "Added all four lines." };
+			} else if (!results.length)
+				yield { kind: "calls", calls: [action("Iris")] };
+			else {
+				ready.resolve();
+				await new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+			}
+		};
+		const work = env.run(model);
+		const result = work.start(guide);
+		await ready.promise;
+		work.correct(change);
+		assert.equal((await result).outcome, "needs_approval");
+		env.reopen();
+		assert.deepEqual(env.session.transcript()[0].changes, changes.slice(0, 3));
+		const [expired] = env.ledger.splice(index, 1);
+		assert.ok(expired);
+		const paused = await env.run(model).resume();
+		assert.equal(paused.outcome, "unresolved");
+		assert.equal(paused.effects, 2);
+		env.reopen();
+		const [waiting] = env.session.transcript();
+		assert.deepEqual(waiting.changes, changes.slice(0, 3).toSpliced(index, 1));
+		assert.equal(waiting.approval, undefined);
+		assert.equal(waiting.answer, undefined);
+		env.ledger.splice(index, 0, expired);
+		env.handler.authorize = (_, signal) => signal;
+		const resumed = await env.run(model).resume();
+		assert.equal(resumed.outcome, "answered");
+		assert.equal(resumed.effects, 4);
+		env.reopen();
+		assert.deepEqual(env.session.transcript()[0].changes, changes);
+		assert.deepEqual(
+			env.ledger.map(({ call }) => call),
+			[action("Iris"), ...calls],
+		);
+	});
+}
 
 test("a corrected answer restores its earlier receipt before delivery without another write", async (t) => {
 	const env = setup(t);

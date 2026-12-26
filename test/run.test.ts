@@ -42,6 +42,19 @@ test("a command preserves prompts and redirected content as separate values", ()
 	assert.equal(inputFor("  ", ""), undefined);
 });
 
+test("late activity cannot append another script event after a candidate or Stop", (t) => {
+	const log = t.mock.method(console, "log", () => {});
+	const event = { runId: "current", version: 1, revision: 2 } as const;
+	for (const stopped of [false, true]) {
+		const view = observe({ results: [], expected: [] }, "jsonl");
+		if (stopped) view.finish(undefined, true);
+		else view.event({ ...event, kind: "candidate", text: "Saved." });
+		view.event({ ...event, kind: "progress", text: "Obsolete" });
+		view.event({ ...event, kind: "calls", calls: [] });
+	}
+	assert.equal(log.mock.callCount(), 0);
+});
+
 test("malformed flags and ambiguous arguments stop before opening the host", () => {
 	for (const argv of [
 		["--model"],

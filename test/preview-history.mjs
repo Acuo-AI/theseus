@@ -38,10 +38,17 @@ const baseline = {
 	integrity:
 		"sha512-nZrUJbtQIyxHGC8VOGbmzhJXBqUrK32pSeGAI6Rv3pppQmMw3BdSUYJyyLonFOs/HFiDMjuCfWM+PXBx4y3+sA==",
 };
+const thirdPreview = {
+	version: "0.1.0-preview.3",
+	filename: "acuo-theseus-0.1.0-preview.3.tgz",
+	integrity:
+		"sha512-cdE59WHFjDPpgj0mOc0bGOjPLBpuicjEAUlHoRqSL9mea0UlPyTFWW2UfQWEHZlcAHJILdh24Qltku4v9UrvaQ==",
+};
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
-export function checkHistory(previous, current, second) {
+export function checkHistory(previous, current, second, third) {
 	assert.notEqual(current.version, original.version);
 	assert.notEqual(current.version, baseline.version);
+	assert.notEqual(current.version, thirdPreview.version);
 	assert.doesNotMatch(current.version, /test-upgrade/);
 	assert.notEqual(
 		current.integrity,
@@ -70,6 +77,16 @@ export function checkHistory(previous, current, second) {
 			lock,
 			"0b9abcbe1c20f1bc7e047162d6fea401c060bfbce22bb4c614e3a31a031a16c5",
 		],
+		[
+			third,
+			name,
+			"3e8b7b79e8b57b585b2eb17e772a6ae28df6ab614b84b9fbaed121c8689b7986",
+		],
+		[
+			third,
+			lock,
+			"3fb0578232c1329bbfdeeecfb08b29f0f182b589cd11fe7b5d88a6048a11d4f8",
+		],
 	]) {
 		if (!directory) continue;
 		const bytes = readFileSync(join(directory, file));
@@ -78,6 +95,7 @@ export function checkHistory(previous, current, second) {
 	for (const [path, record] of [
 		[previous, original],
 		[second, baseline],
+		[third, thirdPreview],
 		[process.cwd(), current],
 	]) {
 		if (!path) continue;
@@ -102,8 +120,9 @@ export function replay(cwd, route, snapshot) {
 	);
 }
 
-function compare(copy, native) {
-	const snapshot = join(copy, "compacted.json");
+function compare(copy, native, source) {
+	const borrowed = source === baseline;
+	const snapshot = join(copy, `compacted-${source.version}.json`);
 	for (const file of [
 		"engine-parity.mjs",
 		"selection-host.mjs",
@@ -115,17 +134,32 @@ function compare(copy, native) {
 		copyFileSync(file, join(copy, file));
 	const { elapsedMs: reference, ...expected } = replay(
 		copy,
-		"reference",
+		borrowed ? "reference" : "save-native",
 		snapshot,
 	);
 	const { elapsedMs: current, ...actual } = native;
 	const { elapsedMs: resumed, ...migrated } = replay(
 		process.cwd(),
-		"resume",
+		borrowed ? "resume" : "resume-native",
 		snapshot,
 	);
 	assert.deepEqual(actual, expected);
 	assert.deepEqual(migrated, expected);
+	if (!borrowed) {
+		const { elapsedMs: _elapsed, ...restored } = replay(
+			copy,
+			"resume",
+			join(copy, `compacted-${baseline.version}.json`),
+		);
+		assert.deepEqual(restored, expected);
+		for (const script of ["stable-history.mjs", "preference-context.mjs"])
+			execFileSync(process.execPath, [script, copy], { stdio: "inherit" });
+		copyFileSync("delivery.mjs", join(copy, "delivery.mjs"));
+		execFileSync(process.execPath, ["delivery.mjs", "--previous"], {
+			cwd: copy,
+			stdio: "inherit",
+		});
+	}
 	const fixtures = [
 		"answers.mjs",
 		"assignments.mjs",
@@ -138,17 +172,22 @@ function compare(copy, native) {
 	const legacy =
 		'import { createDshEngine as createEngine } from "@acuo/theseus/dsh";';
 	for (const file of fixtures) {
-		const source = readFileSync(file, "utf8");
-		assert.ok(source.includes(entry));
-		writeFileSync(join(copy, file), source.replace(entry, legacy));
+		const script = readFileSync(file, "utf8");
+		assert.ok(script.includes(entry));
+		writeFileSync(
+			join(copy, file),
+			borrowed ? script.replace(entry, legacy) : script,
+		);
 	}
 	for (const file of [...fixtures, "notebook.mjs", "compaction.mjs"]) {
-		execFileSync(process.execPath, [file], { cwd: copy, stdio: "inherit" });
+		const args = file === "notebook.mjs" ? [file, "--previous"] : [file];
+		execFileSync(process.execPath, args, { cwd: copy, stdio: "inherit" });
 	}
 	const { traces, requests, writes, attempts } = actual;
 	const elapsedMs = { reference, current, resumed };
 	console.log(
 		"Scripted engine comparison",
+		source.version,
 		traces.length,
 		"observations matched,",
 		attempts,
@@ -167,10 +206,10 @@ function compare(copy, native) {
 	};
 }
 
-export function rollback(previous, current, second, native) {
+export function rollback(previous, current, second, native, third) {
 	const npm = process.env.npm_execpath;
 	assert.ok(npm);
-	checkHistory(previous, current, second);
+	checkHistory(previous, current, second, third);
 	const copy = mkdtempSync(join(tmpdir(), "independent consumer "));
 	let installed;
 	const cached = new Set();
@@ -218,8 +257,15 @@ export function rollback(previous, current, second, native) {
 		const module = join(copy, "node_modules", "@acuo", "theseus");
 		const manifest = read(join(module, name));
 		assert.equal(manifest.version, record.version);
-		assert.equal(Boolean(manifest.exports["./engine"]), record === current);
-		if (record !== current) {
+		const nativeEngine = record === current || record === thirdPreview;
+		assert.equal(Boolean(manifest.exports["./engine"]), nativeEngine);
+		assert.equal(Object.hasOwn(manifest.exports, "./dsh"), record !== current);
+		if (nativeEngine) {
+			assert.equal(
+				manifest.dependencies["@deepseek-ai/dsh-agent-loop"],
+				undefined,
+			);
+		} else {
 			assert.equal(
 				read(join(copy, "node_modules", "@deepseek-ai", "dsh-agent-loop", name))
 					.version,
@@ -297,8 +343,9 @@ export function rollback(previous, current, second, native) {
 		};
 	}
 
-	function upgradeEngine() {
-		if (!second) return;
+	function upgradeEngine(folder, source) {
+		if (!folder) return;
+		const nativeCheckpoint = source === thirdPreview;
 		for (const file of [
 			"session-host.mjs",
 			"engine-upgrade.mjs",
@@ -308,23 +355,31 @@ export function rollback(previous, current, second, native) {
 			"calculator.mjs",
 		])
 			copyFileSync(file, join(copy, file));
-		const backup = mkdtempSync(join(copy, "sessions "));
-		const upgraded = join(copy, "upgraded");
-		const pending = join(copy, "pending");
+		const area = mkdtempSync(join(copy, "sessions "));
+		const backup = mkdtempSync(join(area, "backup "));
+		const upgraded = join(area, "upgraded");
+		const pending = join(area, "pending");
+		const approved = join(area, "approved");
 		function worker(cwd, stage, status = 0) {
 			const child = spawnSync(
 				process.execPath,
-				[join(copy, "engine-upgrade.mjs"), stage],
+				[
+					join(copy, "engine-upgrade.mjs"),
+					stage,
+					nativeCheckpoint ? "theseus" : "dsh",
+				],
 				{ cwd, encoding: "utf8" },
 			);
 			assert.ifError(child.error);
 			assert.equal(child.status, status, child.stderr);
 			assert.deepEqual(read(join(cwd, "lines.json")), ["Iris"]);
-			assert.equal(read(join(cwd, "receipt.json")).outcome.receipt.line, 1);
+			const proof = read(join(cwd, "receipt.json"));
+			assert.equal(proof.outcome.receipt.line, 1);
+			return proof;
 		}
-		install(second, baseline);
-		const parity = compare(copy, native);
-		worker(backup, "save", 23);
+		install(folder, source);
+		const parity = compare(copy, native, source);
+		const receipt = worker(backup, "save", 23);
 		cpSync(backup, upgraded, { recursive: true });
 		install(process.cwd(), current, true);
 		execFileSync(process.execPath, typecheck, { cwd: copy, stdio: "inherit" });
@@ -335,27 +390,39 @@ export function rollback(previous, current, second, native) {
 			}).trim(),
 			"12",
 		);
-		worker(upgraded, "resume");
+		assert.deepEqual(worker(upgraded, "resume"), receipt);
 		cpSync(upgraded, pending, { recursive: true });
-		worker(upgraded, "finish");
-		install(second, baseline);
-		worker(pending, "incompatible");
-		worker(backup, "rollback");
+		assert.deepEqual(worker(upgraded, "finish"), receipt);
+		let approvedReceipt;
+		if (nativeCheckpoint) {
+			cpSync(join(backup, "approval"), join(approved, "approval"), {
+				recursive: true,
+			});
+			approvedReceipt = worker(approved, "approve");
+		}
+		install(folder, source);
 		assert.deepEqual(
-			read(join(upgraded, "receipt.json")),
-			read(join(backup, "receipt.json")),
+			worker(pending, nativeCheckpoint ? "finish" : "incompatible"),
+			receipt,
 		);
+		assert.deepEqual(worker(backup, "rollback"), receipt);
+		if (nativeCheckpoint) {
+			assert.deepEqual(worker(approved, "reopen"), approvedReceipt);
+			console.log(
+				"The approved write kept its original receipt after rollback.",
+			);
+		}
 		const lines = read(join(upgraded, "lines.json"));
 		const repeats = lines.length - new Set(lines).size;
 		console.log(
 			"Engine upgrade and rollback",
-			baseline.version,
+			source.version,
 			lines.length,
 			"write,",
 			repeats,
 			"repeats",
 		);
-		return { restored: baseline, writes: lines.length, repeats, parity };
+		return { restored: source, writes: lines.length, repeats, parity };
 	}
 
 	try {
@@ -406,7 +473,8 @@ export function rollback(previous, current, second, native) {
 		);
 		return {
 			restored: original,
-			engine: upgradeEngine(),
+			engine: upgradeEngine(second, baseline),
+			third: upgradeEngine(third, thirdPreview),
 			notebooks: notebooks.length,
 			attempts,
 			writes,
