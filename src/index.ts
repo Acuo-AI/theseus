@@ -8,6 +8,7 @@ import {
 } from "./deliverables.ts";
 export type { Deliverable, DeliveryEvidence } from "./deliverables.ts";
 import { activeInspection, measuredModel } from "./inspection.ts";
+import { pendingProjection, projectMessages } from "./preferences.ts";
 import {
 	afterEdits,
 	answerReads,
@@ -854,6 +855,15 @@ export function createHarness({
 				};
 			let history: ReturnType<typeof historyReads>;
 			const source: Model = (request, step, context) => {
+				const project = pendingProjection(runId, store);
+				if (project) {
+					request = { ...request, input: project(request.input) };
+					if (context)
+						context = {
+							...context,
+							messages: projectMessages(context.messages, project),
+						};
+				}
 				const view = afterEdits(
 					currentTurn(request),
 					context,

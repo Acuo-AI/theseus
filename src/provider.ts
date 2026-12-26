@@ -5,6 +5,7 @@ import { fitHistory, structure, tokens } from "./budget.ts";
 import { modelMessages } from "./engine.ts";
 import { exchanges, visibleMessages } from "./engine-history.ts";
 import { retainHistory } from "./file-evidence.ts";
+import { pendingProjection, projectMessages } from "./preferences.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -432,7 +433,9 @@ function withUncached(stats: Usage) {
 	return uncachedTokens < 0 ? stats : { ...stats, uncachedTokens };
 }
 
-type Material = Pick<Turn, "input" | "instructions" | "tools" | "results">;
+type Material = Pick<Turn, "input" | "instructions" | "tools" | "results"> & {
+	runId?: string;
+};
 
 function messagesFor(turn: Material, context?: ModelContext) {
 	if (context) return context.messages;
@@ -787,10 +790,21 @@ export function prepareProvider(
 			context?.purpose === "compaction"
 				? []
 				: (context?.history ?? (await read(past)));
-		let preferences =
-			context?.purpose === "compaction"
-				? undefined
-				: (context?.preferences ?? userContext?.().preferences);
+		let preferences = context?.preferences;
+		function refresh() {
+			if (!userContext || context?.purpose === "compaction") return;
+			preferences = userContext().preferences;
+			const project = turn.runId && pendingProjection(turn.runId, preferences);
+			if (project) {
+				turn = { ...turn, input: project(turn.input) };
+				if (context)
+					context = {
+						...context,
+						messages: projectMessages(context.messages, project),
+					};
+			}
+		}
+		if (!preferences) refresh();
 		const prepareWith = (messages: ModelMessage[]) =>
 			prepare(current, turn, context, messages, attachment, preferences);
 		const inspect = (prepared: ReturnType<typeof prepare>) => {
@@ -829,7 +843,7 @@ export function prepareProvider(
 					!isDeepStrictEqual(userContext().preferences, preferences))
 			) {
 				past = await read(next ?? previous);
-				if (userContext) preferences = userContext().preferences;
+				refresh();
 				retainHistory(context?.history, past);
 				prepared = prepareWith(past);
 				inspect(prepared);
@@ -864,7 +878,7 @@ export function prepareProvider(
 			);
 			if (!kept) throw new ConnectionError("context");
 			const refreshed = await read(previous);
-			if (userContext) preferences = userContext().preferences;
+			refresh();
 			const current = exchanges(refreshed);
 			const restored = new Map(
 				messages.map((message, i) => [

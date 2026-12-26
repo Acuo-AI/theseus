@@ -522,6 +522,7 @@ export function openSession(options: SessionOptions = {}) {
 			id,
 			state.runId,
 		);
+		if (finished(state)) context.complete(state.runId);
 	}
 
 	function entry(runId: string) {
@@ -956,7 +957,7 @@ export function openSession(options: SessionOptions = {}) {
 						? project(turn.candidate, turn.runId, "candidate")
 						: turn.candidate,
 				};
-				if (!input && !reply.content) continue;
+				if (!input && !reply.content && !row.recorded) continue;
 				if (row.recorded) sources?.set(reply, turn.runId);
 				messages.push({ role: "user", content: input }, reply);
 			}
@@ -987,7 +988,7 @@ export function openSession(options: SessionOptions = {}) {
 	}
 
 	function modelHistory() {
-		return contextHistory().messages;
+		return context.bind(contextHistory().messages);
 	}
 
 	function contextHistory(omit?: ReadonlySet<string>) {
@@ -1161,7 +1162,7 @@ export function openSession(options: SessionOptions = {}) {
 		}
 		if (context.revision() !== revision)
 			return replayHistory(options, signal, omit);
-		return messages;
+		return context.bind(messages);
 	}
 
 	function stageContext() {
@@ -1573,6 +1574,8 @@ export function openSession(options: SessionOptions = {}) {
 							? { ...visible, status: "running" }
 							: visible;
 					check(write(turn, turn.revision - 1), mismatch);
+					if (prior && prior.current.runId !== turn.runId)
+						context.continueRun(prior.current.runId, turn.runId);
 				},
 				recipient,
 			);
@@ -1651,7 +1654,7 @@ export function openSession(options: SessionOptions = {}) {
 		},
 		requests,
 		replaceInput,
-		store,
+		store: context.bind(store),
 		journal,
 		preferences: context.preferences,
 		history,

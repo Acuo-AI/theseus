@@ -14,6 +14,9 @@ const installed = import.meta.resolve("@acuo/theseus/engine");
 const { modelDriver } = await import(new URL("./connections.js", installed));
 const { createProvider } = await import(new URL("./provider.js", installed));
 const { clientHost } = await import(new URL("./client.js", installed));
+const { describeUsage } = await import(
+	new URL("./inspection-view.js", installed)
+);
 const { compactConversation } = await import(
 	new URL("./compaction.js", installed)
 );
@@ -62,6 +65,7 @@ const details = {
 const requests = [];
 let route;
 let onSummary;
+let onReply;
 const env = { MOCK_KEY: "offline-only" };
 function reply(messages) {
 	const read = (label) => {
@@ -82,7 +86,7 @@ function reply(messages) {
 			: preferences.includes("Use colons.")
 				? ": "
 				: " / ";
-	const known = messages.some((m) => m.content.includes(fact));
+	const known = messages.some((m) => m.content?.includes(fact));
 	return [name, known ? "Oslo" : "?", known ? "May 12" : "?"].join(separator);
 }
 const server = createServer(async (req, res) => {
@@ -101,7 +105,7 @@ const server = createServer(async (req, res) => {
 		? body.messages.some((m) => m.content.includes(fact))
 			? fact
 			: "Older parcels."
-		: reply(body.messages);
+		: (onReply?.(body.messages) ?? reply(body.messages));
 	res.writeHead(200, { "content-type": "application/json" });
 	res.end(
 		JSON.stringify({
@@ -166,9 +170,9 @@ function cache(usage) {
 		uncached: usage?.uncachedTokens ?? null,
 	};
 }
-function driver(session, provider) {
+function settings(provider) {
 	route = provider;
-	const connection = {
+	return {
 		provider,
 		name: "fixture",
 		model: "scripted",
@@ -176,6 +180,9 @@ function driver(session, provider) {
 		...budget,
 		...(provider !== "local" && { keyEnv: "MOCK_KEY" }),
 	};
+}
+function driver(session, provider) {
+	const connection = settings(provider);
 	let ingress;
 	let counts;
 	let compacted;
@@ -423,6 +430,11 @@ async function compare(id, provider, automatic) {
 		await before.isolated(otherProject);
 		if (provider === "local") await before.builtin();
 		const observed = cache(first.counts);
+		const usage = describeUsage([
+			{ requests: [{ purpose: "conversation", usage: first.counts }] },
+		]);
+		if (observed.uncached === null) assert.doesNotMatch(usage, /uncached/);
+		else assert.match(usage, /40 cached\n30 written to cache\n80 uncached/);
 		assert.deepEqual(control, observed);
 		assert.deepEqual(
 			observed,
@@ -497,6 +509,186 @@ async function compare(id, provider, automatic) {
 	}
 }
 
+async function pending(provider, upgrade) {
+	const directory = mkdtempSync(join(root, "pending "));
+	const connection = settings(provider);
+	const tools = [
+		{
+			name: "lookup",
+			description: "Check a parcel.",
+			schema: { type: "object" },
+		},
+	];
+	const call = { name: "lookup", id: "lookup", arguments: {} };
+	const label = "Print a blue label.";
+	const late = "Keep the packing slip.";
+	const input = `${spoken} ${question}`;
+	const lookup = { reminders: [{ memory: "label" }, { memory: "slip" }] };
+	let session = (upgrade ? original : openSession)({ directory, project });
+	const { id } = session;
+	const sibling = openSession({ directory, project });
+	function reopen() {
+		session.close();
+		session = openSession({ directory, project, id });
+	}
+	function set() {
+		session.preferences.set("saved", "identity", identity);
+		session.preferences.set("conversation", "format", spoken);
+		session.preferences.set("memory", "label", label);
+		session.preferences.set("memory", "slip", late);
+	}
+	function connect() {
+		const api = modelDriver(
+			{ connection },
+			{
+				env,
+				userContext: () => session.preferences?.context(lookup) ?? {},
+				requestHistory: async () => session.modelHistory(),
+			},
+		);
+		const harness = createHarness({
+			engine: api.engine,
+			store: session.store,
+			verifyResult: () => true,
+			async *model(turn, active, context) {
+				if (!turn.results.length) {
+					if (!upgrade)
+						assert.deepEqual(context.preferences.reminders, [label, late]);
+					yield {
+						kind: "calls",
+						calls: [call],
+						text: `Checking. ${label}`,
+						reasoning: label,
+					};
+					return;
+				}
+				assert.equal(turn.input.trim(), question);
+				assert.doesNotMatch(
+					JSON.stringify({ turn, context }),
+					/Use commas|blue label/,
+				);
+				assert.deepEqual(context.preferences.conversation, [corrected]);
+				assert.deepEqual(context.preferences.reminders, [late]);
+				yield* api.model(turn, active, context);
+			},
+		});
+		return { engine: api.engine, harness, store: session.store };
+	}
+	try {
+		if (!upgrade) set();
+		const owner = connect();
+		const start = await session.start(input, owner, {
+			expected: [],
+			connection,
+		});
+		const first = (
+			await Array.fromAsync(
+				owner.harness.run({ ...start, version: 1, instructions, tools }),
+			)
+		).at(-1);
+		assert.equal(first.kind, "calls");
+		if (upgrade) {
+			reopen();
+			set();
+		}
+		session.preferences.set("conversation", "format", corrected);
+		sibling.preferences.set("memory", "label", null);
+		reopen();
+		const after = connect();
+		const resumed = (
+			await Array.fromAsync(
+				after.harness.run({ ...(await session.resume(after)), version: 1 }),
+			)
+		).at(-1);
+		assert.deepEqual(resumed.pending, [call]);
+		const runId = start.runId;
+		const record = { runId, call, outcome: { kind: "value", value: fact } };
+		onReply = (messages) => {
+			sibling.preferences.set("memory", "slip", null);
+			sibling.preferences.set("saved", "identity", "Call me Receiving.");
+			return `${reply(messages)} ${late} ${identity}`;
+		};
+		const answer = (
+			await Array.fromAsync(
+				after.harness.run({
+					kind: "results",
+					version: 1,
+					revision: resumed.revision,
+					runId,
+					results: [record],
+				}),
+			)
+		).at(-1);
+		onReply = undefined;
+		assert.equal(answer.text, `Dispatch | Oslo | May 12 ${late} ${identity}`);
+		const sent = JSON.stringify(requests.at(-1));
+		assert.doesNotMatch(sent, /Use commas|blue label/);
+		assert.match(sent, /Use pipes/);
+		assert.match(sent, /Keep the packing slip/);
+		reopen();
+		assert.deepEqual(
+			session.history().map((message) => message.content),
+			[input, answer.text],
+		);
+		const replay = {
+			tools,
+			connection,
+			verifyResult: (result) => {
+				assert.deepEqual(result, record);
+				return true;
+			},
+		};
+		const history = await session.requestHistory(replay, signal);
+		assert.ok(
+			history.some((message) => message.content.trim() === "Checking."),
+		);
+		assert.ok(
+			history.some(
+				(message) => message.role === "tool" && message.content === fact,
+			),
+		);
+		assert.deepEqual(
+			await session.requestHistory(
+				{ ...replay, verifyResult: () => false },
+				signal,
+			),
+			session.modelHistory(),
+		);
+		for (const view of [
+			history,
+			session.modelHistory(),
+			session.stageContext().messages,
+		]) {
+			assert.equal(view[0].content.trim(), question);
+			assert.doesNotMatch(
+				JSON.stringify(view),
+				/Use commas|blue label|Keep the packing slip|Call me Dispatch/,
+			);
+		}
+		assert.deepEqual(session.preferences.context(lookup).preferences, {
+			saved: ["Call me Receiving."],
+			conversation: [corrected],
+			memories: [],
+		});
+		sibling.preferences.set("memory", "label", label);
+		assert.deepEqual(
+			session.preferences.context(lookup).preferences.reminders,
+			[label],
+		);
+		assert.doesNotMatch(
+			JSON.stringify(await session.requestHistory(replay, signal)),
+			/blue label/,
+		);
+		sibling.preferences.set("memory", "label", null);
+		await append(session, "A new request.", label);
+		assert.equal(session.modelHistory().at(-1).content, label);
+	} finally {
+		onReply = undefined;
+		session.close();
+		sibling.close();
+	}
+}
+
 try {
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
@@ -515,6 +707,8 @@ try {
 	const id = await initialize();
 	let baseline;
 	for (const provider of routes) {
+		await pending(provider, false);
+		await pending(provider, true);
 		for (const automatic of [false, true]) {
 			const messages = await compare(id, provider, automatic);
 			baseline ??= messages;

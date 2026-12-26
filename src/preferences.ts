@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ModelContext, ModelMessage } from "./index.js";
 
@@ -7,6 +8,32 @@ export type ContextSelection = {
 };
 type Source = "conversation" | "saved" | "memory";
 type Context = Pick<ModelContext, "preferences">;
+type Span = { start: number; end: number };
+type Retired = Map<number, Set<string>>;
+type Projection = (text: string) => string;
+const pending = new WeakMap<object, (run: string) => Projection | undefined>();
+
+export function pendingProjection(
+	run: string,
+	...sources: (object | undefined)[]
+) {
+	for (const source of sources) {
+		const project = source && pending.get(source);
+		if (project) return project(run);
+	}
+}
+
+export function projectMessages(messages: ModelMessage[], project: Projection) {
+	return messages.map((message) => {
+		if (message.role !== "user" && message.role !== "assistant") return message;
+		return {
+			...message,
+			content: project(message.content),
+			...(message.reasoning && { reasoning: project(message.reasoning) }),
+		};
+	});
+}
+
 export interface Preferences {
 	set(source: Source, key: string, value: string | null): void;
 	context(selection?: ContextSelection): Context;
@@ -51,19 +78,45 @@ export function preferenceMessages({
 	return { stable, transient };
 }
 
+function whole(text: string, start: number, end: number) {
+	const word = /[\p{L}\p{N}_]/u;
+	return (
+		!(word.test(text[start]) && word.test(text[start - 1] ?? "")) &&
+		!(word.test(text[end - 1]) && word.test(text[end] ?? ""))
+	);
+}
+
 function* occurrences(text: string, value: string) {
 	if (!value) return;
-	const word = /[\p{L}\p{N}_]/u;
 	let start = text.indexOf(value);
 	while (start >= 0) {
 		const end = start + value.length;
-		if (
-			!(word.test(value[0]) && word.test(text[start - 1] ?? "")) &&
-			!(word.test(value.at(-1) ?? "") && word.test(text[end] ?? ""))
-		)
-			yield { start, end };
+		if (whole(text, start, end)) yield { start, end };
 		start = text.indexOf(value, end);
 	}
+}
+
+function* lateMatches(text: string, retired: Retired) {
+	for (const [width, values] of retired) {
+		for (let start = 0; start + width <= text.length; start++) {
+			const end = start + width;
+			if (
+				whole(text, start, end) &&
+				values.has(hash("sha256", text.slice(start, end)))
+			)
+				yield { start, end };
+		}
+	}
+}
+
+function omit(text: string, spans: Span[]) {
+	let offset = 0;
+	let kept = "";
+	for (const { start, end } of spans.sort((a, b) => a.start - b.start)) {
+		kept += text.slice(offset, start);
+		offset = Math.max(offset, end);
+	}
+	return kept + text.slice(offset);
 }
 
 export function createPreferences(
@@ -89,7 +142,48 @@ export function createPreferences(
 			PRIMARY KEY(session,run,field,start,end),
 			FOREIGN KEY (session,run) REFERENCES turns(session,run)
 		);
+		CREATE TABLE IF NOT EXISTS context_pending (
+			session TEXT NOT NULL,
+			run TEXT NOT NULL,
+			width INTEGER NOT NULL CHECK(width>0),
+			digest TEXT NOT NULL,
+			PRIMARY KEY(session,run,width,digest),
+			FOREIGN KEY (session,run) REFERENCES turns(session,run)
+		);
 	`);
+	const pendingValues = db.prepare(
+		"SELECT width,digest FROM context_pending WHERE session=? AND run=?",
+	);
+	const priorInput = db.prepare(`
+		SELECT start,end,json_extract(state,'$.input') AS input
+		FROM context_omissions JOIN turns USING(session,run)
+		WHERE session=? AND run=? AND field='input'
+	`);
+	function changes(run: string) {
+		const retired: Retired = new Map();
+		for (const row of pendingValues.all(id, run)) {
+			const width = Number(row.width);
+			const values = retired.get(width) ?? new Set<string>();
+			values.add(String(row.digest));
+			retired.set(width, values);
+		}
+		return retired;
+	}
+	function bind<T extends object>(source: T) {
+		pending.set(source, (run) => {
+			const retired = changes(run);
+			const previous = priorInput.all(id, run);
+			if (!retired.size && !previous.length) return;
+			return (text) => {
+				const spans = [...lateMatches(text, retired)];
+				if (text === previous[0]?.input)
+					for (const { start, end } of previous)
+						spans.push({ start: Number(start), end: Number(end) });
+				return omit(text, spans);
+			};
+		});
+		return source;
+	}
 	const entries = db.prepare(`
 		SELECT source,name,content FROM user_context
 		WHERE scope IN ('',?)
@@ -131,35 +225,63 @@ export function createPreferences(
 		);
 		if (!rows.length && !temporary.length) return {};
 		return {
-			preferences: {
+			preferences: bind({
 				saved,
 				conversation,
 				memories: retrieved,
 				...(temporary.length && { reminders: temporary }),
-			},
+			}),
 		};
 	}
 
-	function retire(scope: string, content: string) {
-		const parts = db
-			.prepare(`
-			WITH parts AS (
-				SELECT session,run,'input' AS field,json_extract(state,'$.input') AS text FROM turns
-				UNION ALL
-				SELECT session,run,'candidate',json_extract(state,'$.candidate') FROM turns
-				UNION ALL
-				SELECT session,run,'batch:' || item.key,json_extract(item.value,'$.text')
-				FROM model_turns,json_each(batches) AS item
+	function defer(scope: string, content: string) {
+		const digest = hash("sha256", content);
+		db.prepare(`
+			INSERT OR IGNORE INTO context_pending(session,run,width,digest)
+			SELECT session,run,?,? FROM turns
+			WHERE (?='' OR session=?) AND (
+				json_extract(state,'$.status') NOT IN ('answered','cancelled') OR
+				EXISTS (SELECT 1 FROM assignments WHERE assignments.session=turns.session AND assignments.run=turns.run)
 			)
-			SELECT * FROM parts WHERE (?='' OR session=?) AND instr(text,?)
-		`)
+		`).run(content.length, digest, scope, scope);
+	}
+	const fields = `
+		WITH parts AS (
+			SELECT session,run,'input' AS field,json_extract(state,'$.input') AS text FROM turns
+			UNION ALL
+			SELECT session,run,'candidate',json_extract(state,'$.candidate') FROM turns
+			UNION ALL
+			SELECT session,run,'batch:' || item.key,json_extract(item.value,'$.text')
+			FROM model_turns,json_each(batches) AS item
+		)
+		SELECT * FROM parts WHERE text IS NOT NULL
+	`;
+	const record = db.prepare(
+		"INSERT OR IGNORE INTO context_omissions VALUES (?,?,?,?,?)",
+	);
+	function complete(run: string) {
+		const retired = changes(run);
+		if (!retired.size) return;
+		db.prepare(
+			"DELETE FROM context_omissions WHERE session=? AND run=? AND field<>'input'",
+		).run(id, run);
+		const parts = db.prepare(fields + " AND session=? AND run=?").all(id, run);
+		for (const { field, text } of parts)
+			for (const { start, end } of lateMatches(String(text), retired))
+				record.run(id, run, field, start, end);
+		db.prepare(`
+			DELETE FROM context_pending WHERE session=? AND run=?
+			AND NOT EXISTS (SELECT 1 FROM assignments WHERE session=? AND run=?)
+		`).run(id, run, id, run);
+	}
+	function retire(scope: string, content: string) {
+		defer(scope, content);
+		const parts = db
+			.prepare(fields + " AND (?='' OR session=?) AND instr(text,?)")
 			.all(scope, scope, content);
-		const omit = db.prepare(
-			"INSERT OR IGNORE INTO context_omissions VALUES (?,?,?,?,?)",
-		);
 		for (const { session, run, field, text } of parts)
 			for (const { start, end } of occurrences(String(text), content))
-				omit.run(session, run, field, start, end);
+				record.run(session, run, field, start, end);
 		db.prepare(`
 			DELETE FROM summaries WHERE (?='' OR session=?) AND EXISTS (
 				SELECT 1 FROM json_each(messages) WHERE instr(json_extract(value,'$.content'),?)
@@ -185,6 +307,15 @@ export function createPreferences(
 				.get(scope, source, key);
 			if ((prior?.content ?? null) === value) return;
 			if (typeof prior?.content === "string") retire(scope, prior.content);
+			if (value !== null && source !== "memory") {
+				const superseded = db
+					.prepare(`
+					SELECT content FROM user_context WHERE scope='' AND name=? AND content<>?
+					AND (source='memory' OR (source='saved' AND ?='conversation'))
+				`)
+					.all(key, value, source);
+				for (const { content } of superseded) defer(scope, String(content));
+			}
 			db.prepare(
 				"INSERT OR REPLACE INTO user_context(scope,source,name,content) VALUES (?,?,?,?)",
 			).run(scope, source, key, value);
@@ -197,7 +328,7 @@ export function createPreferences(
 		const values = rows.flatMap(({ content }) =>
 			typeof content === "string" ? content : [],
 		);
-		const hidden = new Map<string, { start: number; end: number }[]>();
+		const hidden = new Map<string, Span[]>();
 		for (const row of db
 			.prepare(
 				"SELECT run,field,start,end FROM context_omissions WHERE session=?",
@@ -216,15 +347,20 @@ export function createPreferences(
 			const spans = values.flatMap((value) => [...occurrences(text, value)]);
 			if (run && field)
 				spans.push(...(hidden.get(JSON.stringify([run, field])) ?? []));
-			let offset = 0;
-			let kept = "";
-			for (const { start, end } of spans.sort((a, b) => a.start - b.start)) {
-				kept += text.slice(offset, start);
-				offset = Math.max(offset, end);
-			}
-			return kept + text.slice(offset);
+			return omit(text, spans);
 		};
 	}
+	function continueRun(previous: string, next: string) {
+		db.prepare(`
+			INSERT OR IGNORE INTO context_omissions(session,run,field,start,end)
+			SELECT session,?,field,start,end FROM context_omissions
+			WHERE session=? AND run=? AND field='input'
+		`).run(next, id, previous);
+		db.prepare("DELETE FROM context_pending WHERE session=? AND run=?").run(
+			id,
+			previous,
+		);
+	}
 	const preferences: Preferences = { set, context };
-	return { preferences, projection, revision };
+	return { preferences, projection, revision, bind, complete, continueRun };
 }

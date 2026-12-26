@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
-import { preferenceMessages } from "./preferences.ts";
+import {
+	pendingProjection,
+	preferenceMessages,
+	projectMessages,
+} from "./preferences.ts";
 import {
 	copyContext,
 	filePresentation,
@@ -103,6 +107,7 @@ function request(
 	tools: Tool[],
 	compact: boolean,
 	context?: Context,
+	project?: (text: string) => string,
 ) {
 	signal.throwIfAborted();
 	const keep = new Set(
@@ -121,6 +126,10 @@ function request(
 		})),
 		results: turn.results.filter((r) => active.has(r.call.id)),
 	});
+	if (project) {
+		projected.input = project(projected.input);
+		messages = projectMessages(messages, project);
+	}
 	return model(projected, signal, {
 		...budget,
 		messages,
@@ -287,15 +296,20 @@ export function createEngine({
 					if (files.active.has(id)) files.inputs.add(id);
 			const original = turn;
 			let supplied: Context | undefined;
+			let project: ReturnType<typeof pendingProjection>;
 			let valid = !session.checkHistory;
 			async function refresh() {
 				if (!context) return;
-				supplied = copyContext(
-					await context(structuredClone(original), active),
-				);
+				const source = await context(structuredClone(original), active);
+				supplied = copyContext(source);
 				if (session?.checkHistory)
 					valid = await session.checkHistory(supplied.history);
 				active.throwIfAborted();
+				project = pendingProjection(
+					original.runId,
+					source.preferences,
+					source.history,
+				);
 				turn = {
 					...original,
 					instructions: supplied.instructions ?? original.instructions,
@@ -332,6 +346,8 @@ export function createEngine({
 						plan.messages,
 						plan.tools,
 						true,
+						undefined,
+						project,
 					);
 					summary = await summaryText(replies, active);
 				} catch {
@@ -358,6 +374,7 @@ export function createEngine({
 						turn.tools,
 						false,
 						supplied,
+						project,
 					),
 				active,
 				stop,

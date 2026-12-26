@@ -195,7 +195,7 @@ async function exercise(base, change, placement) {
 				if (placement) {
 					const sent = modelMessages(turn, context).map((item) => item.content);
 					assert.ok(sent.some((line) => line.startsWith("Current checklist")));
-					const first = turn.runId === "route";
+					const first = turn.runId === "route" && !turn.results.length;
 					assert.equal(
 						sent.some((line) => line.includes("Keep a print copy.")),
 						first,
@@ -227,7 +227,14 @@ async function exercise(base, change, placement) {
 				}
 				views.push({ turn, messages: modelMessages(turn, context) });
 				if (turn.runId === "route") {
-					if (!turn.results.length) yield { kind: "calls", calls: [source] };
+					if (!turn.results.length)
+						yield {
+							kind: "calls",
+							calls: [source],
+							...(placement && {
+								text: "Checking. Use one line. Keep a print copy.",
+							}),
+						};
 					else yield { kind: "candidate", text: marker };
 					return;
 				}
@@ -295,7 +302,12 @@ async function exercise(base, change, placement) {
 	try {
 		const waiting = await start(host, "parent", [tool("collect")]);
 		const origin = open("origin");
-		const checked = await complete(origin, await start(origin, "route"));
+		const pending = await start(origin, "route");
+		if (placement) {
+			session.preferences.set("conversation", "style", "Use short answers.");
+			peer.preferences.set("memory", "print", null);
+		}
+		const checked = await complete(origin, pending);
 		assert.equal(checked.text, marker);
 		const [original] = session.requests.load("origin").current.results;
 		const other = (allowed) =>
@@ -306,10 +318,6 @@ async function exercise(base, change, placement) {
 				access: (target) => (!allowed && target ? "denied" : "allowed"),
 			});
 		assert.equal(await other(true).verifyResult(original), false);
-		if (placement) {
-			session.preferences.set("conversation", "style", "Use short answers.");
-			session.preferences.set("memory", "print", null);
-		}
 		reopen();
 		assert.equal((await last(open("origin").resume())).text, checked.text);
 		worker = open("inspect", delegation);
@@ -446,6 +454,72 @@ async function check(change, placement) {
 	}
 }
 
+async function correctedInput() {
+	const directory = mkdtempSync(join(tmpdir(), "correction "));
+	let session = openSession({ directory });
+	const { id } = session;
+	const previous = "Use commas.";
+	const input = `${previous} Check the date.`;
+	const correction = "Include the city. Use commas.";
+	const open = () =>
+		session.worker({
+			assignmentId: "parcel",
+			engine: createEngine({
+				...budget,
+				context: () => session.preferences.context(),
+			}),
+			applies: () => false,
+			verifyResult: () => true,
+			async *model(turn, _, context) {
+				if (turn.runId === "first") {
+					yield { kind: "calls", calls: [collect] };
+					return;
+				}
+				assert.equal(turn.input.split(previous).length, 2);
+				assert.ok(turn.input.endsWith(correction));
+				assert.ok(
+					context.messages.some((message) => message.content === turn.input),
+				);
+				assert.deepEqual(context.preferences.conversation, ["Use pipes."]);
+				yield { kind: "candidate", text: "Oslo, May 13." };
+			},
+		});
+	try {
+		session.preferences.set("conversation", "format", previous);
+		const pending = await last(
+			open().run({
+				kind: "start",
+				version,
+				runId: "first",
+				input,
+				instructions: "",
+				tools: [tool("collect")],
+			}),
+		);
+		assert.equal(pending.kind, "calls");
+		session.preferences.set("conversation", "format", "Use pipes.");
+		session.close();
+		session = openSession({ directory, id });
+		const result = await last(
+			open().run({
+				...pending,
+				kind: "correct",
+				nextRunId: "next",
+				input: correction,
+			}),
+		);
+		assert.equal(result.text, "Oslo, May 13.");
+		assert.ok(session.history()[0].content.startsWith(input));
+		const replay = session.modelHistory()[0].content;
+		assert.ok(replay.endsWith(correction));
+		assert.equal(replay.split(previous).length, 2);
+	} finally {
+		session.close();
+		rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+	}
+}
+
+await correctedInput();
 for (const change of [
 	"parent",
 	"later",

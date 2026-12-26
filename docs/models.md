@@ -156,6 +156,8 @@ A CLI host can pass `select` to `options.connectModel(select)`. The built-in con
 
 The current request takes precedence over user preferences. The model receives notes and reminders as background for this reply. It gets the current preferences separately from any summary. Theseus omits verbatim preference statements and notes from the questions and answers it replays. Editing or deleting a value leaves the original transcript available through `session.history()`. It can't retract information already sent to an endpoint or recognize every paraphrase in an answer.
 
+If you make a correction while a tool is waiting or a reply is on the way, the change also applies when that request resumes. Theseus keeps the original input and verified tool results intact. It omits the retired wording from the next model request, including the text around saved calls and the input to a summary. A later request can use the same wording again.
+
 ## Translation and usage
 
 In a model adapter, call `modelMessages(turn, context)` once. The engine supplies `context.preferences.saved`, `context.preferences.conversation`, `context.preferences.memories` and `context.preferences.reminders` when applicable. Other temporary input, including checklist steps, stays separate in `context.temporary`. The helper places settings and conversation instructions before the reusable history. Notes and reminders follow the active request. The Chat Completions routes use text labels and message order for this distinction. They don't send the local lookup keys or a cache breakpoint.
