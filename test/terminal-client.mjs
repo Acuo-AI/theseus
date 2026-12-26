@@ -15,12 +15,12 @@ const emulate = [
 	"const write=process.stdout.write.bind(process.stdout)",
 	"process.stdout.write=(data,...rest)=>{if(String(data).includes('\x1b[1;1H') && !process.stdin.isRaw)throw new Error('First screen appeared before keyboard input was ready.');return write(data,...rest)}",
 ].join(";");
-export function interactive(options, ...args) {
+export function interactive({ fixture, timeout, ...options }, ...args) {
 	const worker = spawn(
 		process.execPath,
 		[
 			"--import",
-			`data:text/javascript,${encodeURIComponent(emulate + ";" + (options.fixture ?? ""))}`,
+			`data:text/javascript,${encodeURIComponent(`${emulate};${fixture ?? ""}`)}`,
 			resolve("node_modules/@acuo/theseus/.build/cli.js"),
 			...args,
 		],
@@ -31,28 +31,50 @@ export function interactive(options, ...args) {
 		from = 0;
 	worker.stdout.setEncoding("utf8").on("data", (value) => (screen += value));
 	worker.stderr.on("data", (value) => (errors += value));
-	const done = once(worker, "close");
-	const send = (value) => worker.stdin.write(value);
+	let timedOut = false;
+	let closed = false;
+	const timer =
+		timeout &&
+		setTimeout(() => {
+			timedOut = true;
+			worker.kill(options.killSignal ?? "SIGKILL");
+		}, timeout);
+	const done = once(worker, "close").finally(() => {
+		closed = true;
+		if (timer) clearTimeout(timer);
+	});
+	function progress() {
+		if (timer && !closed && !timedOut) timer.refresh();
+	}
+	function diagnostic() {
+		const limit = timedOut ? `Step exceeded ${timeout} ms. ` : "";
+		return `${limit}Exit status ${worker.exitCode}, signal ${worker.signalCode}. ${errors}`;
+	}
+	function send(value) {
+		assert.ok(!closed && !timedOut, diagnostic());
+		progress();
+		worker.stdin.write(value);
+	}
 	async function see(value, keys) {
 		if (keys) send(keys);
 		while (!screen.slice(from).includes(value)) {
 			assert.ok(
-				worker.exitCode === null && worker.signalCode === null,
+				!closed,
 				"Missing " +
 					value +
 					" in " +
 					stripVTControlCharacters(screen.slice(from)) +
 					" " +
-					errors,
+					diagnostic(),
 			);
 			await delay(10);
 		}
 		from = screen.indexOf(value, from) + value.length;
+		progress();
 	}
 	async function leave(status = 0) {
 		if (!status) send("\x04");
-		const [code] = await done;
-		assert.equal(code, status, errors);
+		await finish(status);
 		const cwd = options.cwd;
 		const visible = cwd?.includes("private")
 			? stripVTControlCharacters(screen)
@@ -68,7 +90,8 @@ export function interactive(options, ...args) {
 	}
 	async function finish(status) {
 		const [code] = await done;
-		assert.equal(code, status, errors);
+		assert.ok(!timedOut, diagnostic());
+		assert.equal(code, status, diagnostic());
 		return screen;
 	}
 	return { see, leave, send, done, finish };

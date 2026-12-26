@@ -293,6 +293,18 @@ async function compare(placement) {
 			views[2].map((s) => s.status),
 			["completed", "open"],
 		);
+		const active = directory;
+		await open({ copy: join(folder, placement + "-stopped") });
+		const stopped = await send({ ...position(moss), kind: "cancel" });
+		assert.equal(stopped.kind, "cancelled");
+		assert.equal((await owner.dispatcher.dispatch(moss)).status, "cancelled");
+		close();
+		session = openSession({ directory, id });
+		assert.equal(saved().current.status, "cancelled");
+		assert.deepEqual(saved().checklist.steps, original);
+		assert.deepEqual(lines, ["Iris"]);
+		close();
+		directory = active;
 		const nextRunId = "corrected";
 		await open({ runId: nextRunId });
 		const inspect = await send({
@@ -302,6 +314,19 @@ async function compare(placement) {
 			nextRunId,
 		});
 		assert.equal(await owner.isCurrent(moss), false);
+		const late = await send({
+			...position(moss),
+			kind: "results",
+			results: [
+				{
+					runId: moss.runId,
+					call: moss.calls[0],
+					outcome: { kind: "denied", reason: "Declined" },
+				},
+			],
+		});
+		assert.equal(late.kind, "superseded");
+		assert.equal((await owner.dispatcher.dispatch(moss)).status, "stale");
 		assert.deepEqual(views[3][0], views[2][0]);
 		assert.deepEqual(views[3][1].dependsOn, ["first", "page"]);
 		assert.deepEqual(
@@ -661,9 +686,62 @@ async function direct() {
 	assert.doesNotMatch(claimed.text, /Every step succeeded/);
 }
 
+async function replacement(placement) {
+	const store = storage();
+	const changed = {
+		...first,
+		description: "Add Fern",
+		operation: append("Fern"),
+	};
+	const receipt = {
+		runId: start.runId,
+		call: { ...first.operation, id: "iris" },
+		outcome: { kind: "effect", receipt: { line: 1 } },
+	};
+	const options = {
+		assignmentId: "edit",
+		store,
+		applies: () => true,
+		verifyResult: (item) => isDeepStrictEqual(item, receipt),
+		checklist: {
+			placement,
+			steps: (_, previous) => (previous.length ? [changed] : [first]),
+		},
+		async *model(turn) {
+			const [step] = turn.checklist;
+			assert.equal(step.id, first.id);
+			if (turn.runId === "replace") {
+				assert.equal(step.status, "open");
+				assert.deepEqual(turn.evidence, [receipt]);
+				yield calls(["duplicate", first.operation], ["new", changed.operation]);
+			} else if (!turn.results.length) yield calls(["iris", first.operation]);
+			else {
+				assert.equal(step.status, "completed");
+				yield candidate("Added Iris.");
+			}
+		},
+	};
+	const owner = createAssignment(options);
+	const pending = await last(owner, start);
+	const saved = await last(owner, {
+		...position(pending),
+		kind: "results",
+		results: [receipt],
+	});
+	const edit = await last(createAssignment(options), {
+		...position(saved),
+		kind: "correct",
+		nextRunId: "replace",
+		input: "Use Fern instead.",
+	});
+	assert.deepEqual(edit.calls, [{ ...changed.operation, id: "new" }]);
+	assert.deepEqual(store.load("edit").previous[0].results, [receipt]);
+}
+
 try {
 	await direct();
 	for (const placement of ["recorded", "temporary"]) {
+		await replacement(placement);
 		await permissions(placement, "preparing");
 		await permissions(placement, "denied");
 		await permissions(placement, "revoked");

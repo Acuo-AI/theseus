@@ -1,4 +1,5 @@
 import type { Engine, Model, ModelContext, ToolResult, Turn } from "./index.js";
+import { inheritReads } from "./file-evidence.ts";
 import { redirect } from "./web-records.ts";
 import {
 	webErrors,
@@ -181,7 +182,7 @@ export function webEngine(engine: Engine): Engine {
 		);
 	run.validate = engine.validate;
 	run.compaction = engine.compaction?.bind(engine);
-	return run;
+	return inheritReads(engine, run);
 }
 
 export function webModel(model: Model): Model {

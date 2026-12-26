@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { fileMeasurement } from "./inspection-record.ts";
 import type { Event, Model, ToolResult } from "./index.js";
 import type {
 	Measurement,
@@ -335,6 +336,10 @@ export class Inspection {
 		)
 			return;
 		const { kind } = result.outcome;
+		if (!operation.file) {
+			const file = fileMeasurement(result);
+			if (file) operation.file = file;
+		}
 		if (kind !== "value" || operation.confirmation === undefined)
 			operation.outcome = kind === "value" ? value : kind;
 	}
