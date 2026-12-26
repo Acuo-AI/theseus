@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { fileMeasurement } from "./inspection-record.ts";
 import type { Event, Model, ToolResult } from "./index.js";
 import type { Maintenance, MaintenanceReport } from "./host.js";
 import type {
@@ -48,6 +49,7 @@ function reported(usage: Usage) {
 		"totalTokens",
 		"cachedTokens",
 		"cacheWriteTokens",
+		"uncachedTokens",
 		"reasoningTokens",
 		"cost",
 	] as const) {
@@ -409,6 +411,10 @@ export class Inspection {
 		)
 			return;
 		const { kind } = result.outcome;
+		if (!operation.file) {
+			const file = fileMeasurement(result);
+			if (file) operation.file = file;
+		}
 		if (kind !== "value" || operation.confirmation === undefined)
 			operation.outcome = kind === "value" ? value : kind;
 	}

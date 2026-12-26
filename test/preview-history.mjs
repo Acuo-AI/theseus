@@ -152,9 +152,8 @@ function compare(copy, native, source) {
 			join(copy, `compacted-${baseline.version}.json`),
 		);
 		assert.deepEqual(restored, expected);
-		execFileSync(process.execPath, ["stable-history.mjs", copy], {
-			stdio: "inherit",
-		});
+		for (const script of ["stable-history.mjs", "preference-context.mjs"])
+			execFileSync(process.execPath, [script, copy], { stdio: "inherit" });
 		copyFileSync("delivery.mjs", join(copy, "delivery.mjs"));
 		execFileSync(process.execPath, ["delivery.mjs", "--previous"], {
 			cwd: copy,

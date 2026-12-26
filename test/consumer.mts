@@ -15,9 +15,18 @@ import {
 	type DispatchReport,
 	type ToolHandler,
 } from "@acuo/theseus/tools";
-import { selectTools, type Selection } from "@acuo/theseus/selection";
+import {
+	createFileReader,
+	selectTools,
+	type Selection,
+	type FileReaderOptions,
+} from "@acuo/theseus/selection";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
-import { openSession, listSessions } from "@acuo/theseus/sessions";
+import {
+	openSession,
+	listSessions,
+	type WorkerOptions,
+} from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
 import {
@@ -34,8 +43,21 @@ import {
 	type AssignmentOptions,
 	type AssignmentCommand,
 	type AssignmentEvent,
+	type ChecklistOptions,
+	type ChecklistStep,
 	type Delivery,
 } from "@acuo/theseus/assignments";
+
+export function plannedWork(
+	options: AssignmentOptions,
+	steps: ChecklistStep[],
+) {
+	const checklist: ChecklistOptions = {
+		placement: "recorded",
+		steps: (_input, current) => (current.length ? current : steps),
+	};
+	return createAssignment({ ...options, checklist });
+}
 
 export async function correct(
 	options: AssignmentOptions,
@@ -135,6 +157,19 @@ export async function connect() {
 export function configured(adapters: Adapters, options: Selection) {
 	return createHarness(selectTools(adapters, () => options));
 }
+
+export function files(adapters: Adapters, options: FileReaderOptions) {
+	const reader = createFileReader(options);
+	const model = reader.model(adapters.model);
+	const { store } = adapters;
+	const dispatcher = createDispatcher({ ...reader, store });
+	const harness = createHarness({
+		...adapters,
+		model,
+		verifyResult: reader.verifyResult,
+	});
+	return { dispatcher, harness } satisfies Host;
+}
 const harness = createHarness({
 	engine,
 	store: {
@@ -212,7 +247,7 @@ export async function withTitle(host: Host, reports: MaintenanceReport[]) {
 		authorize: (_, signal) => signal,
 		run(_, { signal, reportUsage }) {
 			signal.throwIfAborted();
-			reportUsage({ totalTokens: 4, cacheWriteTokens: 2 });
+			reportUsage({ totalTokens: 4, cacheWriteTokens: 2, uncachedTokens: 1 });
 		},
 	};
 	return runHost(
@@ -224,4 +259,21 @@ export async function withTitle(host: Host, reports: MaintenanceReport[]) {
 			},
 		},
 	);
+}
+
+export async function resumeWorker(
+	session: ReturnType<typeof openSession>,
+	parent: ReturnType<typeof openSession>,
+	options: WorkerOptions,
+	access: AbortSignal,
+) {
+	const worker = session.worker(options);
+	for await (const reply of worker.resume()) {
+		if (reply.kind === "saved" || reply.kind === "candidate") {
+			return worker.handoff(parent, reply, undefined, ({ answer }) => ({
+				access,
+				outcome: { kind: "value", value: answer },
+			}));
+		}
+	}
 }

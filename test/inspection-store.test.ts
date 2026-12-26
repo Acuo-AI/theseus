@@ -377,7 +377,11 @@ test("permission, evidence and delivery hold the answer while later work keeps i
 					await title.wait();
 					now += 40;
 					ledger.push(now);
-					reportUsage({ totalTokens: 4, cacheWriteTokens: 2 });
+					reportUsage({
+						totalTokens: 4,
+						cacheWriteTokens: 2,
+						uncachedTokens: 1,
+					});
 					reportUsage({ cost: 0.02 });
 					reportUsage({ cost: 0.02 });
 					throw new Error(privateWord);
@@ -475,6 +479,7 @@ test("permission, evidence and delivery hold the answer while later work keeps i
 	assert.match(usage, /4 model requests/);
 	assert.match(usage, /31 tokens/);
 	assert.match(usage, /2 written to cache/);
+	assert.match(usage, /1 uncached/);
 	assert.match(usage, /Cost 0\.15/);
 	assert.doesNotMatch(JSON.stringify(records), /private-service-message/);
 });

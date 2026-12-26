@@ -30,15 +30,31 @@ import { resultFor } from "../src/output.ts";
 import { validateBatch } from "../src/validation.ts";
 import {
 	createHarness,
+	type Adapters,
 	type RunState,
 	type ToolCall,
 	type ToolResult,
 } from "../src/index.ts";
+import { createEngine } from "../src/engine.ts";
+import { openSession } from "../src/sessions.ts";
 import { runHost } from "../src/host.ts";
+import { createFileReader, selectTools } from "../src/selection.ts";
+import {
+	copyContext,
+	currentReads,
+	fileEvidenceModel,
+	historyReads,
+	rememberRead,
+	retainHistory,
+} from "../src/file-evidence.ts";
+import { Inspection } from "../src/inspection.ts";
+import { record } from "../src/inspection-record.ts";
+import { describeRun } from "../src/inspection-view.ts";
 import { createToolAccess, type ApproveTool } from "../src/permissions.ts";
 import { createToolSettings } from "../src/tool-settings.ts";
 import {
 	createRecoverableDispatcher,
+	createDispatcher,
 	type RecoveryRecord,
 	type ToolRequest,
 } from "../src/tools.ts";
@@ -50,7 +66,14 @@ const change = { path: name, oldText: "08:45", newText: "09:00" };
 
 function fixture(t: TestContext) {
 	const base = realpathSync.native(mkdtempSync(join(tmpdir(), "file tests ")));
-	t.after(() => rmSync(base, { recursive: true, force: true }));
+	t.after(() =>
+		rmSync(base, {
+			recursive: true,
+			force: true,
+			maxRetries: 3,
+			retryDelay: 100,
+		}),
+	);
 	const project = join(base, "trip");
 	const directory = join(base, "settings");
 	mkdirSync(project);
@@ -75,12 +98,15 @@ function fixture(t: TestContext) {
 	};
 	const open = (
 		decide = approve,
-		grant = (operation: FileOperation, _path?: string) =>
+		grant = (
+			operation: FileOperation,
+			_path?: string,
+		): "allowed" | "ask" | "denied" =>
 			operation === "edit_file" || operation === "create_file"
 				? ("ask" as const)
 				: ("allowed" as const),
 	) => {
-		const tools = fileTools({ ...scope, access: grant });
+		const tools = fileTools({ ...scope, access: grant, settings });
 		const access = createToolAccess({
 			store: { load: () => undefined, commit: () => false },
 			journal: { load: () => undefined, commit: () => false },
@@ -1945,4 +1971,1716 @@ test("a grant can allow one script to write without opening access to another pa
 	assert.ok(result && result.outcome.kind === "effect");
 	assert.equal(readFileSync(created, "utf8"), "written");
 	assert.ok(!existsSync(join(f.project, "other.txt")));
+});
+
+function fileValue(result: ToolResult | false | undefined) {
+	assert.ok(result && result.outcome.kind === "value");
+	const { value } = result.outcome;
+	assert.ok(value && typeof value === "object" && !Array.isArray(value));
+	const { source } = value;
+	assert.ok(source && typeof source === "object" && !Array.isArray(source));
+	assert.equal(source.path, name);
+	assert.match(String(source.reference), /^[a-f0-9]{64}$/);
+	return { value, source };
+}
+
+test("ranges preserve exact lines and samples retain positions without publishing gaps", async (t) => {
+	const f = fixture(t);
+	const text = "Iris\r\n\r\nZürich\rMoss\n行程";
+	writeFileSync(f.file, Buffer.from("\ufeff" + text, "utf16le").swap16());
+	const open = f.open();
+	const path = name;
+	const select = { kind: "range", from: 1, to: 2 };
+	const first = await open.call(f.request("read_file", { path, select }));
+	const { value, source } = fileValue(first);
+	assert.equal(value.content, "Iris\r\n\r\n");
+	assert.deepEqual(value.coverage, { kind: "range", lines: 5, from: 1, to: 2 });
+	assert.doesNotMatch(JSON.stringify(value), /Moss|Zürich/);
+	assert.equal(
+		value.version,
+		createHash("sha256").update(readFileSync(f.file)).digest("hex"),
+	);
+	const next = await f.open().call(
+		f.request("read_file", {
+			...source,
+			select: { kind: "range", from: 3, to: 10 },
+		}),
+	);
+	const rest = fileValue(next).value;
+	assert.deepEqual(rest.coverage, { kind: "range", lines: 5, from: 3, to: 5 });
+	assert.equal(String(value.content) + String(rest.content), text);
+	const all = fileValue(
+		await f.open().call(f.request("read_file", source)),
+	).value;
+	assert.deepEqual(all.coverage, { kind: "full", lines: 5 });
+	assert.equal(all.content, text);
+	for (const size of [2, 6]) {
+		const sample = fileValue(
+			await f.open().call(
+				f.request("read_file", {
+					...source,
+					select: { kind: "sample", size },
+				}),
+			),
+		).value;
+		assert.deepEqual(sample.coverage, {
+			kind: "sample",
+			lines: 5,
+			size: Math.min(size, 5),
+		});
+		assert.equal(sample.content, undefined);
+		if (size === 2)
+			assert.deepEqual(sample.rows, [
+				{ line: 2, text: "\r\n" },
+				{ line: 4, text: "Moss\n" },
+			]);
+		else
+			assert.deepEqual(
+				sample.rows,
+				["Iris\r\n", "\r\n", "Zürich\r", "Moss\n", "行程"].map((text, i) => ({
+					line: i + 1,
+					text,
+				})),
+			);
+	}
+	const missing = await f.run("read_file", {
+		...source,
+		select: { kind: "range", from: 6 },
+	});
+	assert.equal(missing.kind, "failed");
+	const invalid = await f.run("read_file", {
+		...source,
+		select: { kind: "range", from: 2, to: 1 },
+	});
+	assert.equal(invalid.kind, "failed");
+	const tools = open.handlers().map((h) => h.tool);
+	const malformed: ToolCall["arguments"][] = [
+		{ kind: "range", from: 0 },
+		{ kind: "sample", size: 1.5 },
+		{ kind: "full", size: 1 },
+		{ kind: "count", contains: "" },
+		{ kind: "range", from: Number.MAX_SAFE_INTEGER + 1 },
+	];
+	for (const select of malformed) {
+		const req = f.request("read_file", { path, select });
+		assert.equal(validateBatch({ tools, results: [] }, [req.call]), false);
+	}
+	writeFileSync(f.file, "");
+	const empty = fileValue(
+		await open.call(
+			f.request("read_file", { path, select: { kind: "sample", size: 3 } }),
+		),
+	).value;
+	assert.deepEqual(empty.rows, []);
+	assert.deepEqual(empty.coverage, { kind: "sample", size: 0, lines: 0 });
+});
+
+test("the record, project and fresh grant must agree on each selected value", async (t) => {
+	const f = fixture(t);
+	const req = f.request("read_file", {
+		path: name,
+		select: { kind: "range", from: 1 },
+	});
+	const open = f.open();
+	const result = await open.call(req);
+	assert.ok(result);
+	const { source, value } = fileValue(result);
+	assert.deepEqual(await f.open().read(req, signal), result);
+	assert.ok(
+		await open.verifyResult({
+			...result,
+			call: {
+				...result.call,
+				arguments: { select: { from: 1, kind: "range" }, path: name },
+			},
+		}),
+	);
+	const tampered: ToolCall["arguments"][] = [
+		{ content: "false" },
+		{ coverage: { kind: "full", lines: 2 } },
+		{ source: { path: "other", reference: source.reference } },
+	];
+	for (const patch of tampered) {
+		assert.equal(
+			await open.verifyResult({
+				...result,
+				outcome: { kind: "value", value: { ...value, ...patch } },
+			}),
+			false,
+		);
+	}
+	writeFileSync(join(f.project, "copy"), checklist);
+	const wrong = await f.run("read_file", { ...source, path: "copy" });
+	assert.equal(wrong.kind, "failed");
+	const other = fixture(t);
+	const foreign = await other.run("read_file", source);
+	assert.equal(foreign.kind, "failed");
+	const blocked = f.open(undefined, (_, path) =>
+		path === f.file ? "denied" : "allowed",
+	);
+	assert.equal(await blocked.read(req, signal), undefined);
+	assert.equal(await blocked.verifyResult(result), false);
+	assert.equal(await blocked.call(f.request("read_file", source)), false);
+	f.settings.change("read_file", f.settings.read("read_file"), {
+		mode: "revoke",
+	});
+	assert.equal(await open.read(req, signal), undefined);
+	assert.equal(await open.verifyResult(result), false);
+	assert.equal(await open.call(f.request("read_file", source)), false);
+	f.settings.change("read_file", f.settings.read("read_file"), {
+		mode: "default",
+	});
+	assert.equal(await open.read(req, signal), undefined);
+	assert.deepEqual(
+		fileValue(await open.call(f.request("read_file", source))).value.content,
+		checklist,
+	);
+	const replacement = join(f.project, "next");
+	writeFileSync(replacement, checklist);
+	renameSync(replacement, f.file);
+	const stale = await f.run("read_file", source);
+	assert.equal(stale.kind, "failed");
+	unlinkSync(f.file);
+	assert.equal((await f.run("read_file", source)).kind, "failed");
+});
+
+test("a worker can share a source without passing an approval or saved rows", async (t) => {
+	const f = fixture(t);
+	const req = f.request("read_file", {
+		path: name,
+		select: { kind: "sample", size: 1 },
+	});
+	let allowed = true;
+	let approvals = 0;
+	const worker = (worker: string) =>
+		createFileReader({
+			...f.scope,
+			worker,
+			access: () => (allowed ? "ask" : "denied"),
+			approve: () => {
+				approvals++;
+				return true;
+			},
+		});
+	const owner = worker("first");
+	const handler = owner.handlers()[0];
+	const grant = await handler.authorize(req, signal);
+	assert.ok(grant instanceof AbortSignal);
+	const result = await handler.execute(req, { signal: grant, progress() {} });
+	assert.ok(result);
+	assert.equal(approvals, 1);
+	assert.ok(await worker("first").verifyResult(result));
+	const peer = worker("second");
+	assert.equal(await peer.read(req, signal), undefined);
+	assert.equal(await peer.verifyResult(result), false);
+	let seen = false;
+	const guarded = peer.model(async function* () {
+		seen = true;
+		yield { kind: "candidate", text: "private" };
+	});
+	const turn = {
+		version: 1 as const,
+		runId: req.runId,
+		input: "When?",
+		instructions: "",
+		tools: [handler.tool],
+		results: [result],
+	};
+	const hidden = [];
+	for await (const reply of guarded(turn, signal)) hidden.push(reply);
+	assert.equal(seen, false);
+	assert.match(hidden[0].text ?? "", /couldn’t verify/);
+	const readAgain = peer.handlers()[0];
+	const secondGrant = await readAgain.authorize(req, signal);
+	assert.ok(secondGrant instanceof AbortSignal);
+	const copied = await readAgain.execute(req, {
+		signal: secondGrant,
+		progress() {},
+	});
+	assert.deepEqual(copied, result);
+	assert.equal(approvals, 2);
+	const revoked = peer.model(async function* () {
+		allowed = false;
+		yield { kind: "candidate", text: "private" };
+	});
+	const stopped = [];
+	for await (const reply of revoked(turn, signal)) stopped.push(reply);
+	assert.match(stopped[0].text ?? "", /couldn’t verify/);
+	assert.equal(await peer.read(req, signal), undefined);
+	assert.equal(await owner.verifyResult(result), false);
+});
+
+test("inspection records coverage and UTF-8 response volume without file contents or references", async (t) => {
+	const f = fixture(t);
+	writeFileSync(f.file, "Moss Moss\nElsewhere\nMoss\n");
+	const run = new Inspection();
+	const choices = [
+		{ kind: "full" },
+		{ kind: "range", from: 2 },
+		{ kind: "sample", size: 2 },
+		{ kind: "count", contains: "Moss" },
+	] as const;
+	const requests = choices.map((select) =>
+		f.request("read_file", { path: name, select }),
+	);
+	const position = { version: 1 as const, runId: "trip", revision: 1 };
+	run.event({ ...position, kind: "calls", calls: requests.map((r) => r.call) });
+	const results: ToolResult[] = [];
+	const volumes = [];
+	for (const req of requests) {
+		const result = await f.open().call(req);
+		assert.ok(result);
+		const { value } = fileValue(result);
+		results.push(result);
+		volumes.push(Buffer.byteLength(JSON.stringify(value)));
+	}
+	const computation = fileValue(results[3]).value;
+	assert.equal(computation.count, 2);
+	assert.equal(computation.first, 1);
+	assert.equal(computation.last, 3);
+	assert.doesNotMatch(JSON.stringify(computation), /Moss|Elsewhere/);
+	run.event({ ...position, kind: "accepted", results });
+	const measured = record.parse(run.finish("answered"));
+	assert.deepEqual(
+		measured.tools.map((t) => t.file?.bytes),
+		volumes,
+	);
+	assert.deepEqual(
+		measured.tools.map((t) => t.file?.returned),
+		[3, 1, 2, 0],
+	);
+	const report = describeRun(measured);
+	assert.match(report, /count across 3 lines/);
+	assert.match(report, /range, 1 of 3 lines/);
+	assert.doesNotMatch(
+		JSON.stringify(measured) + report,
+		/Moss|Elsewhere|行程|[a-f0-9]{64}/,
+	);
+});
+
+test("a verified edit retires the selected text without losing the edit receipt", async (t) => {
+	const f = fixture(t);
+	const open = f.open();
+	const read = await open.call(
+		f.request("read_file", { path: name, select: { kind: "range", from: 1 } }),
+	);
+	const { value } = fileValue(read);
+	const edit = await open.call(
+		f.request("edit_file", { ...change, version: value.version }),
+	);
+	assert.ok(read && edit && edit.outcome.kind === "effect");
+	const results = [read, edit];
+	const guarded = fileEvidenceModel(async function* (turn, _signal, context) {
+		assert.deepEqual(turn.results, [edit]);
+		assert.doesNotMatch(JSON.stringify(context), /08:45/);
+		yield { kind: "candidate", text: "Edited." };
+	}, open.verifyResult);
+	const replies = [];
+	for await (const reply of guarded(
+		{
+			version: 1,
+			runId: read.runId,
+			tools: [],
+			input: "Edit",
+			instructions: "",
+			results,
+		},
+		signal,
+		{
+			messages: [
+				{ role: "tool", callId: read.call.id, content: JSON.stringify(value) },
+			],
+			contextTokens: 8192,
+			outputTokens: 256,
+			purpose: "conversation",
+			toolChoice: "auto",
+		},
+	))
+		replies.push(reply);
+	assert.deepEqual(replies, [{ kind: "candidate", text: "Edited." }]);
+	assert.equal(results.length, 2);
+	assert.equal(
+		readFileSync(f.file, "utf8"),
+		checklist.replace("08:45", "09:00"),
+	);
+});
+
+test("revocation during selection or the host answer leaves no stale claim", async (t) => {
+	for (const during of ["draft", "answer"]) {
+		const f = fixture(t);
+		let allowed = true;
+		let state: RunState | undefined;
+		const store = {
+			load: () => state,
+			commit(next: RunState) {
+				state = next;
+				return true;
+			},
+		};
+		const reader = createFileReader({
+			...f.scope,
+			worker: "reader",
+			access: () => (allowed ? "allowed" : "denied"),
+		});
+		const dispatcher = createDispatcher({ ...reader, store });
+		const req = f.request("read_file", {
+			path: name,
+			select: { kind: "range", from: 1 },
+		});
+		let answers = 0;
+		const model = reader.model(async function* (turn) {
+			if (!turn.results.length) yield { kind: "calls", calls: [req.call] };
+			else {
+				if (during === "draft") allowed = false;
+				yield { kind: "candidate", text: "08:45" };
+			}
+		});
+		const harness = createHarness(
+			selectTools({ store, model, verifyResult: reader.verifyResult }, () => ({
+				kind: "reads",
+				reads: dispatcher.discover(),
+				current: (_result, active) => active,
+				answer() {
+					answers++;
+					if (during === "answer") allowed = false;
+					return "08:45";
+				},
+			})),
+		);
+		const reply = await runHost(
+			{ harness, dispatcher },
+			{ kind: "start", runId: req.runId, input: "When?" },
+		);
+		assert.ok(reply.kind === "candidate");
+		assert.match(reply.text, /couldn’t verify/);
+		assert.equal(answers, during === "draft" ? 0 : 1);
+	}
+});
+
+test("a full read needs current bytes for answers and a recorded replacement for recovery", async (t) => {
+	const f = fixture(t);
+	const access = f.open();
+	const full = f.request("read_file", { path: f.file });
+	const initial = await access.call(full);
+	assert.ok(initial && initial.outcome.kind === "value");
+	assert.deepEqual(initial.outcome.value, {
+		content: checklist,
+		version: createHash("sha256").update(checklist).digest("hex"),
+	});
+	writeFileSync(f.file, "Updated");
+	assert.equal(await access.verifyResult(initial), false);
+	assert.equal(await access.read(full, signal), undefined);
+	const current = await access.call(
+		f.request("read_file", { path: `./${name}` }),
+	);
+	assert.ok(current);
+	const replacement = (call: ToolCall) => ({
+		followingEdits: [],
+		followingReads: [call],
+	});
+	assert.equal(
+		await f.open().verifyResult(initial, replacement(current.call)),
+		true,
+	);
+	assert.equal(
+		await f
+			.open()
+			.verifyResult(initial, replacement({ ...current.call, id: "unknown" })),
+		false,
+	);
+	writeFileSync(join(f.project, "other.txt"), "Updated");
+	const other = await access.call(
+		f.request("read_file", { path: "other.txt" }),
+	);
+	assert.ok(other);
+	assert.equal(
+		await access.verifyResult(initial, replacement(other.call)),
+		false,
+	);
+	const denied = f.open(undefined, (_, path) =>
+		path === f.file ? "denied" : "allowed",
+	);
+	assert.equal(
+		await denied.verifyResult(initial, replacement(current.call)),
+		false,
+	);
+	assert.equal(await denied.verifyResult(current), false);
+	unlinkSync(f.file);
+	assert.equal(await access.verifyResult(current), false);
+});
+
+test("a competing save permits a fresh file read but cannot supply a row or count", async (t) => {
+	for (const action of ["range", "count", "other", "refresh", "revoke"]) {
+		const f = fixture(t);
+		const access = f.open();
+		const read = await access.call(f.request("read_file", { path: name }));
+		assert.ok(read);
+		const next = f.request("read_file", {
+			path: action === "other" ? "bookings.txt" : name,
+			...(action === "range" && { select: { kind: "range", from: 2 } }),
+			...(action === "count" && {
+				select: { kind: "count", contains: "Zürich" },
+			}),
+		});
+		const model = fileEvidenceModel(async function* () {
+			if (action === "revoke")
+				f.settings.change("read_file", f.settings.read("read_file"), {
+					mode: "revoke",
+				});
+			writeFileSync(f.file, "Updated");
+			yield { kind: "calls", calls: [next.call] };
+		}, access.verifyResult);
+		for await (const output of model(
+			{
+				version: 1,
+				runId: read.runId,
+				input: "Check the train.",
+				instructions: "",
+				tools: [],
+				results: [read],
+			},
+			signal,
+		)) {
+			assert.equal(output.kind, action === "refresh" ? "calls" : "candidate");
+			if (output.kind === "candidate")
+				assert.match(output.text, /couldn’t verify/);
+		}
+		assert.equal(await access.verifyResult(read), false);
+	}
+});
+
+test("an edit proves the earlier selection was replaced only for that recorded operation", async (t) => {
+	const f = fixture(t);
+	const open = f.open();
+	const path = name;
+	const read = await open.call(
+		f.request("read_file", {
+			path,
+			select: { kind: "range", from: 1 },
+		}),
+	);
+	assert.ok(read && read.outcome.kind === "value");
+	const edit = await open.call(f.request("edit_file", change));
+	assert.ok(edit && edit.outcome.kind === "effect");
+	const check = (result: ToolResult, call: ToolCall) =>
+		f.open().verifyResult(result, { followingEdits: [call] });
+	assert.equal(await check(read, edit.call), true);
+	assert.equal(await open.verifyResult(read), false);
+	assert.equal(await open.read(read, signal), undefined);
+	assert.equal(await check(read, { ...edit.call, id: "other" }), false);
+	assert.equal(
+		await check(read, {
+			...edit.call,
+			arguments: { ...edit.call.arguments, newText: "11:00" },
+		}),
+		false,
+	);
+	assert.equal(
+		await check(
+			{
+				...read,
+				outcome: { kind: "value", value: "made up" },
+			},
+			edit.call,
+		),
+		false,
+	);
+	assert.equal(await check({ ...read, runId: "elsewhere" }, edit.call), false);
+	const other = "other.txt";
+	writeFileSync(join(f.project, other), checklist);
+	const different = await open.call(
+		f.request("edit_file", { ...change, path: other }),
+	);
+	assert.ok(different && different.outcome.kind === "effect");
+	assert.equal(await check(read, different.call), false);
+	const fresh = await open.call(
+		f.request("read_file", { path, select: { kind: "full" } }),
+	);
+	assert.ok(fresh && fresh.outcome.kind === "value");
+	writeFileSync(f.file, "changed separately");
+	assert.equal(await check(fresh, edit.call), false);
+	const pending = f.request("edit_file", { ...change, path: f.file });
+	assert.equal(await check(fresh, pending.call), false);
+	f.settings.change("read_file", f.settings.read("read_file"), {
+		mode: "revoke",
+	});
+	assert.equal(await check(read, edit.call), false);
+});
+
+test("retained selections keep their original runs when two calls share an ID", async (t) => {
+	const f = fixture(t);
+	const access = f.open();
+	const other = "next.txt";
+	writeFileSync(join(f.project, other), "Next train");
+	const history = [];
+	for (const path of [name, other]) {
+		const req = f.request("read_file", {
+			path,
+			select: { kind: "range", from: 1 },
+		});
+		const result = await access.call({
+			runId: path,
+			call: { ...req.call, id: "line" },
+		});
+		assert.ok(result && result.outcome.kind === "value");
+		const message = {
+			role: "tool" as const,
+			content: JSON.stringify(result.outcome.value),
+			callId: result.call.id,
+		};
+		rememberRead(message, result, access.verifyResult);
+		history.push(message);
+	}
+	const model = copyContext({ history });
+	const current = currentReads(
+		[],
+		access.verifyResult,
+		signal,
+		true,
+		historyReads(model.history),
+	);
+	assert.ok(current && (await current()));
+	writeFileSync(f.file, "Revised departure");
+	assert.equal(await current(), false);
+	const shorter = model.history.slice(1);
+	retainHistory(model.history, shorter);
+	assert.equal(await current(), true);
+	unlinkSync(join(f.project, other));
+	assert.equal(await current(), false);
+	retainHistory(shorter, []);
+	assert.equal(await current(), true);
+});
+
+test("editing the file from an earlier conversation turn allows a fresh read after the edit", async (t) => {
+	const f = fixture(t);
+	const session = openSession(f.scope);
+	try {
+		const { store, journal } = session;
+		const access = f.open();
+		const dispatcher = createRecoverableDispatcher({
+			...access,
+			store,
+			journal,
+		});
+		const engine = createEngine({
+			contextTokens: 16384,
+			outputTokens: 512,
+			async context({ tools }, stop) {
+				return {
+					history: await session.requestHistory(
+						{ tools, verifyResult: access.canReplay },
+						stop,
+					),
+				};
+			},
+		});
+		const read = () =>
+			f.request("read_file", { path: name, select: { kind: "range", from: 1 } })
+				.call;
+		const harness = createHarness({
+			engine,
+			store,
+			verifyResult: access.verifyResult,
+			model: fileEvidenceModel(async function* (turn, _, context) {
+				assert.ok(context);
+				session.recordModel(turn.runId, context);
+				if (turn.input === "Check the time.") {
+					if (!turn.results.length) yield { kind: "calls", calls: [read()] };
+					else yield { kind: "candidate", text: "Ready." };
+					return;
+				}
+				if (!turn.results.length) {
+					assert.match(JSON.stringify(context.history), /08:45/);
+					yield {
+						kind: "calls",
+						calls: [f.request("edit_file", { ...change, path: f.file }).call],
+					};
+					return;
+				}
+				assert.equal(turn.results[0].outcome.kind, "effect");
+				assert.doesNotMatch(JSON.stringify(context.history), /08:45/);
+				if (turn.results.length === 1) yield { kind: "calls", calls: [read()] };
+				else {
+					assert.match(JSON.stringify(turn.results[1].outcome), /09:00/);
+					yield { kind: "candidate", text: "Updated to 09:00." };
+				}
+			}, access.verifyResult),
+		});
+		const host = { store, journal, dispatcher, engine, harness };
+		const ask = async (input: string) =>
+			runHost(host, await session.start(input, host));
+		const before = await ask("Check the time.");
+		assert.ok(before.kind === "candidate");
+		const after = await ask("Move it to 09:00.");
+		assert.ok(after.kind === "candidate");
+		assert.equal(after.text, "Updated to 09:00.");
+		assert.equal(f.prompts.length, 1);
+	} finally {
+		session.close();
+	}
+});
+
+test("a follow-up after an edit keeps the new count and drops the old search arguments", async (t) => {
+	for (const selected of [false, true]) {
+		const f = fixture(t);
+		const ledger = "bookings.txt";
+		writeFileSync(join(f.project, ledger), "08:45\n09:00\n09:00\n");
+		const session = openSession(f.scope);
+		const { store, journal, id } = session;
+		const access = f.open();
+		const dispatcher = createRecoverableDispatcher({
+			...access,
+			store,
+			journal,
+		});
+		const tools = dispatcher.discover();
+		const read = () =>
+			f.request("read_file", { path: name, select: { kind: "range", from: 1 } })
+				.call;
+		const first = read();
+		const edit = f.request("edit_file", { ...change, path: f.file }).call;
+		const fresh = read();
+		const adapters: Adapters = {
+			store,
+			verifyResult: access.verifyResult,
+			engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+			model: fileEvidenceModel(async function* (turn, _, context) {
+				assert.ok(context);
+				session.recordModel(turn.runId, context);
+				const lookup = (id: string) =>
+					turn.results.find(({ call }) => call.id === id);
+				const updated = lookup(edit.id);
+				const route = updated ? fresh : first;
+				const count = updated ? "new" : "old";
+				const result = lookup(route.id);
+				if (!result) yield { kind: "calls", calls: [route] };
+				else if (!lookup(count)) {
+					const time = JSON.stringify(result.outcome).match(/\d\d:\d\d/)?.[0];
+					assert.ok(time);
+					const call = f.request("read_file", {
+						path: ledger,
+						select: { kind: "count", contains: time },
+					}).call;
+					yield {
+						kind: "calls",
+						calls: [{ ...call, id: count }],
+						text: `Count bookings for ${time}.`,
+					};
+				} else if (!updated) yield { kind: "calls", calls: [edit] };
+				else yield { kind: "candidate", text: "Ready." };
+			}, access.verifyResult),
+		};
+		const options = selected
+			? selectTools(adapters, () => ({
+					kind: "reads",
+					reads: tools.filter((tool) => tool.name === "read_file"),
+					current: (_, signal) => signal,
+					answer: () => "Ready.",
+				}))
+			: adapters;
+		const host = {
+			store,
+			journal,
+			dispatcher,
+			engine: options.engine,
+			harness: createHarness(options),
+		};
+		try {
+			const answer = await runHost(
+				host,
+				await session.start("Move the departure and check the bookings.", host),
+			);
+			assert.ok(answer.kind === "candidate");
+			assert.equal(answer.text, "Ready.");
+			assert.equal(f.prompts.length, 1);
+		} finally {
+			session.close();
+		}
+		const reopened = openSession({ ...f.scope, id });
+		try {
+			const history = await reopened.requestHistory(
+				{ tools, verifyResult: f.open().canReplay },
+				signal,
+			);
+			assert.doesNotMatch(JSON.stringify(history), /08:45/);
+			assert.match(JSON.stringify(history), /Count bookings for 09:00/);
+			const count = history.find((message) => message.callId === "new");
+			assert.ok(count);
+			assert.equal(JSON.parse(count.content).count, 2);
+		} finally {
+			reopened.close();
+		}
+	}
+});
+
+test("an independent route requested again after editing the departure still governs the booking count", async (t) => {
+	const hosts = [false, true].flatMap((selected) =>
+		[false, true].map((ordinary) => ({ selected, ordinary })),
+	);
+	for (const { selected, ordinary } of hosts)
+		for (const mode of ["unchanged", "replace", "remove", "revoke"]) {
+			const f = fixture(t);
+			const routeFile = join(f.project, "route.txt");
+			writeFileSync(routeFile, "Express");
+			writeFileSync(join(f.project, "bookings.txt"), "Express\nLocal\nLocal\n");
+			const session = openSession(f.scope);
+			const { store, journal, id } = session;
+			const access = f.open();
+			const dispatcher = createRecoverableDispatcher({
+				...access,
+				store,
+				journal,
+			});
+			const tools = dispatcher.discover();
+			const line = { kind: "range", from: 1 };
+			const first = f.request("read_file", { path: name, select: line }).call;
+			const route = f.request("read_file", {
+				path: "route.txt",
+				...(ordinary ? {} : { select: line }),
+			}).call;
+			const edit = f.request("edit_file", {
+				...change,
+				path: selected ? f.file : `./${name}`,
+			}).call;
+			const input = "Change the departure and prepare the count.";
+			const adapters: Adapters = {
+				store,
+				verifyResult: access.verifyResult,
+				engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+				model: fileEvidenceModel(async function* (turn, _, context) {
+					assert.ok(context);
+					session.recordModel(turn.runId, context);
+					const find = (id: string) =>
+						turn.results.find((r) => r.call.id === id);
+					const value = find(route.id)?.outcome;
+					if (!turn.results.length) yield { kind: "calls", calls: [first] };
+					else if (!value) yield { kind: "calls", calls: [route] };
+					else if (!find(edit.id)) yield { kind: "calls", calls: [edit] };
+					else if (!find("count")) {
+						assert.equal(find(first.id), undefined);
+						assert.equal(value.kind, "value");
+						const contains = (value.value as { content: string }).content;
+						const lookup = f.request("read_file", {
+							path: "bookings.txt",
+							select: { kind: "count", contains },
+						}).call;
+						yield {
+							kind: "calls",
+							text: "Count the active route.",
+							calls: [{ ...lookup, id: "count" }],
+						};
+					} else yield { kind: "candidate", text: "Ready." };
+				}, access.verifyResult),
+			};
+			const options = selected
+				? selectTools(adapters, () => ({
+						kind: "reads",
+						reads: tools.filter((tool) => tool.name === "read_file"),
+						current: (_, signal) => signal,
+						answer: () => "Ready.",
+					}))
+				: adapters;
+			const host = {
+				store,
+				journal,
+				dispatcher,
+				harness: createHarness(options),
+				engine: options.engine,
+			};
+			try {
+				const reply = await runHost(host, await session.start(input, host));
+				assert.equal(reply.kind, "candidate");
+				const state = await store.load(reply.runId);
+				assert.ok(state);
+				const routes = state.results.filter(
+					({ call }) => call.arguments.path === "route.txt",
+				);
+				assert.equal(routes.length, 2);
+				assert.equal(routes[0].call.id, route.id);
+				assert.notEqual(routes[1].call.id, route.id);
+				assert.deepEqual(routes[0].call.arguments, routes[1].call.arguments);
+				assert.deepEqual(
+					state.fileInputs?.find((batch) => batch.first === routes[1].call.id)
+						?.reads,
+					[],
+				);
+				assert.deepEqual(
+					state?.fileInputs?.find((batch) => batch.first === "count")?.reads,
+					[routes[1].call.id],
+				);
+				assert.equal(state.candidate, "Ready.");
+			} finally {
+				session.close();
+			}
+			if (mode === "replace") writeFileSync(routeFile, "Local");
+			if (mode === "remove") unlinkSync(routeFile);
+			const reopened = openSession({ ...f.scope, id });
+			try {
+				const reader = f.open(undefined, (_, target) =>
+					mode === "revoke" && target === routeFile ? "denied" : "allowed",
+				);
+				const history = await reopened.requestHistory(
+					{ tools, verifyResult: reader.canReplay },
+					signal,
+				);
+				const current = history.find((message) => message.callId === "count");
+				if (mode === "unchanged") {
+					assert.ok(current);
+					assert.equal(JSON.parse(current.content).count, 1);
+				} else
+					assert.doesNotMatch(
+						JSON.stringify(history),
+						/Express|Count the active route|contains/,
+					);
+			} finally {
+				reopened.close();
+			}
+		}
+});
+
+test("an edited input retires computed facts and their later lookups before correction and replay", async (t) => {
+	for (const selected of [false, true])
+		for (const shape of [
+			"fallback",
+			"refresh",
+			"together",
+			"restart",
+			"summary",
+			"prior",
+			"prior count",
+			"prior ordinary",
+			"prior ordinary count",
+		]) {
+			const f = fixture(t);
+			const together = shape === "together";
+			const refresh =
+				shape === "refresh" || shape === "restart" || shape === "summary";
+			const compact = shape === "summary";
+			const olderCount = shape.endsWith(" count");
+			const prior = shape.startsWith("prior");
+			writeFileSync(join(f.project, "bookings.txt"), "08:45\n09:00\n09:00\n");
+			writeFileSync(join(f.project, "platform.txt"), "West\nEast\nEast");
+			writeFileSync(
+				join(f.project, "guide.txt"),
+				"Station guide. ".repeat(6000),
+			);
+			const read = (
+				id: string,
+				path: string,
+				select: ToolCall["arguments"],
+			) => ({ id, name: "read_file", arguments: { path, select } });
+			const line = { kind: "range", from: 1 };
+			const first = shape.includes("ordinary")
+				? { id: "original", name: "read_file", arguments: { path: f.file } }
+				: read("original", name, line);
+			const count = read("old", "bookings.txt", {
+				kind: "count",
+				contains: "08:45",
+			});
+			const seat = read("platform", "platform.txt", line);
+			const edit = f.request("edit_file", {
+				...change,
+				path: selected ? `./${name}` : f.file,
+			}).call;
+			const fresh = read("fresh", name, line);
+			const updated = read("new", "bookings.txt", {
+				kind: "count",
+				contains: "09:00",
+			});
+			const stages: ToolCall[][] = [
+				...(olderCount
+					? []
+					: together
+						? [[first, count]]
+						: prior
+							? [[count]]
+							: [[first], [count]]),
+				[seat],
+				...(compact
+					? [
+							[read("guide", "guide.txt", { kind: "full" })],
+							[read("notice", "guide.txt", line)],
+						]
+					: []),
+				[edit],
+				[fresh],
+				...(refresh ? [[updated]] : []),
+			];
+			let session = openSession(f.scope);
+			const id = session.id;
+			let index = 0;
+			let resumed = false;
+			let summarized = false;
+			let corrected = false;
+			let older: ToolResult | undefined;
+			function prepare() {
+				const { store, journal } = session;
+				const access = f.open((request) =>
+					request.call.id !== edit.id || shape !== "restart" || resumed
+						? true
+						: undefined,
+				);
+				const dispatcher = createRecoverableDispatcher({
+					...access,
+					store,
+					journal,
+				});
+				const reads = dispatcher
+					.discover()
+					.filter((tool) => tool.name === "read_file");
+				const adapters: Adapters = {
+					store,
+					verifyResult: access.verifyResult,
+					engine: createEngine({
+						contextTokens: compact ? 4096 : 16384,
+						outputTokens: 512,
+						async context({ tools }, signal) {
+							return {
+								history: await session.requestHistory(
+									{ tools, verifyResult: access.canReplay },
+									signal,
+								),
+							};
+						},
+					}),
+					model: fileEvidenceModel(async function* (turn, _, context) {
+						assert.ok(context);
+						if (context.purpose === "compaction") {
+							const hasCount = context.messages.some(
+								(message) => message.callId === "old",
+							);
+							if (hasCount) summarized = true;
+							yield {
+								kind: "candidate",
+								text: hasCount
+									? "Original count was one."
+									: "Check current details.",
+							};
+							return;
+						}
+						session.recordModel(turn.runId, context);
+						if (turn.input === "Check the time.") {
+							if (!turn.results.length) yield { kind: "calls", calls: [first] };
+							else if (olderCount && turn.results.length === 1)
+								yield { kind: "calls", calls: [count] };
+							else yield { kind: "candidate", text: "Ready." };
+							return;
+						}
+						if (prior && !index) {
+							if (selected && !turn.results.length) {
+								yield { kind: "calls", calls: [olderCount ? count : first] };
+								return;
+							}
+							assert.match(
+								JSON.stringify([turn.results, context.history]),
+								/08:45/,
+							);
+						}
+						if (
+							turn.results.some((result) => result.call.id === edit.id) &&
+							!together
+						) {
+							assert.doesNotMatch(
+								JSON.stringify(context.messages),
+								/Original count was one|West|Count the old time/,
+							);
+							assert.ok(
+								!turn.results.some(
+									({ call, outcome }) =>
+										["old", "platform"].includes(call.id) &&
+										outcome.kind === "value",
+								),
+							);
+						}
+						const calls = stages[index++];
+						if (calls)
+							yield {
+								kind: "calls",
+								calls,
+								...(calls.includes(count) && { text: "Count the old time." }),
+							};
+						else yield { kind: "candidate", text: "Checking." };
+					}, access.verifyResult),
+					answers: {
+						subjects: (turn) =>
+							turn.input === "Check the time."
+								? []
+								: [
+										{
+											kind: "fact",
+											label: "Bookings",
+											sources: [
+												{ callId: "old", path: ["count"] },
+												{ callId: "new", path: ["count"] },
+											],
+										},
+									],
+						claims: () => undefined,
+						correct({ turn, evidence }) {
+							corrected = true;
+							if (!together)
+								assert.ok(
+									!turn.results.some((r) =>
+										["old", "platform"].includes(r.call.id),
+									),
+								);
+							assert.deepEqual(evidence, [
+								together || refresh
+									? {
+											kind: "value",
+											label: "Bookings",
+											value: refresh ? "2" : "1",
+										}
+									: { kind: "missing", label: "Bookings" },
+							]);
+							return undefined;
+						},
+					},
+				};
+				const options = selected
+					? selectTools(adapters, () => ({
+							kind: "reads",
+							reads,
+							previous: older ? [{ tool: reads[0], result: older }] : [],
+							current: (_, signal) => signal,
+							answer(results) {
+								if (older || !prior) {
+									if (!together)
+										assert.ok(
+											!results.some((r) =>
+												["old", "platform"].includes(r.call.id),
+											),
+										);
+								}
+								return "Ready.";
+							},
+						}))
+					: adapters;
+				return {
+					store,
+					journal,
+					dispatcher,
+					engine: options.engine,
+					harness: createHarness(options),
+				};
+			}
+			try {
+				let host = prepare();
+				if (prior) {
+					const reply = await runHost(
+						host,
+						await session.start("Check the time.", host),
+					);
+					assert.equal(reply.kind, "candidate");
+					older = (await host.store.load(reply.runId))?.results.at(-1);
+					assert.ok(older);
+					if (selected)
+						assert.equal(
+							session
+								.stageContext()
+								.commit([{ role: "assistant", content: "Checked." }]),
+							true,
+						);
+					session.close();
+					session = openSession({ ...f.scope, id });
+					host = prepare();
+				}
+				let answer = await runHost(
+					host,
+					await session.start("Move the departure and check the count.", host),
+				);
+				if (shape === "restart") {
+					assert.equal(answer.kind, "pending");
+					const { runId, revision } = answer.event;
+					assert.equal(
+						(await runHost(host, { kind: "suspend", runId, revision })).kind,
+						"suspended",
+					);
+					session.close();
+					session = openSession({ ...f.scope, id });
+					resumed = true;
+					host = prepare();
+					answer = await runHost(host, await session.resume(host));
+				}
+				assert.equal(answer.kind, "candidate");
+				assert.equal(corrected, true);
+				if (compact) assert.equal(summarized, true);
+				assert.equal(
+					answer.text,
+					together
+						? "Bookings is 1."
+						: refresh
+							? "Bookings is 2."
+							: "I can’t determine Bookings.",
+				);
+				const state = await host.store.load(answer.runId);
+				assert.equal(state?.candidate, answer.text);
+				assert.ok(
+					state?.results.some(
+						({ call, outcome }) =>
+							call.id === (olderCount ? "platform" : "old") &&
+							outcome.kind === "value",
+					),
+				);
+				assert.match(readFileSync(f.file, "utf8"), /09:00/);
+				session.close();
+				session = openSession({ ...f.scope, id });
+				const history = await session.requestHistory(
+					{
+						tools: host.dispatcher.discover(),
+						verifyResult: f.open().canReplay,
+					},
+					signal,
+				);
+				if (!together)
+					assert.doesNotMatch(
+						JSON.stringify(history),
+						/West|Count the old time/,
+					);
+				if (refresh)
+					assert.ok(history.some((message) => message.callId === "new"));
+			} finally {
+				session.close();
+			}
+		}
+});
+
+const methods = [
+	"ordinary",
+	"full",
+	"range",
+	"sample",
+	"count",
+	"source",
+] as const;
+type Method = (typeof methods)[number];
+
+function payload(result: ToolResult | false | undefined) {
+	assert.ok(result && result.outcome.kind === "value");
+	return result.outcome.value as {
+		content: string;
+		rows: { text: string }[];
+		count: number;
+		source: { path: string; reference: string };
+	};
+}
+
+async function orderedLookup(
+	t: TestContext,
+	selected: boolean,
+	source: Method,
+	lookup: Method,
+) {
+	const f = fixture(t);
+	const original = source === "count" ? "go\ngo" : "2";
+	const replacement = source === "count" ? "go" : "1";
+	writeFileSync(f.file, original);
+	for (const [path, content] of [
+		["1.txt", "East"],
+		["2.txt", "West"],
+		["platforms.txt", "East\nWest"],
+		["stops.txt", "South\nEast\nWest"],
+		["bookings.txt", "1\n2\n1"],
+		["notice.txt", "Open"],
+	])
+		writeFileSync(join(f.project, path), content);
+	const access = f.open();
+	const reference = async (path: string) =>
+		payload(
+			await access.call(
+				f.request("read_file", { path, select: { kind: "full" } }),
+			),
+		).source;
+	const read = (id: string, args: ToolCall["arguments"]) => ({
+		id,
+		name: "read_file",
+		arguments: args,
+	});
+	async function request(
+		method: Method,
+		path: string,
+		row = 1,
+	): Promise<ToolCall["arguments"]> {
+		switch (method) {
+			case "ordinary":
+				return { path };
+			case "full":
+				return { path, select: { kind: "full" } };
+			case "range":
+				return { path, select: { kind: "range", from: row, to: row } };
+			case "sample":
+				return { path, select: { kind: "sample", size: row } };
+			case "count":
+				return {
+					path,
+					select: {
+						kind: "count",
+						contains: path === "bookings.txt" ? String(row) : "go",
+					},
+				};
+			case "source":
+				return reference(path);
+		}
+	}
+	const first = read("initial", await request(source, f.file));
+	const notice = read("notice", { path: "notice.txt" });
+	const edit = f.request("edit_file", {
+		path: `./${name}`,
+		oldText: original,
+		newText: replacement,
+	}).call;
+	const fresh = read(
+		"fresh",
+		await request(source === "source" ? "ordinary" : source, name),
+	);
+	const refresh = (methods.indexOf(source) + methods.indexOf(lookup)) % 2 === 0;
+	async function dependent(id: string, result: ToolResult | undefined) {
+		const value = payload(result);
+		const row = Number(value.content ?? value.rows?.[0]?.text ?? value.count);
+		assert.equal(row, id === "old" ? 2 : 1);
+		const path =
+			lookup === "range"
+				? "platforms.txt"
+				: lookup === "sample"
+					? "stops.txt"
+					: lookup === "count"
+						? "bookings.txt"
+						: `${row}.txt`;
+		return read(id, await request(lookup, path, row));
+	}
+	let session = openSession(f.scope);
+	const { store, journal, id } = session;
+	const dispatcher = createRecoverableDispatcher({ ...access, store, journal });
+	const tools = dispatcher.discover();
+	const path =
+		lookup === "count"
+			? ["count"]
+			: lookup === "sample"
+				? ["rows", "0", "text"]
+				: ["content"];
+	const expected =
+		lookup === "count"
+			? "2"
+			: lookup === "ordinary" || lookup === "full" || lookup === "source"
+				? "East"
+				: "East\n";
+	let corrected = false;
+	const adapters: Adapters = {
+		store,
+		verifyResult: access.verifyResult,
+		engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+		model: fileEvidenceModel(async function* (turn, _, context) {
+			assert.ok(context);
+			session.recordModel(turn.runId, context);
+			const find = (id: string) =>
+				turn.results.find((result) => result.call.id === id);
+			if (!turn.results.length) yield { kind: "calls", calls: [first, notice] };
+			else if (!find(edit.id)) {
+				if (!find("old"))
+					yield {
+						kind: "calls",
+						text: "Check the previous route.",
+						calls: [await dependent("old", find("initial"))],
+					};
+				else yield { kind: "calls", calls: [edit] };
+			} else {
+				assert.equal(find("initial"), undefined);
+				assert.notEqual(find("old")?.outcome.kind, "value");
+				assert.equal(payload(find("notice")).content, "Open");
+				assert.doesNotMatch(
+					JSON.stringify(context.messages),
+					/Check the previous route/,
+				);
+				if (!find("fresh")) yield { kind: "calls", calls: [fresh] };
+				else if (refresh && !find("new"))
+					yield {
+						kind: "calls",
+						calls: [await dependent("new", find("fresh"))],
+					};
+				else yield { kind: "candidate", text: "Checking." };
+			}
+		}, access.verifyResult),
+		answers: {
+			subjects: () => [
+				{
+					kind: "fact",
+					label: "Result",
+					sources: ["old", "new"].map((callId) => ({ callId, path })),
+				},
+			],
+			claims: () => undefined,
+			correct({ turn, evidence }) {
+				assert.ok(!turn.results.some(({ call }) => call.id === "old"));
+				assert.deepEqual(evidence, [
+					refresh
+						? { kind: "value", label: "Result", value: expected }
+						: { kind: "missing", label: "Result" },
+				]);
+				corrected = true;
+				return undefined;
+			},
+		},
+	};
+	const options = selected
+		? selectTools(adapters, () => ({
+				kind: "reads",
+				reads: tools.filter(({ name }) => name === "read_file"),
+				current: (_, signal) => signal,
+				answer: (results) => {
+					assert.ok(!results.some(({ call }) => call.id === "old"));
+					return "Checking.";
+				},
+			}))
+		: adapters;
+	const host = {
+		store,
+		journal,
+		dispatcher,
+		engine: options.engine,
+		harness: createHarness(options),
+	};
+	try {
+		const reply = await runHost(
+			host,
+			await session.start("Check the route, then switch trains.", host),
+		);
+		assert.equal(reply.kind, "candidate");
+		assert.ok(corrected);
+		assert.equal(
+			reply.text,
+			refresh ? `Result is ${expected}.` : "I can’t determine Result.",
+		);
+		const saved = await store.load(reply.runId);
+		assert.equal(saved?.candidate, reply.text);
+		assert.deepEqual(
+			saved?.fileInputs?.find(({ first }) => first === "old")?.reads,
+			["initial", "notice"],
+		);
+		assert.deepEqual(
+			saved?.fileInputs?.find(({ first }) => first === "fresh")?.reads,
+			["notice"],
+		);
+		session.close();
+		session = openSession({ ...f.scope, id });
+		const history = await session.requestHistory(
+			{ tools, verifyResult: f.open().canReplay },
+			signal,
+		);
+		assert.ok(history.some(({ callId }) => callId === "notice"));
+		assert.ok(history.some(({ callId }) => callId === "fresh"));
+		assert.equal(
+			history.some(({ callId }) => callId === "new"),
+			refresh,
+		);
+		assert.ok(
+			!history.some(({ callId }) => callId === "initial" || callId === "old"),
+		);
+		assert.doesNotMatch(JSON.stringify(history), /Check the previous route/);
+	} finally {
+		session.close();
+	}
+}
+
+for (const source of methods)
+	test(`an edited ${source} input retires all six lookup forms and keeps independent reads`, async (t) => {
+		for (const selected of [false, true])
+			for (const lookup of methods)
+				await orderedLookup(t, selected, source, lookup);
+	});
+
+test("a verified edit removes dependent failure details from the model, correction and replay", async (t) => {
+	for (const selected of [false, true]) {
+		for (const denied of [false, true]) {
+			const f = fixture(t);
+			const ledger = join(f.project, "bookings.txt");
+			if (denied) writeFileSync(ledger, "08:45\n");
+			const access = f.open(undefined, (_, target) =>
+				target === ledger && denied ? "denied" : "allowed",
+			);
+			const session = openSession(f.scope);
+			try {
+				const { store, journal } = session;
+				const dispatcher = createRecoverableDispatcher({
+					...access,
+					store,
+					journal,
+				});
+				const read = f.request("read_file", { path: name }).call;
+				const notice = f.request("read_file", { path: "notice.txt" }).call;
+				const dependent = f.request("read_file", {
+					path: "bookings.txt",
+					select: { kind: "count", contains: "08:45" },
+				}).call;
+				const edit = f.request("edit_file", change).call;
+				let checked = false;
+				const adapters: Adapters = {
+					store,
+					verifyResult: access.verifyResult,
+					engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+					model: fileEvidenceModel(async function* (turn, _, context) {
+						assert.ok(context);
+						session.recordModel(turn.runId, context);
+						const find = (call: ToolCall) =>
+							turn.results.find((item) => item.call.id === call.id);
+						if (find(edit)) {
+							assert.equal(find(notice)?.outcome.kind, "failed");
+							assert.equal(find(dependent), undefined);
+							assert.ok(
+								!context.messages.some(
+									(message) =>
+										message.callId === dependent.id ||
+										message.calls?.some(({ id }) => id === dependent.id),
+								),
+							);
+							assert.doesNotMatch(
+								JSON.stringify(context.messages),
+								/Counting departures/,
+							);
+							yield { kind: "candidate", text: "Checking." };
+						} else if (find(dependent)) {
+							assert.equal(
+								find(dependent)?.outcome.kind,
+								denied ? "denied" : "failed",
+							);
+							yield { kind: "calls", calls: [edit] };
+						} else if (find(read)) {
+							yield {
+								kind: "calls",
+								text: "Counting departures.",
+								calls: [dependent],
+							};
+						} else yield { kind: "calls", calls: [read, notice] };
+					}, access.verifyResult),
+					answers: {
+						subjects: () => [
+							{ kind: "action", callId: edit.id, label: "change the time" },
+						],
+						claims: () => undefined,
+						correct({ turn, evidence }) {
+							assert.ok(
+								!turn.results.some(({ call }) => call.id === dependent.id),
+							);
+							assert.deepEqual(evidence, [
+								{ kind: "completed", label: "change the time" },
+							]);
+							checked = true;
+						},
+					},
+				};
+				const options = selected
+					? selectTools(adapters, () => ({
+							kind: "reads",
+							reads: dispatcher
+								.discover()
+								.filter(({ name }) => name === "read_file"),
+							current: (_, signal) => signal,
+							answer: () => "Checking.",
+						}))
+					: adapters;
+				const host = {
+					store,
+					journal,
+					dispatcher,
+					engine: options.engine,
+					harness: createHarness(options),
+				};
+				const event = await runHost(
+					host,
+					await session.start("Count, then update the time.", host),
+				);
+				assert.equal(event.kind, "candidate");
+				assert.ok(checked);
+				const history = await session.requestHistory(
+					{ tools: dispatcher.discover(), verifyResult: access.canReplay },
+					signal,
+				);
+				assert.ok(!history.some((message) => message.callId === dependent.id));
+				assert.ok(history.some((message) => message.callId === notice.id));
+				assert.ok(history.some((message) => message.callId === edit.id));
+				const restricted = await session.requestHistory(
+					{ tools: dispatcher.discover(), verifyResult: f.open().canReplay },
+					signal,
+				);
+				assert.ok(!restricted.some((message) => message.callId === edit.id));
+				assert.equal(
+					(await store.load(event.runId))?.results[2].outcome.kind,
+					denied ? "denied" : "failed",
+				);
+			} finally {
+				session.close();
+			}
+		}
+	}
+});
+
+test("file reads retire across a batch, a later approval and a restarted journal", async (t) => {
+	for (const selected of [false, true]) {
+		for (const mode of [
+			"batch",
+			"separate",
+			"journal",
+			"relative",
+			"absolute",
+			"same",
+			"ordinary",
+			"ordinary journal",
+		]) {
+			const f = fixture(t);
+			const line = { path: name, select: { kind: "range", from: 1 } };
+			const { call: read } = f.request(
+				"read_file",
+				mode.startsWith("ordinary") ? { path: f.file } : line,
+			);
+			const { call: edit } = f.request("edit_file", {
+				...change,
+				path:
+					mode === "relative"
+						? `./${name}`
+						: mode === "absolute"
+							? f.file
+							: name,
+			});
+			const { call: later } = f.request("create_file", {
+				path: "notice.txt",
+				content: "Ready.",
+			});
+			const { call: fresh } = f.request("read_file", line);
+			let resumed = false;
+			let edits = 0;
+			let corrections = 0;
+			function host(session: ReturnType<typeof openSession>) {
+				const { store, journal } = session;
+				const access = f.open((request) => {
+					if (request.call.id === edit.id) edits++;
+					if (request.call.id === later.id && !resumed) return;
+					return true;
+				});
+				const dispatcher = createRecoverableDispatcher({
+					...access,
+					store,
+					journal,
+				});
+				const adapters: Adapters = {
+					store,
+					engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+					verifyResult: access.verifyResult,
+					model: fileEvidenceModel(async function* (turn, _, context) {
+						const has = (call: ToolCall) =>
+							turn.results.some((r) => r.call.id === call.id);
+						if (!turn.results.length) {
+							const calls =
+								mode === "batch"
+									? [read, edit]
+									: mode === "journal" || mode === "ordinary journal"
+										? [read, edit, later]
+										: [read];
+							yield { kind: "calls", calls };
+						} else if (!has(edit)) {
+							assert.ok(has(read));
+							yield {
+								kind: "calls",
+								calls: mode === "separate" ? [edit] : [edit, later],
+							};
+						} else {
+							assert.equal(has(read), false);
+							assert.doesNotMatch(JSON.stringify(context), /train time 08:45/);
+							if (mode !== "batch" && !has(later))
+								yield { kind: "calls", calls: [later] };
+							else if (!has(fresh)) yield { kind: "calls", calls: [fresh] };
+							else yield { kind: "candidate", text: "Check the record." };
+						}
+					}, access.verifyResult),
+					answers: {
+						subjects: () => [
+							{
+								kind: "fact",
+								label: "Departure",
+								sources: [read, fresh].map(({ id }) => ({
+									callId: id,
+									path: ["content"],
+								})),
+							},
+							{ kind: "action", label: "edit the time", callId: edit.id },
+						],
+						claims: () => undefined,
+						correct({ turn, evidence }) {
+							assert.ok(!turn.results.some((r) => r.call.id === read.id));
+							assert.deepEqual(evidence, [
+								{
+									kind: "value",
+									label: "Departure",
+									value: "train time 09:00\r\n",
+								},
+								{ kind: "completed", label: "edit the time" },
+							]);
+							corrections++;
+							return undefined;
+						},
+					},
+				};
+				const options = selected
+					? selectTools(adapters, () => ({
+							kind: "reads",
+							reads: dispatcher
+								.discover()
+								.filter((tool) => tool.name === "read_file"),
+							current: (_, signal) => signal,
+							answer: () => "Check the record.",
+						}))
+					: adapters;
+				return {
+					harness: createHarness(options),
+					dispatcher,
+					engine: options.engine,
+					store,
+					journal,
+				};
+			}
+			let session = openSession(f.scope);
+			try {
+				let active = host(session);
+				const start = await session.start("Update the time.", active);
+				let reply = await runHost(active, start);
+				if (mode !== "batch") {
+					assert.ok(reply.kind === "pending");
+					assert.equal(reply.report.status, "needs_approval");
+					const stop = await runHost(active, {
+						kind: "suspend",
+						runId: start.runId,
+						revision: reply.event.revision,
+					});
+					assert.equal(stop.kind, "suspended");
+					const { id } = session;
+					session.close();
+					session = openSession({ ...f.scope, id });
+					resumed = true;
+					active = host(session);
+					reply = await runHost(active, await session.resume(active));
+				}
+				assert.ok(reply.kind === "candidate", JSON.stringify(reply));
+				assert.match(reply.text, /09:00/);
+				assert.match(reply.text, /edit the time succeeded/);
+				assert.doesNotMatch(reply.text, /08:45/);
+				assert.equal(corrections, 1);
+				assert.equal(edits, 1);
+				assert.equal(
+					readFileSync(f.file, "utf8"),
+					checklist.replace("08:45", "09:00"),
+				);
+				const saved = await session.current(active);
+				assert.ok(saved);
+				assert.equal(saved.status, "answered");
+				assert.deepEqual(
+					saved.results.map(({ outcome }) => outcome.kind),
+					mode === "batch"
+						? ["value", "effect", "value"]
+						: ["value", "effect", "effect", "value"],
+				);
+				assert.equal(await f.open().verifyResult(saved.results[0]), false);
+				assert.equal(await f.open().verifyResult(saved.results[1]), true);
+			} finally {
+				session.close();
+			}
+		}
+	}
 });

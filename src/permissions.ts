@@ -272,11 +272,11 @@ export function createToolPolicy({
 	};
 	const lookup: RecoveryOptions["lookup"] = (request, signal) =>
 		owner(request)?.lookup?.(request, signal);
-	const verifyResult: RecoveryOptions["verifyResult"] = (result) =>
+	const verifyResult: RecoveryOptions["verifyResult"] = (result, history) =>
 		(result.outcome.kind === "denied" &&
 			settings.denied(result) &&
 			isDeepStrictEqual(result, denied(result))) ||
-		(owner(result)?.verifyResult(result) ?? false);
+		(owner(result)?.verifyResult(result, history) ?? false);
 
 	function mayShowResult(definition: Tool) {
 		const tool = find(definition.name);

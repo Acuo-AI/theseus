@@ -1,19 +1,22 @@
 import { isDeepStrictEqual } from "node:util";
 import { createAssignment, type AssignmentOptions } from "./assignments.ts";
+import { sameOperation } from "./checklist.ts";
+import { recordedAction } from "./file-evidence.ts";
 import type { RunState, Store, ToolResult } from "./index.js";
 
 type Options = Omit<AssignmentOptions, "assignmentId" | "store" | "applies"> &
 	Partial<Pick<AssignmentOptions, "applies">> & { store?: Store };
 
+type Resuming = Pick<RunState, "runId" | "results" | "pending">;
 type Binding = Pick<AssignmentOptions, "assignmentId" | "store"> & {
 	evidence(runId: string, results: ToolResult[]): void;
-	resuming?: Pick<RunState, "runId" | "results" | "pending">;
+	resuming?: Resuming | (() => Resuming | undefined);
 };
 
 export type AssignmentFactory = ReturnType<typeof assignmentFactory>;
 
 export function assignmentFactory({ store: owner, ...options }: Options) {
-	return ({ assignmentId, store, evidence, resuming }: Binding) =>
+	return ({ assignmentId, store, evidence, resuming: resume }: Binding) =>
 		createAssignment({
 			...options,
 			assignmentId,
@@ -48,17 +51,19 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 				: store,
 			applies: options.applies ?? (() => true),
 			async *model(turn, signal, context) {
-				const prior = structuredClone(turn.evidence);
+				const prior = structuredClone(turn.evidence.map(recordedAction));
 				evidence(turn.runId, prior);
 				const changes = prior.filter(
 					(result) => result.outcome.kind === "effect",
 				);
+				const resuming = typeof resume === "function" ? resume() : resume;
 				if (resuming?.runId === turn.runId) {
 					const earlier = [
 						...resuming.results.map(({ call }) => call),
 						...resuming.pending,
 					];
-					for (const result of turn.results) {
+					for (const view of turn.results) {
+						const result = recordedAction(view);
 						const { runId, call, outcome } = result;
 						if (
 							outcome.kind === "effect" &&
@@ -72,6 +77,17 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 							changes.push(structuredClone(result));
 					}
 				}
+				const open = new Set(
+					turn.checklist
+						?.filter((step) => step.status === "open")
+						.map((step) => step.id),
+				);
+				const planned =
+					changes.length && open.size
+						? (await store.load(assignmentId))?.checklist?.steps.filter(
+								(step) => open.has(step.id),
+							)
+						: undefined;
 				for await (const proposal of options.model(turn, signal, context)) {
 					if (!changes.length || proposal.kind !== "calls") {
 						yield proposal;
@@ -79,11 +95,9 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 					}
 					const calls = proposal.calls.filter(
 						(call) =>
-							!changes.some(
-								(prior) =>
-									prior.call.name === call.name &&
-									isDeepStrictEqual(prior.call.arguments, call.arguments),
-							),
+							planned?.some(({ operation }) =>
+								sameOperation(operation, call),
+							) || !changes.some((prior) => sameOperation(prior.call, call)),
 					);
 					if (calls.length) yield { ...proposal, calls };
 					else

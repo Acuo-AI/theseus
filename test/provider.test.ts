@@ -767,6 +767,94 @@ test("the count reported by a rejected request is attributed to the failure", as
 	assert.deepEqual(usage, [{ purpose: "conversation", inputTokens: 10 }]);
 });
 
+test("a private setting stays off the wire before JSON quoting", async (t) => {
+	const fixture = await endpoint(t, () => assert.fail());
+	const key = 'private"fixture';
+	const model = createProvider(fixture.hosted, {
+		env: { MOCK_KEY: key },
+		userContext: () => ({
+			preferences: { saved: [key], conversation: [], memories: [] },
+		}),
+	});
+	await assert.rejects(collect(model(turn, signal)), { code: "sensitive" });
+	assert.deepEqual(fixture.requests, []);
+});
+
+test("uncached input requires complete, consistent cache counts across frames", async (t) => {
+	const fixture = await endpoint(t, (res, i) => {
+		sse(
+			res,
+			{ choices: [], usage: { prompt_tokens: 20 } },
+			chunk({ content: "Ready." }, "stop"),
+			{ choices: [], usage: { cache_read_input_tokens: i === 2 ? 25 : 10 } },
+			{ choices: [], usage: i === 1 ? {} : { cache_creation_input_tokens: 0 } },
+			"[DONE]",
+		);
+		res.end();
+	});
+	const usage: Usage[] = [];
+	const model = createProvider(fixture.local, {
+		onUsage: (value) => usage.push(value),
+	});
+	for (let i = 0; i < 3; i++) await collect(model(turn, signal));
+	assert.deepEqual(
+		usage.map((item) => [
+			item.cachedTokens,
+			item.cacheWriteTokens,
+			item.uncachedTokens,
+		]),
+		[
+			[10, 0, 10],
+			[10, undefined, undefined],
+			[25, 0, undefined],
+		],
+	);
+});
+
+test("a preference changed during a summary is refreshed before dispatch", async (t) => {
+	const fixture = await endpoint(t, (res) => {
+		sse(res, chunk({ content: "Ready." }, "stop"), "[DONE]");
+		res.end();
+	});
+	let saved = "Use columns.";
+	let label = "Former dispatch note.";
+	const history = () => [{ role: "assistant" as const, content: label }];
+	const driver = modelDriver(
+		{ connection: fixture.local },
+		{
+			userContext: () => ({
+				preferences: {
+					saved: [saved],
+					conversation: [],
+					memories: label ? [label] : [],
+				},
+			}),
+			requestHistory: async () => history(),
+			async compactHistory() {
+				saved = "Use rows.";
+				label = "";
+				return undefined;
+			},
+		},
+	);
+	const temporary = 'Confirmed checklist step "date"';
+	await collect(
+		driver.model(turn, signal, {
+			...budget,
+			purpose: "conversation",
+			toolChoice: "auto",
+			messages: [{ role: "user", content: turn.input }],
+			temporary: [temporary],
+		}),
+	);
+	const messages = fixture.requests[0].body.messages;
+	assert.ok(Array.isArray(messages));
+	assert.deepEqual(messages.at(-1), { role: "user", content: temporary });
+	const body = JSON.stringify(fixture.requests[0].body);
+	assert.match(body, /Use rows/);
+	assert.doesNotMatch(body, /Use columns|Former dispatch note/);
+});
+
 test("usage combines fields from every frame with the last reported value", async (t) => {
 	const fixture = await endpoint(t, (res) => {
 		sse(

@@ -30,6 +30,8 @@ export const errors = {
 		"A file or folder already exists there. Choose another name or edit the existing file.",
 	changed: "The file or its path changed. Read it again before continuing.",
 	ambiguous: "Choose text that appears exactly once in the current file.",
+	selection: "Choose a valid file selection. Line numbers start at one.",
+	line: "That line doesn’t exist in this file. Check the line number.",
 	text: "Use a UTF-8 text file or a UTF-16 text file with a byte order mark.",
 	access:
 		"Check the path, file permissions and available storage, then try again.",

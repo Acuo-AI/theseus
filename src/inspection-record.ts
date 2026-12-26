@@ -1,8 +1,50 @@
 import { z } from "zod";
+import type { ToolResult } from "./index.js";
 
 const ms = z.number().nonnegative();
 const count = z.int().nonnegative();
 const tokens = count.optional();
+
+const file = z.object({
+	kind: z.enum(["full", "range", "sample", "count"]),
+	lines: count,
+	returned: count,
+	bytes: count,
+});
+
+const coverage = z.object({
+	kind: file.shape.kind,
+	lines: count,
+	from: count.optional(),
+	to: count.optional(),
+	size: count.optional(),
+});
+
+export function fileMeasurement({ call, outcome }: ToolResult) {
+	if (call.name !== "read_file" || outcome.kind !== "value") return;
+	const { value } = outcome;
+	if (!value || typeof value !== "object" || Array.isArray(value)) return;
+	const parsed = coverage.safeParse(value.coverage);
+	if (!parsed.success) return;
+	const { kind, lines, from, to, size } = parsed.data;
+	const returned =
+		kind === "full"
+			? lines
+			: kind === "range" && from && to && to >= from
+				? to - from + 1
+				: kind === "sample"
+					? size
+					: kind === "count"
+						? 0
+						: undefined;
+	if (returned === undefined || returned > lines) return;
+	return {
+		kind,
+		lines,
+		returned,
+		bytes: Buffer.byteLength(JSON.stringify(value)),
+	};
+}
 
 const usage = z.object({
 	inputTokens: tokens,
@@ -10,6 +52,7 @@ const usage = z.object({
 	totalTokens: tokens,
 	cachedTokens: tokens,
 	cacheWriteTokens: tokens,
+	uncachedTokens: tokens,
 	reasoningTokens: tokens,
 	cost: ms.optional(),
 });
@@ -33,6 +76,7 @@ export const maintenanceRecord = z.object({
 });
 
 const operation = z.object({
+	file: file.optional(),
 	permission: z.enum(["needed", "allowed", "denied", "revoked"]).optional(),
 	attempts: count,
 	confirmation: z.boolean().optional(),

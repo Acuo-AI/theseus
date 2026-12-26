@@ -5,6 +5,7 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -120,6 +121,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/attachments.js",
 		".build/budget.js",
 		".build/check-connections.js",
+		".build/checklist.d.ts",
+		".build/checklist.js",
 		".build/cli.js",
 		".build/client.js",
 		".build/command-client.js",
@@ -134,6 +137,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/engine.js",
 		".build/file-claims.js",
 		".build/file-edits.js",
+		".build/file-evidence.js",
 		".build/file-paths.js",
 		".build/file-records.js",
 		".build/files.js",
@@ -165,6 +169,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/output.js",
 		".build/permissions.d.ts",
 		".build/permissions.js",
+		".build/preferences.d.ts",
+		".build/preferences.js",
 		".build/process-child.d.ts",
 		".build/process-child.js",
 		".build/process-command.d.ts",
@@ -181,6 +187,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/recovery.d.ts",
 		".build/recovery.js",
 		".build/run.js",
+		".build/selection-checkpoint.js",
 		".build/selection.d.ts",
 		".build/selection.js",
 		".build/session-path.js",
@@ -202,6 +209,9 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/web-records.js",
 		".build/web-sources.js",
 		".build/web.js",
+		".build/worker-inputs.js",
+		".build/workers.d.ts",
+		".build/workers.js",
 		"LICENSE",
 		"README.md",
 		"THIRD-PARTY-NOTICES.md",
@@ -258,13 +268,31 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		originalLock,
 	);
 	const installed = join(consumer, "node_modules", source.name);
-	for (const history of ["stable-history.mjs", "retained-evidence.mjs"]) {
-		copyFileSync(join("test", history), join(consumer, history));
-		execFileSync(process.execPath, [history], {
-			cwd: consumer,
-			stdio: "inherit",
-		});
-	}
+	const results = join(consumer, "verification");
+	const [run] = readdirSync(results);
+	const { checks } = readJSON(join(results, run, "comparison.json"));
+	for (const script of [
+		"delivery.mjs",
+		"assignment-evidence.mjs",
+		"foreground-evidence.mjs",
+		"evidence.mjs",
+		"continued-evidence.mjs",
+		"reused-evidence.mjs",
+		"file-client.mjs",
+		"permissions-client.mjs",
+		"workers.mjs",
+		"worker-access.mjs",
+		"worker-evidence.mjs",
+		"worker-receipts.mjs",
+		"worker-recovery.mjs",
+		"worker-restart.mjs",
+		"stable-history.mjs",
+		"retained-evidence.mjs",
+		"preference-context.mjs",
+		"checklist.mjs",
+		"checklist-order.mjs",
+	])
+		assert.ok(checks.includes(script), script);
 	const manifest = readJSON(join(installed, "package.json"));
 	assert.deepEqual(manifest.bin, source.bin);
 	assert.deepEqual(manifest.exports, source.exports);

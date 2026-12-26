@@ -1,4 +1,5 @@
 import type { AssignmentFactory } from "./assignment-host.js";
+import type { Preferences, ContextSelection } from "./preferences.js";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -49,9 +50,10 @@ export interface HostOptions {
 		signal: AbortSignal,
 	): boolean | undefined | Promise<boolean | undefined>;
 	sessionId?: string;
+	preferences?: Preferences;
 	history?: ModelMessage[];
 	modelName?: string;
-	connectModel?(): {
+	connectModel?(select?: () => ContextSelection): {
 		model: Model;
 		engine: Engine;
 		store: Store;
@@ -93,6 +95,7 @@ export interface MaintenanceUsage {
 	totalTokens?: number;
 	cachedTokens?: number;
 	cacheWriteTokens?: number;
+	uncachedTokens?: number;
 	reasoningTokens?: number;
 	cost?: number;
 }
