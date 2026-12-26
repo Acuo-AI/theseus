@@ -123,7 +123,7 @@ For example, a user usually wants one line per field but asks once to use commas
 
 ```ts
 const { set } = session.preferences;
-set("saved", "name", "Call me Iris.");
+set("saved", "name", "Call me Dispatch.");
 set("saved", "format", "Use one line per field.");
 set("conversation", "format", "Use commas between the fields.");
 set("memory", "dispatch", "A dispatch slip is ready.");
@@ -158,7 +158,7 @@ The current request takes precedence over user preferences. The model receives n
 
 ## Translation and usage
 
-In a model adapter, call `modelMessages(turn, context)` once. The engine supplies `context.preferences.saved`, `context.preferences.conversation`, `context.preferences.memories` and `context.temporary` when applicable. The helper places settings and conversation instructions before the reusable history. Notes and reminders follow the active request. The Chat Completions routes use text labels and message order for this distinction. They don't send the local lookup keys or a cache breakpoint.
+In a model adapter, call `modelMessages(turn, context)` once. The engine supplies `context.preferences.saved`, `context.preferences.conversation`, `context.preferences.memories` and `context.preferences.reminders` when applicable. Other temporary input, including checklist steps, stays separate in `context.temporary`. The helper places settings and conversation instructions before the reusable history. Notes and reminders follow the active request. The Chat Completions routes use text labels and message order for this distinction. They don't send the local lookup keys or a cache breakpoint.
 
 | Route | What the interface preserves |
 | --- | --- |

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { fitHistory, structure, tokens } from "./budget.ts";
 import { modelMessages } from "./engine.ts";
 import { exchanges, visibleMessages } from "./engine-history.ts";
+import { retainHistory } from "./file-evidence.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
 import type {
@@ -368,7 +369,7 @@ export type ProviderOptions = {
 	env?: NodeJS.ProcessEnv;
 	guard?: ReturnType<typeof protect>;
 	history?: ModelMessage[];
-	userContext?(): Pick<ModelContext, "preferences" | "temporary">;
+	userContext?(): Pick<ModelContext, "preferences">;
 	requestHistory?(
 		tools: Turn["tools"],
 		signal: AbortSignal,
@@ -464,7 +465,7 @@ function prepare(
 	context: ModelContext | undefined,
 	history: ModelMessage[],
 	attachment?: string,
-	user?: Pick<ModelContext, "preferences" | "temporary">,
+	preferences?: ModelContext["preferences"],
 ) {
 	const compact = context?.purpose === "compaction";
 	const messages = modelMessages(turn, {
@@ -474,8 +475,8 @@ function prepare(
 			attachment === undefined
 				? history
 				: [...history, { role: "user", content: attachment }],
-		preferences: user?.preferences,
-		temporary: user?.temporary,
+		preferences,
+		temporary: context?.temporary,
 	});
 	const names = new Map<string, string>();
 	const used = new Set([
@@ -786,19 +787,14 @@ export function prepareProvider(
 			context?.purpose === "compaction"
 				? []
 				: (context?.history ?? (await read(past)));
-		let user =
+		let preferences =
 			context?.purpose === "compaction"
 				? undefined
-				: context?.preferences || context?.temporary
-					? {
-							...(context.preferences && { preferences: context.preferences }),
-							...(context.temporary && { temporary: context.temporary }),
-						}
-					: userContext?.();
+				: (context?.preferences ?? userContext?.().preferences);
 		const prepareWith = (messages: ModelMessage[]) =>
-			prepare(current, turn, context, messages, attachment, user);
+			prepare(current, turn, context, messages, attachment, preferences);
 		const inspect = (prepared: ReturnType<typeof prepare>) => {
-			guard.inspect(user);
+			guard.inspect([preferences, context?.temporary]);
 			guard.inspect(prepared.body);
 		};
 		let prepared = prepareWith(previous);
@@ -827,10 +823,14 @@ export function prepareProvider(
 			);
 			signal.throwIfAborted();
 			checked = true;
-			const refreshed = userContext?.();
-			if (next || (refreshed && !isDeepStrictEqual(refreshed, user))) {
+			if (
+				next ||
+				(userContext &&
+					!isDeepStrictEqual(userContext().preferences, preferences))
+			) {
 				past = await read(next ?? previous);
-				user = refreshed ?? user;
+				if (userContext) preferences = userContext().preferences;
+				retainHistory(context?.history, past);
 				prepared = prepareWith(past);
 				inspect(prepared);
 			}
@@ -864,7 +864,7 @@ export function prepareProvider(
 			);
 			if (!kept) throw new ConnectionError("context");
 			const refreshed = await read(previous);
-			user = userContext?.() ?? user;
+			if (userContext) preferences = userContext().preferences;
 			const current = exchanges(refreshed);
 			const restored = new Map(
 				messages.map((message, i) => [
@@ -875,6 +875,7 @@ export function prepareProvider(
 			const fitted = isDeepStrictEqual(messages, current.messages)
 				? kept.flatMap((message) => [...(restored.get(message) ?? []), message])
 				: refreshed;
+			retainHistory(context?.history, fitted);
 			prepared = prepareWith(fitted);
 			if (prepared.remaining < 0) throw new ConnectionError("context");
 			inspect(prepared);

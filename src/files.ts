@@ -3,18 +3,25 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { checkAccess, editBytes, saveFile } from "./file-edits.ts";
 import {
-	digest,
+	currentFile,
+	guardedRefresh,
+	rememberTarget,
+	readEvidence,
+	selectedFile,
+	selectionSchema,
+} from "./file-evidence.ts";
+import {
 	errors,
 	failure,
 	FileError,
 	fileSpace,
-	textContent,
 	type FileScope,
 	type FileTarget,
 } from "./file-paths.ts";
 import { fileRecords } from "./file-records.ts";
 import type { Json, Tool, ToolCall, ToolResult } from "./index.js";
 import type { ManagedTool } from "./permissions.js";
+import type { ToolSettings } from "./tool-settings.js";
 import type { ToolRequest } from "./tools.js";
 
 const operations = {
@@ -28,7 +35,7 @@ const operations = {
 	],
 	read_file: [
 		"Read a file",
-		"Read a text file in the project. Keep the version for editing.",
+		"Read a project text file. Keep the version for edits. Select full, a line range (from 1, inclusive, omit to for one line), an evenly spaced sample or count lines containing literal text. For follow-ups reuse source.path and source.reference. Verify missing or ambiguous details before answering. Samples don’t establish totals.",
 	],
 	create_file: [
 		"Create a file",
@@ -50,6 +57,8 @@ type Access = ReturnType<ManagedTool["access"]>;
 type Options = FileScope & {
 	access?(operation: FileOperation, target?: string): Access;
 	previousRuns?(runId: string): string[];
+	settings?: ToolSettings;
+	worker?: string;
 };
 
 function definition(name: FileOperation): Tool {
@@ -57,6 +66,14 @@ function definition(name: FileOperation): Tool {
 		path: { type: "string", minLength: 1, title: "Path" },
 	};
 	const required = ["path"];
+	if (name === "read_file") {
+		properties.select = structuredClone(selectionSchema);
+		properties.reference = {
+			type: "string",
+			pattern: "^[a-f0-9]{64}$",
+			writeOnly: true,
+		};
+	}
 	if (name === "create_file") {
 		properties.content = { type: "string", writeOnly: true };
 		required.push("content");
@@ -171,10 +188,62 @@ export function fileActivity(scope: Options) {
 export function fileTools({
 	access = () => "ask",
 	previousRuns,
+	settings,
+	worker,
 	...scope
 }: Options = {}): ManagedTool[] {
 	const space = fileSpace(scope);
-	const records = fileRecords(space.root, space.directory, previousRuns);
+	const records = fileRecords(space.root, space.directory, previousRuns, {
+		scope(request) {
+			if (request.call.name !== "read_file") return;
+			const target = locate(space, request.call);
+			const policy = settings?.read("read_file");
+			const decision = access(
+				"read_file",
+				target instanceof FileError ? undefined : target.target,
+			);
+			if (
+				!worker &&
+				!selectedFile(request.call) &&
+				decision === "allowed" &&
+				!policy?.revision
+			)
+				return;
+			return { worker, access: JSON.stringify([decision, policy?.revision]) };
+		},
+		current(result, retired, matches) {
+			if (result.outcome.kind !== "value" || result.call.name !== "read_file")
+				return true;
+			try {
+				const file = locate(space, result.call);
+				if (file instanceof FileError || (matches && !matches(file)))
+					return false;
+				const policy = settings?.read("read_file");
+				if (
+					access("read_file") === "denied" ||
+					access("read_file", file.target) === "denied" ||
+					policy?.mode === "revoke" ||
+					settings?.denied(result)
+				)
+					return false;
+				if (
+					!currentFile(file, result.outcome.value, retired) &&
+					!guardedRefresh(result.call, (next) => {
+						const requested = locate(space, next);
+						return (
+							!(requested instanceof FileError) &&
+							requested.target === file.target
+						);
+					})
+				)
+					return false;
+				rememberTarget(result.call, file.name);
+				return true;
+			} catch {
+				return false;
+			}
+		},
+	});
 
 	function list(target: FileTarget) {
 		if (target.type !== "directory") throw new FileError(errors.folder);
@@ -260,13 +329,7 @@ export function fileTools({
 										? { bytes: Number(target.info?.size) }
 										: {}),
 								};
-							else {
-								const bytes = target.read();
-								value = {
-									content: textContent(bytes).text,
-									version: digest(bytes),
-								};
-							}
+							else value = readEvidence(target, request.call.arguments);
 							checkAccess(context);
 							target.current();
 							return {

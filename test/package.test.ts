@@ -120,6 +120,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/attachments.js",
 		".build/budget.js",
 		".build/check-connections.js",
+		".build/checklist.d.ts",
+		".build/checklist.js",
 		".build/cli.js",
 		".build/client.js",
 		".build/command-client.js",
@@ -136,6 +138,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/engine.js",
 		".build/file-claims.js",
 		".build/file-edits.js",
+		".build/file-evidence.js",
 		".build/file-paths.js",
 		".build/file-records.js",
 		".build/files.js",
@@ -184,6 +187,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/recovery.d.ts",
 		".build/recovery.js",
 		".build/run.js",
+		".build/selection-checkpoint.js",
 		".build/selection.d.ts",
 		".build/selection.js",
 		".build/session-path.js",
@@ -205,6 +209,9 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		".build/web-records.js",
 		".build/web-sources.js",
 		".build/web.js",
+		".build/worker-inputs.js",
+		".build/workers.d.ts",
+		".build/workers.js",
 		"LICENSE",
 		"README.md",
 		"THIRD-PARTY-NOTICES.md",
@@ -265,6 +272,8 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		"stable-history.mjs",
 		"retained-evidence.mjs",
 		"preference-context.mjs",
+		"checklist.mjs",
+		"checklist-order.mjs",
 	]) {
 		copyFileSync(join("test", history), join(consumer, history));
 		execFileSync(process.execPath, [history], {

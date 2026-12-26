@@ -36,11 +36,11 @@ const project = mkdtempSync(join(root, "project "));
 const other = mkdtempSync(join(root, "other "));
 const seed = join(root, "seed");
 const signal = new AbortController().signal;
-const identity = "Call me Iris.";
+const identity = "Call me Dispatch.";
 const saved = "Use slashes.";
 const spoken = "Use commas between the fields.";
 const corrected = "Use pipes between the fields.";
-const memory = "The earlier label was Willow.";
+const memory = "The earlier label was Parcel-X.";
 const reminder = "One print copy.";
 const fact = "Parcel 23 goes to Oslo on May 12.";
 const question = "Address me and list the city and date for parcel 23.";
@@ -93,7 +93,7 @@ const server = createServer(async (req, res) => {
 	if (summary) {
 		assert.doesNotMatch(
 			JSON.stringify(body),
-			/Call me |Use (?:commas|slashes|pipes)|Willow|One print copy|dispatch slip|Retrieved notes|Reminder for this reply/,
+			/Call me |Use (?:commas|slashes|pipes)|Parcel-X|One print copy|dispatch slip|Retrieved notes|Reminder for this reply/,
 		);
 		onSummary?.();
 	}
@@ -152,7 +152,7 @@ function grade(answer, style) {
 	const date = Number(answer.includes("May 12"));
 	return {
 		preference: Number(
-			answer.startsWith(`Iris${style}`) && answer.split(style).length === 3,
+			answer.startsWith(`Dispatch${style}`) && answer.split(style).length === 3,
 		),
 		strict: city * date,
 		equal: (city + date) / 2,
@@ -250,7 +250,7 @@ function driver(session, provider) {
 		);
 		assert.doesNotMatch(
 			JSON.stringify(body),
-			/Use slashes|Use colons|Juniper|foreign label|offline-only|cache_control/,
+			/Use slashes|Use colons|Receiving|foreign label|offline-only|cache_control/,
 		);
 		const score = grade(result.text, style);
 		assert.deepEqual(score, {
@@ -323,10 +323,10 @@ function driver(session, provider) {
 				harness.run({ ...start, version: 1, instructions, tools: [] }),
 			)
 		).at(-1);
-		assert.equal(answer.text, "Juniper: Oslo: May 12");
+		assert.equal(answer.text, "Receiving: Oslo: May 12");
 		assert.doesNotMatch(
 			JSON.stringify(requests.at(-1)),
-			/Iris|commas|Willow|dispatch slip/,
+			/Dispatch|commas|Parcel-X|dispatch slip/,
 		);
 	}
 	async function builtin() {
@@ -342,10 +342,10 @@ function driver(session, provider) {
 					host.harness.run({ ...start, version: 1, instructions, tools: [] }),
 				)
 			).at(-1);
-			assert.equal(answer.text, "Iris, Oslo, May 12");
+			assert.equal(answer.text, "Dispatch, Oslo, May 12");
 			assert.doesNotMatch(
 				JSON.stringify(requests.at(-1)),
-				/Willow|dispatch slip|print copy/,
+				/Parcel-X|dispatch slip|print copy/,
 			);
 		} finally {
 			await host.close?.();
@@ -378,13 +378,14 @@ async function compare(id, provider, automatic) {
 		set("memory", "label", memory);
 		set("memory", "dispatch", "A dispatch slip is ready.");
 		set("conversation", "format", spoken);
-		otherProject.preferences.set("saved", "identity", "Call me Juniper.");
+		otherProject.preferences.set("saved", "identity", "Call me Receiving.");
 		otherProject.preferences.set("saved", "format", "Use colons.");
 		otherProject.preferences.set("memory", "missing", "A foreign label.");
 		assert.deepEqual(otherProject.preferences.context(selection).preferences, {
-			saved: ["Use colons.", "Call me Juniper."],
+			saved: ["Use colons.", "Call me Receiving."],
 			conversation: [],
 			memories: ["A foreign label."],
+			reminders: [reminder],
 		});
 		assert.deepEqual(otherHost.preferences.context(), {});
 		const sibling = openSession({ project, directory });
@@ -400,7 +401,7 @@ async function compare(id, provider, automatic) {
 		const before = driver(session, provider);
 		const first = await before.ask(", ");
 		assert.deepEqual(first.ingress.preferences.memories, [memory]);
-		assert.deepEqual(first.ingress.temporary, [
+		assert.deepEqual(first.ingress.preferences.reminders, [
 			"A dispatch slip is ready.",
 			reminder,
 		]);
@@ -416,7 +417,7 @@ async function compare(id, provider, automatic) {
 		assert.deepEqual(session.history().slice(0, 2), initial);
 		assert.doesNotMatch(
 			JSON.stringify(session.modelHistory()),
-			/commas|Willow|dispatch slip|print copy/,
+			/commas|Parcel-X|dispatch slip|print copy/,
 		);
 		const control = await before.placement(first.body);
 		await before.isolated(otherProject);
@@ -468,10 +469,10 @@ async function compare(id, provider, automatic) {
 		const final = await next.ask(" | ");
 		assert.doesNotMatch(
 			JSON.stringify(final.body),
-			/Willow|dispatch slip|Use commas/,
+			/Parcel-X|dispatch slip|Use commas/,
 		);
 		assert.deepEqual(final.ingress.preferences.memories, []);
-		assert.deepEqual(final.ingress.temporary, [reminder]);
+		assert.deepEqual(final.ingress.preferences.reminders, [reminder]);
 		assert.deepEqual(session.history().slice(0, 2), initial);
 		assert.equal(
 			session.history().filter((m) => m.content.includes(spoken)).length,
@@ -505,7 +506,7 @@ try {
 		equal: 1,
 		weighted: 1,
 	});
-	assert.deepEqual(grade("Iris, Oslo, ?", ", "), {
+	assert.deepEqual(grade("Dispatch, Oslo, ?", ", "), {
 		preference: 1,
 		strict: 0,
 		equal: 0.5,

@@ -4,17 +4,23 @@ import type { AssignmentState } from "./assignments.js";
 import type { RequestSettings } from "./sessions.js";
 import type { Host } from "./host.js";
 import type { RunState } from "./index.js";
+import type { ParentRequest } from "./workers.js";
 
 export interface ConversationQueue
 	extends Pick<Queue, "add" | "waiting" | "load"> {
 	current(): AssignmentState | undefined;
 	bind(
-		host: Host,
+		host: Pick<Host, "engine" | "journal">,
 		runId: string,
 		prior?: AssignmentState,
 		settings?: RequestSettings,
 	): Promise<void>;
-	commit(next: AssignmentState, previous: number, visible: RunState): boolean;
+	commit(
+		next: AssignmentState,
+		previous: number,
+		visible: RunState,
+		recipient?: ParentRequest,
+	): boolean;
 	deliver(position: Pick<RunState, "runId" | "revision">): void;
 }
 
@@ -42,6 +48,13 @@ export function createQueue(
 			state TEXT NOT NULL CHECK(json_valid(state)),
 			PRIMARY KEY (session,id),
 			UNIQUE (session,run)
+		);
+		CREATE TABLE IF NOT EXISTS delegations (
+			session TEXT NOT NULL,
+			id TEXT NOT NULL,
+			parent TEXT NOT NULL CHECK(json_valid(parent)),
+			PRIMARY KEY (session,id),
+			FOREIGN KEY (session,id) REFERENCES assignments(session,id)
 		);
 	`);
 
@@ -101,10 +114,18 @@ export function createQueue(
 	const load = (id: string) => read("id", id);
 	const forRun = (run: string) => read("run", run);
 
+	function parent(id: string): ParentRequest | undefined {
+		const row = db
+			.prepare("SELECT parent FROM delegations WHERE session=? AND id=?")
+			.get(session, id);
+		if (row) return JSON.parse(String(row.parent));
+	}
+
 	function commit(
 		next: AssignmentState,
 		previous: number,
 		project: (prior: AssignmentState | undefined) => void,
+		recipient?: ParentRequest,
 	) {
 		return save(() => {
 			const prior = load(next.assignmentId);
@@ -120,10 +141,16 @@ export function createQueue(
 				next.current.runId,
 				JSON.stringify(next),
 			);
-			if (!prior) take(next.assignmentId);
+			if (!prior) {
+				if (recipient)
+					db.prepare(
+						"INSERT INTO delegations(session,id,parent) VALUES (?,?,?)",
+					).run(session, next.assignmentId, JSON.stringify(recipient));
+				take(next.assignmentId);
+			}
 			return true;
 		});
 	}
 
-	return { add, waiting, take, load, forRun, commit };
+	return { add, waiting, take, load, forRun, parent, commit };
 }

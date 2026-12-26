@@ -6,13 +6,16 @@ export type ContextSelection = {
 	reminders?: readonly (string | { memory: string })[];
 };
 type Source = "conversation" | "saved" | "memory";
-type Context = Pick<ModelContext, "preferences" | "temporary">;
+type Context = Pick<ModelContext, "preferences">;
 export interface Preferences {
 	set(source: Source, key: string, value: string | null): void;
 	context(selection?: ContextSelection): Context;
 }
 
-export function preferenceMessages({ preferences, temporary }: Context) {
+export function preferenceMessages({
+	preferences,
+	temporary,
+}: Pick<ModelContext, "preferences" | "temporary">) {
 	const stable: ModelMessage[] = [];
 	const transient: ModelMessage[] = [];
 	if (preferences) {
@@ -37,12 +40,14 @@ export function preferenceMessages({ preferences, temporary }: Context) {
 				role: "user",
 				content: `Retrieved notes for this reply\n${JSON.stringify(memories)}`,
 			});
+		for (const content of preferences.reminders ?? [])
+			transient.push({
+				role: "user",
+				content: `Reminder for this reply\n${content}`,
+			});
 	}
 	for (const content of temporary ?? [])
-		transient.push({
-			role: "user",
-			content: preferences ? `Reminder for this reply\n${content}` : content,
-		});
+		transient.push({ role: "user", content });
 	return { stable, transient };
 }
 
@@ -124,11 +129,14 @@ export function createPreferences(
 		const temporary = reminders.flatMap((item) =>
 			typeof item === "string" ? item : recall(item.memory),
 		);
+		if (!rows.length && !temporary.length) return {};
 		return {
-			...((rows.length || temporary.length) && {
-				preferences: { saved, conversation, memories: retrieved },
-			}),
-			...(temporary.length && { temporary }),
+			preferences: {
+				saved,
+				conversation,
+				memories: retrieved,
+				...(temporary.length && { reminders: temporary }),
+			},
 		};
 	}
 

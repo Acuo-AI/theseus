@@ -2,6 +2,14 @@ import { randomUUID } from "node:crypto";
 import { protocolVersion } from "./index.ts";
 import { preferenceMessages } from "./preferences.ts";
 import {
+	copyContext,
+	filePresentation,
+	historySource,
+	inheritHistory,
+	provideReads,
+	unavailableFile,
+} from "./file-evidence.ts";
+import {
 	appendResults,
 	begin,
 	checkedCall,
@@ -9,6 +17,7 @@ import {
 	handoff,
 	messages,
 	planSummary,
+	summaryInputs,
 	restore,
 	visibleMessages,
 } from "./engine-history.ts";
@@ -116,7 +125,10 @@ function request(
 		...budget,
 		messages,
 		...(context?.history && {
-			history: visibleMessages(context.history, turn.tools),
+			history: inheritHistory(
+				context.history,
+				visibleMessages(context.history, turn.tools),
+			),
 		}),
 		...(context?.preferences && { preferences: context.preferences }),
 		...(context?.temporary && { temporary: context.temporary }),
@@ -269,13 +281,20 @@ export function createEngine({
 			active.throwIfAborted();
 			const { history, pending } = restore(turn, session.checkpoint);
 			appendResults(history, pending, turn.results);
+			const files = filePresentation(session);
+			if (files && (files.active.size || files.expiry.size))
+				for (const id of summaryInputs(history, files.expiry))
+					if (files.active.has(id)) files.inputs.add(id);
 			const original = turn;
 			let supplied: Context | undefined;
+			let valid = !session.checkHistory;
 			async function refresh() {
 				if (!context) return;
-				supplied = structuredClone(
+				supplied = copyContext(
 					await context(structuredClone(original), active),
 				);
+				if (session?.checkHistory)
+					valid = await session.checkHistory(supplied.history);
 				active.throwIfAborted();
 				turn = {
 					...original,
@@ -283,13 +302,22 @@ export function createEngine({
 				};
 			}
 			if (context) await refresh();
-			for (let pass = 0; pass < 2; pass++) {
+			else if (session.checkHistory) valid = await session.checkHistory();
+			for (let pass = 0; valid && pass < 2; pass++) {
 				const plan = planSummary(
 					history,
 					turn,
 					contextTokens,
 					outputTokens,
-					supplied,
+					session.additionalInput?.length
+						? {
+								...supplied,
+								temporary: [
+									...(supplied?.temporary ?? []),
+									...session.additionalInput,
+								],
+							}
+						: supplied,
 				);
 				if (!plan) break;
 				plan.messages.push({ role: "user", content: instruction });
@@ -313,6 +341,10 @@ export function createEngine({
 				}
 				if (context) await refresh();
 				if (before !== turn.instructions || !plan.replace(summary)) break;
+			}
+			if (!valid) {
+				yield { kind: "candidate", text: unavailableFile };
+				return;
 			}
 			begin(history, turn, outputTokens);
 			const reply = yield* conversation(
@@ -348,6 +380,10 @@ export function createEngine({
 			stop.abort();
 		}
 	};
+	if (context)
+		provideReads(engine, async (turn, signal) =>
+			historySource((await context(structuredClone(turn), signal)).history),
+		);
 	engine.validate = (saved: RunState) => {
 		restore(saved, saved.checkpoint, saved.pending);
 	};

@@ -837,7 +837,19 @@ test("a preference changed during a summary is refreshed before dispatch", async
 			},
 		},
 	);
-	await collect(driver.model(turn, signal));
+	const temporary = 'Confirmed checklist step "date"';
+	await collect(
+		driver.model(turn, signal, {
+			...budget,
+			purpose: "conversation",
+			toolChoice: "auto",
+			messages: [{ role: "user", content: turn.input }],
+			temporary: [temporary],
+		}),
+	);
+	const messages = fixture.requests[0].body.messages;
+	assert.ok(Array.isArray(messages));
+	assert.deepEqual(messages.at(-1), { role: "user", content: temporary });
 	const body = JSON.stringify(fixture.requests[0].body);
 	assert.match(body, /Use rows/);
 	assert.doesNotMatch(body, /Use columns|Former dispatch note/);

@@ -31,29 +31,29 @@ const signal = new AbortController().signal;
 
 test("refreshing preferences preserves other facts and invalidates a pending summary", async (t) => {
 	const { session, answer, reopen } = fixture(t);
-	const instruction = "Please call me Robin.";
-	const input = `${instruction} Read the Robin order. ${instruction}`;
-	await answer(input, "The Robin order ships in May.");
+	const instruction = "Use the heading Orders.";
+	const input = `${instruction} Read the Orders record. ${instruction}`;
+	await answer(input, "The Orders record ships in May.");
 	const { set, context } = session.preferences;
-	set("saved", "name", "Please call me Pat.");
-	set("conversation", "name", instruction);
-	set("memory", "name", "An old name.");
+	set("saved", "heading", "Use the heading Sales.");
+	set("conversation", "heading", instruction);
+	set("memory", "heading", "An old heading.");
 	set("memory", "month", "Ma");
 	set("memory", "place", "Delivery in June.");
 	const stale = session.stageContext();
-	set("conversation", "name", "Please call me Lee.");
+	set("conversation", "heading", "Use the heading Freight.");
 	assert.equal(
 		stale.commit([{ role: "assistant", content: instruction }]),
 		false,
 	);
-	const reminder = { reminders: [{ memory: "name" }, { memory: "place" }] };
+	const reminder = { reminders: [{ memory: "heading" }, { memory: "place" }] };
 	assert.deepEqual(context(reminder), {
 		preferences: {
 			saved: [],
-			conversation: ["Please call me Lee."],
+			conversation: ["Use the heading Freight."],
 			memories: [],
+			reminders: ["Delivery in June."],
 		},
-		temporary: ["Delivery in June."],
 	});
 	set("memory", "place", null);
 	set("memory", "month", null);
@@ -61,22 +61,22 @@ test("refreshing preferences preserves other facts and invalidates a pending sum
 	assert.deepEqual(next.preferences.context(reminder), {
 		preferences: {
 			saved: [],
-			conversation: ["Please call me Lee."],
+			conversation: ["Use the heading Freight."],
 			memories: [],
 		},
 	});
 	assert.deepEqual(
 		next.modelHistory().map((m) => m.content.trim()),
-		["Read the Robin order.", "The Robin order ships in May."],
+		["Read the Orders record.", "The Orders record ships in May."],
 	);
 	assert.equal(next.history()[0].content, input);
-	next.preferences.set("conversation", "name", null);
+	next.preferences.set("conversation", "heading", null);
 	assert.deepEqual(next.preferences.context(reminder).preferences?.saved, [
-		"Please call me Pat.",
+		"Use the heading Sales.",
 	]);
-	next.preferences.set("saved", "name", "Please call me Devon.");
+	next.preferences.set("saved", "heading", "Use the heading Returns.");
 	assert.deepEqual(next.preferences.context(reminder).preferences?.saved, [
-		"Please call me Devon.",
+		"Use the heading Returns.",
 	]);
 });
 

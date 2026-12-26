@@ -36,6 +36,7 @@ import {
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import { appendAttachments, type Attachment } from "./attachments.ts";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
+import { fileEvidenceModel, retainHistory } from "./file-evidence.ts";
 import { mcpReceipts, mcpTools, type McpPolicy } from "./mcp-tools.ts";
 import { McpError } from "./mcp-settings.ts";
 import { fileReview } from "./file-claims.ts";
@@ -169,6 +170,7 @@ function standaloneTools(
 	}) ?? [
 		...fileTools({
 			...projectFiles(options.project, session),
+			settings,
 			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
 		}),
 		command(),
@@ -332,6 +334,7 @@ export async function clientHost(
 					history:
 						context.history && visibleMessages(context.history, permitted),
 				};
+				retainHistory(context?.history, visible?.history);
 				if (visible) session.recordModel(turn.runId, visible);
 				return driver.model({ ...turn, tools, results }, signal, visible);
 			};
@@ -353,7 +356,9 @@ export async function clientHost(
 		return withVisibility({
 			...createModelHost(
 				{ ...access, engine: options.tools ? engine : webEngine(engine) },
-				options.tools ? model : webModel(model),
+				options.tools
+					? model
+					: webModel(fileEvidenceModel(model, access.verifyResult)),
 			),
 			inventory: access.inventory,
 		});

@@ -9,7 +9,9 @@ import {
 	inside,
 	type FileTarget,
 } from "./file-paths.ts";
-import type { ToolResult } from "./index.js";
+import { selectedFile } from "./file-evidence.ts";
+import type { Adapters, ToolResult } from "./index.js";
+import { ordered } from "./tool-settings.ts";
 import type { ToolRequest } from "./tools.js";
 
 type FileResult = {
@@ -22,6 +24,16 @@ export function fileRecords(
 	root: string,
 	directory: string,
 	previousRuns?: (runId: string) => string[],
+	reader?: {
+		scope(
+			request: ToolRequest,
+		): { worker?: string; access: string } | undefined;
+		current(
+			result: ToolResult,
+			retired?: boolean,
+			matches?: (file: FileTarget) => boolean,
+		): boolean;
+	},
 ) {
 	const file = join(directory, "files.sqlite");
 
@@ -80,15 +92,25 @@ export function fileRecords(
 		}
 	}
 
-	function key({ runId, call }: ToolRequest) {
+	function key(request: ToolRequest) {
+		const { runId, call } = request;
+		const scope = reader?.scope(request);
 		return [
-			digest(JSON.stringify([root, runId, call.id])),
+			digest(
+				JSON.stringify([
+					root,
+					runId,
+					call.id,
+					...(scope?.worker ? [scope.worker] : []),
+				]),
+			),
 			digest(
 				JSON.stringify([
 					call.name,
 					Object.keys(call.arguments)
 						.sort()
-						.map((key) => [key, call.arguments[key]]),
+						.map((key) => [key, ordered(call.arguments[key])]),
+					...(scope ? [scope.access] : []),
 				]),
 			),
 		] as const;
@@ -254,16 +276,80 @@ export function fileRecords(
 	function read(request: ToolRequest): ToolResult | undefined {
 		const saved = use((db) =>
 			db
-				.prepare("SELECT outcome FROM operations WHERE id=? AND request=?")
+				.prepare(
+					"SELECT outcome,target FROM operations WHERE id=? AND request=?",
+				)
 				.get(...key(request)),
 		);
-		if (typeof saved?.outcome === "string")
-			return {
+		if (typeof saved?.outcome === "string") {
+			const result: ToolResult = {
 				runId: request.runId,
 				call: request.call,
 				outcome: JSON.parse(saved.outcome),
 			};
+			if (
+				!reader ||
+				reader.current(
+					result,
+					false,
+					(file) => saved.target === resource(request.runId, file.target),
+				)
+			)
+				return result;
+		}
 	}
+
+	const verifyResult: Adapters["verifyResult"] = (result, history) => {
+		if (isDeepStrictEqual(read(result), result)) return true;
+		if (
+			!history ||
+			(!history.followingEdits.length && !history.followingReads?.length) ||
+			result.call.name !== "read_file" ||
+			result.outcome.kind !== "value" ||
+			!reader?.current(result, true)
+		)
+			return false;
+		const original = key(result);
+		return use((db) => {
+			const replaced = db.prepare(`
+				SELECT prior.outcome FROM operations AS prior
+				JOIN operations AS edit ON edit.target=prior.target AND edit.rowid>prior.rowid
+				WHERE prior.id=? AND prior.request=? AND edit.id=? AND edit.request=?
+				AND json_extract(edit.outcome,'$.kind')='effect'
+				AND (json_extract(prior.outcome,'$.value.source') IS NULL
+					OR json_extract(edit.outcome,'$.receipt.path')=json_extract(prior.outcome,'$.value.source.path'))
+			`);
+			const reread = db.prepare(`
+				SELECT prior.outcome FROM operations AS prior
+				JOIN operations AS fresh ON fresh.target=prior.target AND fresh.rowid>prior.rowid
+				WHERE prior.id=? AND prior.request=? AND fresh.id=? AND fresh.request=?
+				AND json_extract(fresh.outcome,'$.kind')='value'
+				AND json_extract(fresh.outcome,'$.value.version')!=json_extract(prior.outcome,'$.value.version')
+			`);
+			const matches = (query: typeof replaced, call: ToolRequest["call"]) => {
+				const proof = query.get(
+					...original,
+					...key({ runId: result.runId, call }),
+				);
+				return (
+					typeof proof?.outcome === "string" &&
+					isDeepStrictEqual(JSON.parse(proof.outcome), result.outcome)
+				);
+			};
+			return (
+				history.followingEdits.some(
+					(call) => call.name === "edit_file" && matches(replaced, call),
+				) ||
+				(!selectedFile(result.call) &&
+					history.followingReads?.some(
+						(call) =>
+							call.name === "read_file" &&
+							!selectedFile(call) &&
+							matches(reread, call),
+					) === true)
+			);
+		});
+	};
 
 	async function perform(
 		request: ToolRequest,
@@ -337,7 +423,6 @@ export function fileRecords(
 		passage,
 		propose,
 		perform,
-		verifyResult: (result: ToolResult) =>
-			isDeepStrictEqual(read(result), result),
+		verifyResult,
 	};
 }
