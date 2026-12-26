@@ -529,8 +529,7 @@ export function createAssignment(options: AssignmentOptions) {
 				) {
 					if (actionRecord(item)) {
 						const receipt = { ...item };
-						if (Object.keys(item.call.arguments).length)
-							protectedActions.add(receipt);
+						protectedActions.add(receipt);
 						keep.set(item, receipt);
 					}
 					continue;

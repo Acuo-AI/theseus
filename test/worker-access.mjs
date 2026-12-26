@@ -5,15 +5,26 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createEngine } from "@acuo/theseus/engine";
 import { openSession } from "@acuo/theseus/sessions";
+import { adapter } from "./session-host.mjs";
 
 const collect = { id: "collect", name: "collect", arguments: {} };
-const append = { id: "append", name: "append", arguments: { name: "Iris" } };
+const receiptStages = ["stored", "answered", "late", "review"];
 const tool = (name) => ({
 	name,
 	description: name,
 	schema: { type: "object" },
 });
-const last = async (events) => (await Array.fromAsync(events)).at(-1);
+async function last(events) {
+	let latest;
+	let answers = 0;
+	let resumes = 0;
+	for await (const event of events) {
+		if (event.kind === "candidate") assert.equal(++answers, 1);
+		if (event.kind === "resumed") assert.ok(++resumes <= 2);
+		latest = event;
+	}
+	return latest;
+}
 const start = (worker, runId, tools = worker.dispatcher.discover()) =>
 	last(
 		worker.run({
@@ -26,9 +37,29 @@ const start = (worker, runId, tools = worker.dispatcher.discover()) =>
 		}),
 	);
 
-async function exercise(directory, stage, correct, history) {
+async function exercise(
+	directory,
+	stage,
+	correct,
+	history,
+	{ args, repeat = true, external = false } = {},
+) {
 	let parent = openSession({ directory });
 	const child = openSession({ directory });
+	const append = {
+		id: "append",
+		name: "append",
+		arguments: args ?? { name: "Iris" },
+	};
+	const batch = (id, offset) =>
+		adapter(join(directory, `${id}-${offset}.json`));
+	const journal = external
+		? {
+				load: (id, offset) => batch(id, offset).load(id, offset),
+				commit: (item, revision) =>
+					batch(item.runId, item.offset).commit(item, revision),
+			}
+		: undefined;
 	const access = new AbortController();
 	const paused = Promise.withResolvers();
 	const proceed = Promise.withResolvers();
@@ -37,6 +68,8 @@ async function exercise(directory, stage, correct, history) {
 	const approvals = [];
 	let shared;
 	let recovering = false;
+	let recoveryTurns = 0;
+	let available = stage !== "late";
 	const source = child.worker({
 		assignmentId: "route",
 		parent: { sessionId: parent.id, runId: "read", call: collect },
@@ -101,14 +134,14 @@ async function exercise(directory, stage, correct, history) {
 					outcome: { kind: "effect", receipt: { line: 1 } },
 				};
 				writes.push(result);
-				return result;
+				if (available) return result;
 			},
 		},
 	];
 	function open(assignmentId) {
 		function verifyResult(result) {
 			if (result.call.name === "append")
-				return isDeepStrictEqual(result, writes[0]);
+				return available && isDeepStrictEqual(result, writes[0]);
 			return (
 				!access.signal.aborted &&
 				isDeepStrictEqual(result, shared) &&
@@ -133,18 +166,23 @@ async function exercise(directory, stage, correct, history) {
 					})
 				: undefined,
 			recovery: {
+				journal,
 				handlers: () => handlers,
 				read: (request) =>
-					request.call.name === "append" ? writes[0] : undefined,
+					available && request.call.name === "append" ? writes[0] : undefined,
 			},
 			async *model(turn, _, context) {
 				if (recovering) {
+					assert.equal(++recoveryTurns, 1);
 					assert.doesNotMatch(JSON.stringify([turn, context]), /Iris/);
 					if (writes.length) {
-						const [receipt] = [...turn.evidence, ...turn.results];
-						assert.deepEqual(receipt.call.arguments, {});
-						assert.deepEqual(receipt.outcome, writes[0].outcome);
-						yield { kind: "calls", calls: [append] };
+						assert.deepEqual(
+							[...turn.evidence, ...turn.results],
+							[{ ...writes[0], call: { ...append, arguments: {} } }],
+						);
+						yield repeat
+							? { kind: "calls", calls: [append] }
+							: { kind: "candidate", text: "Line verified." };
 					} else if (stage === "before")
 						yield { kind: "calls", calls: [collect] };
 					else yield { kind: "candidate", text: "Please check the name." };
@@ -161,7 +199,10 @@ async function exercise(directory, stage, correct, history) {
 						? turn.history.at(-1).content
 						: turn.results[0].outcome.value;
 					assert.equal(name, "Iris");
-					yield { kind: "calls", calls: [{ ...append, arguments: { name } }] };
+					yield {
+						kind: "calls",
+						calls: [{ ...append, arguments: args ?? { name } }],
+					};
 				}
 			},
 		});
@@ -209,8 +250,9 @@ async function exercise(directory, stage, correct, history) {
 			proceed.resolve();
 		}
 		const report = await pending;
-		if (stage === "stored" || stage === "answered") {
-			assert.equal(report.status, "complete");
+		const written = receiptStages.includes(stage);
+		if (written) {
+			assert.equal(report.status, stage === "late" ? "missing" : "complete");
 			if (stage === "answered")
 				event = await last(
 					worker.run({ ...event, kind: "results", results: report.results }),
@@ -243,28 +285,70 @@ async function exercise(directory, stage, correct, history) {
 			assert.equal(response.text, "Please check the name.");
 			assert.equal(await worker.isCurrent(event), false);
 		} else {
-			const renewed = await last(
-				stage === "answered"
-					? worker.run({ ...event, kind: "resume" })
-					: worker.resume(),
-			);
+			let renewed;
+			if (stage === "review")
+				renewed = await last(
+					worker.run({
+						...event,
+						kind: "correct",
+						nextRunId: "review",
+						input: "Verify the line.",
+					}),
+				);
+			else if (stage === "answered")
+				renewed = await last(worker.run({ ...event, kind: "resume" }));
+			else renewed = await last(worker.resume());
+			if (stage === "late") {
+				assert.equal(renewed.kind, "unresolved");
+				assert.equal(recoveryTurns, 0);
+				assert.deepEqual(renewed.request, { runId: event.runId, call: append });
+				available = true;
+				worker = reopen();
+				renewed = await last(worker.run({ ...renewed, kind: "retryReceipt" }));
+			}
 			if (stage === "before") {
 				assert.equal(renewed.kind, "calls");
 				assert.doesNotMatch(JSON.stringify(renewed.calls), /Iris/);
 				const stop = await last(worker.run({ ...renewed, kind: "cancel" }));
 				assert.equal(stop.kind, "cancelled");
-			} else if (writes.length) {
-				assert.match(renewed.text, /already confirmed/);
+			} else if (written) {
+				assert.equal(renewed.kind, "candidate");
+				if (repeat) assert.match(renewed.text, /already confirmed/);
+				else assert.equal(renewed.text, "Line verified.");
 				assert.equal(await worker.isCurrent(renewed), true);
+				worker = reopen();
+				const saved = await last(worker.resume());
+				assert.equal(saved.kind, "saved");
+				assert.equal(saved.text, renewed.text);
+				assert.ok(await worker.isCurrent(saved));
+				assert.deepEqual(await worker.retryDelivery(saved.runId), saved);
+				available = false;
+				assert.equal(await worker.isCurrent(saved), false);
+				assert.equal(await worker.retryDelivery(saved.runId), undefined);
+				available = true;
+				assert.deepEqual(await worker.retryDelivery(saved.runId), saved);
+				const original = await (journal ?? parent.journal).load(
+					event.runId,
+					history ? 0 : 1,
+				);
+				assert.deepEqual(original.entries[0].result, writes[0]);
+				assert.deepEqual(approvals, ["append"]);
+				assert.deepEqual(checks, [true]);
+				assert.equal(recoveryTurns, 1);
 			} else assert.equal(renewed.text, "Please check the name.");
 		}
-		assert.equal(
-			writes.length,
-			stage === "stored" || stage === "answered" ? 1 : 0,
-		);
+		assert.equal(writes.length, written ? 1 : 0);
 	} finally {
 		parent.close();
 		child.close();
+	}
+}
+
+const receipts = [];
+for (const args of [{}, { tag: "fixed" }, undefined]) {
+	for (const repeat of [false, true]) {
+		for (const external of [false, true])
+			receipts.push({ args, repeat, external });
 	}
 }
 
@@ -273,17 +357,19 @@ for (const stage of [
 	"approval",
 	"correction",
 	"execute",
-	"stored",
-	"answered",
+	...receiptStages,
 	"history",
 ]) {
 	for (const correct of [false, true]) {
 		for (const history of stage === "history" ? [true] : [false, true]) {
-			const directory = mkdtempSync(join(tmpdir(), "worker grants "));
-			try {
-				await exercise(directory, stage, correct, history);
-			} finally {
-				rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+			const variants = receiptStages.includes(stage) ? receipts : [undefined];
+			for (const options of variants) {
+				const directory = mkdtempSync(join(tmpdir(), "worker grants "));
+				try {
+					await exercise(directory, stage, correct, history, options);
+				} finally {
+					rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+				}
 			}
 		}
 	}
