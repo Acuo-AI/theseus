@@ -48,6 +48,7 @@ type Options = {
 	binding?: AssignmentBinding;
 	signal: AbortSignal;
 	pendingMaintenance?: Promise<unknown>[];
+	answered?(): void;
 	progress(text: string): void;
 	current(prompt: string): void;
 };
@@ -60,6 +61,7 @@ export function steer({
 	binding,
 	signal,
 	pendingMaintenance,
+	answered,
 	progress,
 	current,
 }: Options) {
@@ -161,11 +163,6 @@ export function steer({
 				session,
 				active.prior,
 			);
-			active.work?.finish(
-				response.outcome === "answered" && result.kind === "candidate"
-					? { ...result, text: response.answer }
-					: undefined,
-			);
 			done.resolve({ ...response, completed: result });
 		};
 		active.work = maintenance(
@@ -204,13 +201,13 @@ export function steer({
 			)
 				return;
 			queue.deliver(saved);
+			finished = true;
 			return { ...saved, kind: "candidate" as const };
 		}
 		if (request.kind === "resume" && prior?.current.status === "answered") {
 			const saved = await publish();
 			if (active !== worker) return;
 			if (saved) {
-				inspection?.event(saved);
 				view.event(saved);
 				complete(saved);
 				return;
@@ -266,7 +263,7 @@ export function steer({
 			},
 			onEvent(event) {
 				if (active !== worker) return;
-				inspection?.event(event);
+				if (event.kind !== "candidate") inspection?.event(event);
 				if (event.kind === "started" && request.kind === "start") {
 					active.work?.start({ ...request, input: active.prompt }, started);
 					started = true;
@@ -371,11 +368,18 @@ export function steer({
 		return true;
 	}
 
-	function start(input?: string, queued?: QueuedRequest, prompt?: string) {
+	const settle = () => Promise.allSettled(pending);
+
+	async function start(
+		input?: string,
+		queued?: QueuedRequest,
+		prompt?: string,
+	) {
 		const prior = input === undefined ? queue.current() : undefined;
+		let delivered: Extract<Event, { kind: "candidate" }> | undefined;
 		started = !!prior;
 		assignmentId = prior?.assignmentId ?? queued?.id ?? randomUUID();
-		const startWork = (record?: Inspection) => {
+		const startWork = async (record?: Inspection) => {
 			inspection = record;
 			assignment = factory({
 				assignmentId,
@@ -406,16 +410,50 @@ export function steer({
 					input,
 				);
 			} else throw new Error("Choose a conversation with unfinished work.");
-			return done.promise;
+			const response = await done.promise.finally(() => binding && settle());
+			if (binding) {
+				try {
+					await binding.close();
+				} catch (error) {
+					if (
+						response.outcome !== "denied" &&
+						response.outcome !== "unresolved"
+					)
+						throw error;
+				}
+			}
+			if (
+				response.outcome === "answered" &&
+				response.completed.kind === "candidate"
+			) {
+				const candidate = { ...response.completed, text: response.answer };
+				if (binding) {
+					const current = queue.current()?.current;
+					if (
+						current?.runId !== candidate.runId ||
+						current.revision !== candidate.revision ||
+						current.status !== "answered"
+					)
+						throw new Error("Restore the saved request before delivery.");
+				}
+				inspection?.event(candidate);
+				answered?.();
+				delivered = candidate;
+			}
+			return response;
 		};
-		if (!binding?.inspection) return startWork();
-		return recordAssignment(
-			binding.inspection,
-			assignmentId,
-			!!prior,
-			signal,
-			startWork,
-		);
+		try {
+			if (!binding?.inspection) return await startWork();
+			return await recordAssignment(
+				binding.inspection,
+				assignmentId,
+				!!prior,
+				signal,
+				startWork,
+			);
+		} finally {
+			worker?.work?.finish(delivered);
+		}
 	}
 
 	return {
@@ -426,6 +464,6 @@ export function steer({
 		approval: (request: ToolRequest) => worker.view.approval(request),
 		tool: (name: string) =>
 			worker.evidence.tools?.find((item) => item.name === name),
-		settle: () => Promise.allSettled(pending),
+		settle,
 	};
 }

@@ -675,3 +675,200 @@ test("a delayed provider receipt updates the closed request once and keeps the n
 	assert.equal(records[0].requests.length, 1);
 	assert.match(describeUsage(records), /6 tokens\nCost 0\.07/);
 });
+
+for (const failed of ["close", "delivery", undefined]) {
+	test(`a checked answer waits for cleanup and delivery${failed ? ` with failed ${failed}` : ""}`, async (t) => {
+		const scope = { ...directory(t), session: "delivery" };
+		let now = 0;
+		t.mock.method(performance, "now", () => now);
+		const events: string[] = [];
+		const target = host(async function* () {
+			now = 20;
+			yield answer;
+		});
+		target.close = async () => {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(lastRequest(scope)?.stableAnswer, undefined);
+			assert.equal(events.length, 0);
+			now = 65;
+			events.push("close");
+			if (failed === "close") throw new Error(failed);
+		};
+		target.maintenance = [
+			{
+				owner: "reply",
+				purpose: "summary",
+				after: "answer",
+				authorize: (_, signal) => signal,
+				run() {
+					events.push("summary");
+				},
+			},
+		];
+		const reply = recordRun(scope, target, start, {
+			async onAnswer(candidate) {
+				assert.equal(candidate.text, answer.text);
+				assert.equal(lastRequest(scope)?.stableAnswer, undefined);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				assert.deepEqual(events, ["close"]);
+				now = 82;
+				events.push("delivery");
+				if (failed === "delivery") throw new Error(failed);
+			},
+		});
+		if (failed) await assert.rejects(reply, new RegExp(failed));
+		else assert.equal((await reply).kind, "candidate");
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const saved = lastRequest(scope);
+		assert.equal(saved?.outcome, failed ? "failed" : "answered");
+		assert.equal(saved?.firstAnswer, failed ? undefined : 65);
+		assert.equal(saved?.stableAnswer, failed ? undefined : 82);
+		assert.deepEqual(
+			events,
+			failed === "close"
+				? ["close"]
+				: failed
+					? ["close", "delivery"]
+					: ["close", "delivery", "summary"],
+		);
+	});
+}
+
+for (const required of [2, 3]) {
+	test(`two accepted batches and ${required} requirements survive separate pauses and late receipts`, async (t) => {
+		const scope = { ...directory(t), session: "holds" };
+		let saved: RunState | undefined;
+		const store = {
+			load: () => saved,
+			commit(next: RunState) {
+				saved = next;
+				return true;
+			},
+		};
+		const ledger: string[] = [];
+		const receipts = [0.28, 0.02].map((cost) => ({
+			cost,
+			send: Promise.withResolvers<void>(),
+			received: Promise.withResolvers<void>(),
+		}));
+		let permitted = 0;
+		const allowed = () => permitted > ledger.length;
+		const tool = {
+			tool: {
+				name: call.name,
+				description: "Hold a place.",
+				schema: { type: "object" },
+			},
+			authorize: (_: unknown, signal: AbortSignal) =>
+				allowed() ? signal : undefined,
+			execute(request: Pick<ToolResult, "runId" | "call">): ToolResult {
+				ledger.push(request.call.id);
+				return {
+					...request,
+					outcome: { kind: "effect", receipt: { line: ledger.length } },
+				};
+			},
+		};
+		const summaries: string[] = [];
+		function open(): Host {
+			return {
+				harness: createHarness({
+					store,
+					verifyResult: ({ call, outcome }) =>
+						outcome.kind === "effect" &&
+						ledger[Number(outcome.receipt.line) - 1] === call.id,
+					async *model({ results }) {
+						const index = results.length;
+						const receipt = receipts[index];
+						if (index === 1 && required === 2) {
+							receipts[0].send.resolve();
+							await receipts[0].received.promise;
+							assert.deepEqual(lastRequest(scope)?.requests[0].usage, {
+								totalTokens: 3,
+								cost: 0.28,
+							});
+						}
+						if (!receipt) {
+							reportUsage({ totalTokens: 6, cost: 0.05 });
+							yield { kind: "candidate", text: "Saved." };
+							return;
+						}
+						reportUsage({ totalTokens: 3 + index });
+						receipt.send.promise.then(() => {
+							reportUsage({ cost: receipt.cost });
+							reportUsage({ cost: receipt.cost });
+							receipt.received.resolve();
+						});
+						yield { kind: "calls", calls: [{ ...call, id: String(index) }] };
+					},
+				}),
+				dispatcher: createDispatcher({ store, handlers: () => [tool] }),
+				expectedEffects(input) {
+					assert.equal(input, privateWord);
+					return Array.from({ length: required }, () => call);
+				},
+				maintenance: [
+					{
+						after: "answer",
+						owner: "reply",
+						purpose: "summary",
+						authorize: (_, signal) => signal,
+						run(event) {
+							if (event.kind === "candidate") summaries.push(event.text);
+						},
+					},
+				],
+			};
+		}
+		let command: HostRequest = start;
+		for (const [index] of receipts.entries()) {
+			const pending = await recordRun(scope, open(), command);
+			assert.equal(pending.kind, "pending");
+			assert.equal(pending.report.status, "needs_approval");
+			assert.equal(lastRequest(scope)?.outcome, "needs_approval");
+			assert.deepEqual(summaries, []);
+			const held = await runHost(open(), {
+				kind: "suspend",
+				runId: start.runId,
+				revision: pending.event.revision,
+			});
+			assert.equal(held.kind, "suspended");
+			permitted++;
+			command = { kind: "resume", runId: start.runId, revision: held.revision };
+			assert.equal(ledger.length, index);
+		}
+		assert.equal((await recordRun(scope, open(), command)).kind, "candidate");
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.deepEqual(ledger, ["0", "1"]);
+		assert.deepEqual(summaries, required === 2 ? ["Saved."] : []);
+		const before = lastRequest(scope);
+		assert.equal(before?.resumes, 2);
+		assert.equal(before?.outcome, required === 2 ? "answered" : "unresolved");
+		assert.equal(before?.stableAnswer !== undefined, required === 2);
+		await recordRun(
+			scope,
+			host(async function* () {
+				yield { ...answer, runId: "other" };
+			}),
+			{ ...start, runId: "other" },
+		);
+		const latest = lastRequest(scope);
+		for (const receipt of [...receipts].reverse()) {
+			receipt.send.resolve();
+			await receipt.received.promise;
+			assert.deepEqual(lastRequest(scope), latest);
+		}
+		const [after, other] = measurements(scope);
+		assert.deepEqual(other, latest);
+		assert.deepEqual(
+			after.requests.map(({ usage }) => usage),
+			[
+				{ totalTokens: 3, cost: 0.28 },
+				{ totalTokens: 4, cost: 0.02 },
+				{ totalTokens: 6, cost: 0.05 },
+			],
+		);
+		assert.deepEqual({ ...after, requests: before?.requests }, before);
+		assert.match(describeUsage([after]), /13 tokens\nCost 0\.35/);
+	});
+}

@@ -101,11 +101,11 @@ export function foreground({
 				queued: queued?.id,
 				approve: permission,
 				onDispatch: view.dispatch,
+				onAnswer: answered,
 				onCompaction,
 				onEvent(event) {
 					loaded = true;
 					view.event(event);
-					if (event.kind === "candidate" && !signal.aborted) answered();
 					if (event.kind === "progress" && !signal.aborted)
 						progress(publicText(event.text));
 				},
@@ -119,23 +119,20 @@ export function foreground({
 						queue: session.requests,
 						signal,
 						pendingMaintenance,
+						answered,
 						current,
 						progress,
 					});
 					active = job;
-					try {
-						const result = job.start(input, queued, session.lastTurn()?.input);
-						if (
-							corrections.length &&
-							job.correct(corrections.join("\n"), attached, additions)
-						)
-							corrections.length = 0;
-						const response = await result;
-						summary = response;
-						return response.completed;
-					} finally {
-						await job.settle();
-					}
+					const result = job.start(input, queued, session.lastTurn()?.input);
+					if (
+						corrections.length &&
+						job.correct(corrections.join("\n"), attached, additions)
+					)
+						corrections.length = 0;
+					const response = await result;
+					summary = response;
+					return response.completed;
 				},
 			});
 		} finally {

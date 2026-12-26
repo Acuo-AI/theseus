@@ -46,7 +46,7 @@ export function fileMeasurement({ call, outcome }: ToolResult) {
 	};
 }
 
-const usage = z.object({
+export const usage = z.object({
 	inputTokens: tokens,
 	outputTokens: tokens,
 	totalTokens: tokens,
@@ -58,6 +58,7 @@ const usage = z.object({
 });
 
 const request = z.object({
+	id: z.uuid().optional(),
 	purpose: z.enum(["conversation", "summary", "correction", "revision"]),
 	result: z.enum(["interrupted", "failed", "answer", "calls"]),
 	modelCalled: z.boolean().optional(),

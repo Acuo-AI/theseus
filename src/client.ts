@@ -527,6 +527,7 @@ export function inspectInput(options: ClientOptions, input: string) {
 export type AssignmentBinding = {
 	inspection: InspectionOwner;
 	host: Host;
+	close(): Promise<void>;
 	factory: NonNullable<Host["assignment"]>;
 	settings: RequestSettings;
 	evidence: Evidence;
@@ -550,6 +551,7 @@ export async function perform({
 	approve,
 	signal,
 	onEvent,
+	onAnswer,
 	onMaintenance,
 	pendingMaintenance,
 	onDispatch,
@@ -562,6 +564,9 @@ export async function perform({
 		options: ClientOptions;
 		session: Conversation;
 		pendingMaintenance?: Promise<unknown>[];
+		onAnswer?(
+			event: Extract<HostResult, { kind: "candidate" }>,
+		): void | Promise<void>;
 		onUsage?: (usage: Usage) => void;
 		onCompaction?: (message: string) => void;
 		input?: string;
@@ -721,6 +726,10 @@ export async function perform({
 			return await runAssignment({
 				inspection: report,
 				host,
+				async close() {
+					delegated = true;
+					await host.close?.();
+				},
 				factory: host.assignment,
 				tools,
 				checked,
@@ -773,6 +782,7 @@ export async function perform({
 		const result = await recordRun(report, observed, request, {
 			evidence,
 			signal,
+			onAnswer,
 			onMaintenance,
 			pendingMaintenance,
 			onDispatch,

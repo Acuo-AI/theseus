@@ -667,6 +667,8 @@ host.maintenance = [{
 
 Supply your own access check, summary and save functions. Return a live `AbortSignal` from `authorize` to allow the operation. Return `false` or `undefined` to skip it. Revoke the grant when access changes. Each operation gets a copy of the request with `after: "start"` or the delivered candidate with `after: "answer"`. Its return value can’t replace the answer or send progress. Use `purpose: "title"`, `"summary"` or `"maintenance"` to identify its charges.
 
+Work scheduled after an answer waits for the host to close successfully and for the client to deliver the answer. On resume, Theseus checks the original input and counts verified effects from every accepted batch. If two changes were required, one receipt still leaves the request unconfirmed. If you wrap the harness, return its `store` with the host so the driver can check the earlier results.
+
 Stop cancels work owned by the reply. In the terminal, Ctrl+C at an empty prompt also stops work still running for the last reply. A correction cancels the old reply's work before the replacement starts. For work requested separately, use `owner: "independent"` and supply its own `signal`. A correction won’t start that work twice. A separately queued request keeps its own place in the conversation.
 
 Optional work can outlive `close()` and the conversation. Give it its own resources. The script writes the result as soon as it’s ready. Open connections or timers can keep the process alive afterward. If work needs to survive the process itself, keep it with a durable host. Theseus keeps the saved answer and [recorded usage](docs/inspection.md) when you reopen the conversation. It won’t replay unfinished maintenance on its own.

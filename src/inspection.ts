@@ -77,7 +77,7 @@ export function measuredConnection(model: Model): Model {
 
 type Options = {
 	now?: () => number;
-	save?: (facts: Measurement) => void;
+	save?: (facts: Measurement, changed?: Request) => void;
 	saveMaintenance?: (task: MaintenanceRecord) => void;
 	prior?: Measurement;
 	preparation?: Measurement;
@@ -132,9 +132,9 @@ export class Inspection {
 		return context().run({ run: this }, run);
 	}
 
-	private checkpoint() {
+	private checkpoint(changed?: Request) {
 		this.data.elapsed = (this.end ?? this.now()) - this.start;
-		this.save?.(this.data);
+		this.save?.(this.data, changed);
 	}
 
 	corrected() {
@@ -235,7 +235,7 @@ export class Inspection {
 			run: this,
 			request,
 			source,
-			changed: () => this.checkpoint(),
+			changed: () => this.checkpoint(request),
 			pause() {
 				if (waiting === undefined) return;
 				stop();
@@ -307,7 +307,7 @@ export class Inspection {
 					run: this,
 					request: correction,
 					source: "correction",
-					changed: () => this.checkpoint(),
+					changed: () => this.checkpoint(correction),
 				},
 				action,
 			);

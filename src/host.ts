@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { protocolVersion } from "./index.ts";
 import { maintenance } from "./maintenance.ts";
-import { checkCompletion } from "./validation.ts";
+import { checkCompletion, completionEvidence } from "./validation.ts";
 import type {
 	Command,
 	createHarness,
@@ -15,7 +15,6 @@ import type {
 	ModelMessage,
 	Store,
 	ToolCall,
-	ToolResult,
 } from "./index.js";
 import type {
 	createDispatcher,
@@ -273,28 +272,24 @@ export async function runHost(
 ): Promise<HostResult> {
 	const work = maintenance(host, options);
 	if (!work) return drive(host, request, options);
-	const results: ToolResult[] = [];
-	let expected: Pick<ToolCall, "name" | "arguments">[] | undefined;
+	let proof: Awaited<ReturnType<typeof completionEvidence>> | undefined;
 	let answer: Extract<MaintenanceInput, { kind: "candidate" }> | undefined;
 	try {
 		const completed = await drive(host, request, {
 			...options,
 			async onEvent(event) {
-				if (request.kind === "start" && !expected)
-					expected = structuredClone(
-						host.expectedEffects?.(request.input) ?? [],
-					);
+				proof ??= await completionEvidence(host, request, event);
 				if (event.kind === "started" && request.kind === "start")
 					work.start(request);
 				if (event.kind === "accepted")
-					results.push(...structuredClone(event.results));
+					proof.results.push(...structuredClone(event.results));
 				await options.onEvent?.(event);
 			},
 		});
-		if (completed.kind === "candidate") {
+		if (completed.kind === "candidate" && proof && !proof.unconfirmed) {
 			const { missing, denied, failed } = checkCompletion(
-				results,
-				expected ?? [],
+				proof.results,
+				proof.expected,
 			);
 			if (!missing && !denied && !failed) answer = completed;
 		}

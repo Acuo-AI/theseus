@@ -8,7 +8,7 @@ import type {
 
 const outcomes = {
 	answered: "Answered.",
-	interrupted: "The request was interrupted.",
+	interrupted: "No final result has been recorded.",
 	cancelled: "Stopped.",
 	needs_approval: "Waiting for permission.",
 	denied: "Permission was denied.",

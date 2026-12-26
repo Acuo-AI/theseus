@@ -81,6 +81,28 @@ export function createHost(
 	};
 	const tasks = [title, summary];
 	const close = order.close;
+	const closing = process.env.TEST_CLOSING;
+	if (closing) {
+		if (process.env.TEST_DIRECT) delete order.assignment;
+		order.maintenance = [
+			{
+				...summary,
+				run(input) {
+					assert.equal(input.text, answer);
+					append("summary");
+				},
+			},
+		];
+		order.close = async () => {
+			close();
+			if (!used) return;
+			append("closing");
+			await until(() => existsSync(join(folder, "release")));
+			append(closing);
+			if (closing === "failed") throw new Error("private shutdown failure");
+		};
+		return order;
+	}
 	if (!previous) order.maintenance = tasks;
 	order.close = async () => {
 		close();
@@ -90,6 +112,199 @@ export function createHost(
 			);
 	};
 	return order;
+}
+
+async function closing(client, result) {
+	const cwd = mkdtempSync(join(tmpdir(), "handoff "));
+	const file = join(cwd, "ledger");
+	writeFileSync(file, "");
+	const log = () => readFileSync(file, "utf8").trim().split("\n");
+	const release = () => writeFileSync(join(cwd, "release"), "");
+	const fixture = `
+		import { appendFileSync } from "node:fs"
+		const output = process.stdout.write.bind(process.stdout)
+		let seen = false
+		process.stdout.write = (value, ...args) => {
+			const sent = output(value, ...args)
+			if (!seen && String(value).includes(${JSON.stringify(answer)})) {
+				seen = true
+				appendFileSync("ledger", "displayed\\n")
+			}
+			return sent
+		}
+	`;
+	const options = {
+		cwd,
+		timeout: 30000,
+		env: {
+			...process.env,
+			HOME: cwd,
+			USERPROFILE: cwd,
+			NO_COLOR: "1",
+			TEST_DELIVERY: cwd,
+			TEST_CLOSING: result,
+			TEST_DIRECT: client === "direct" ? "1" : "",
+		},
+	};
+	const inspect = () =>
+		execFileSync(process.execPath, [executable, "inspect", "--last"], {
+			...options,
+			encoding: "utf8",
+		});
+	let terminal;
+	let script;
+	try {
+		if (client === "script") {
+			const child = spawn(
+				process.execPath,
+				[
+					"--import",
+					`data:text/javascript,${encodeURIComponent(fixture)}`,
+					executable,
+					"run",
+					"--format",
+					"json",
+					"--host",
+					host,
+					question,
+				],
+				options,
+			);
+			script = Promise.all([
+				once(child, "close"),
+				text(child.stdout),
+				text(child.stderr),
+			]);
+			child.stdin.end();
+		} else {
+			terminal = interactive({ ...options, fixture }, "--host", host);
+			await terminal.see(idle);
+			terminal.send(`${question}\r`);
+		}
+		await until(() => log().includes("closing"));
+		const pending = inspect();
+		assert.match(pending, /No final result has been recorded/);
+		assert.doesNotMatch(
+			pending,
+			/Answered\.|First useful answer|Stable answer|Presentation summary/,
+		);
+		assert.deepEqual(log(), ["read", "closing"]);
+		release();
+		const failed = result === "failed";
+		if (script) {
+			const [[status], out, error] = await script;
+			assert.equal(status, failed ? 1 : 0, error);
+			const reply = JSON.parse(out);
+			assert.equal(reply.outcome, failed ? "failed" : "answered");
+			assert.equal(reply.answer, failed ? undefined : answer);
+		} else {
+			await terminal.see(failed ? "The request failed." : answer);
+			await terminal.see(idle);
+		}
+		if (failed) {
+			const report = inspect();
+			assert.match(report, /The request failed/);
+			assert.doesNotMatch(
+				report,
+				/Answered\.|First useful answer|Stable answer|Presentation summary/,
+			);
+			assert.deepEqual(log(), [
+				"read",
+				"closing",
+				"failed",
+				...(script ? [] : ["displayed"]),
+			]);
+		} else {
+			await until(() => log().includes("summary"));
+			assert.deepEqual(log(), [
+				"read",
+				"closing",
+				"closed",
+				"displayed",
+				"summary",
+			]);
+			assert.match(
+				inspect(),
+				/Answered\.[\s\S]*First useful answer[\s\S]*Stable answer/,
+			);
+		}
+	} finally {
+		release();
+		await terminal?.leave();
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}
+
+async function resume(required, batches) {
+	const summaries = [];
+	let service;
+	let ready = false;
+	const open = () => {
+		const target = orders({
+			orders: service,
+			approve: () =>
+				ready || service.changes < batches - 1 ? true : undefined,
+			async *model({ results }) {
+				if (results.length < batches)
+					yield {
+						kind: "calls",
+						calls: [
+							{
+								id: String(results.length),
+								name: "hold",
+								arguments: { order: 218 },
+							},
+						],
+					};
+				else yield { kind: "candidate", text: "Saved." };
+			},
+		});
+		service = target.orders;
+		target.expectedEffects = (input) => {
+			assert.equal(input, "Hold order 218.");
+			return Array.from({ length: required }, () => ({
+				name: "hold",
+				arguments: { order: 218 },
+			}));
+		};
+		target.maintenance = [
+			{
+				after: "answer",
+				owner: "reply",
+				purpose: "summary",
+				authorize: (_, signal) => signal,
+				run(input) {
+					summaries.push(input.text);
+				},
+			},
+		];
+		return target;
+	};
+	const runId = "receipt";
+	const pending = await runHost(open(), {
+		kind: "start",
+		input: "Hold order 218.",
+		runId,
+	});
+	assert.equal(pending.report.status, "needs_approval");
+	assert.equal(service.changes, batches - 1);
+	const held = await runHost(open(), {
+		kind: "suspend",
+		runId,
+		revision: pending.event.revision,
+	});
+	assert.deepEqual(summaries, []);
+	ready = true;
+	const result = await runHost(open(), {
+		kind: "resume",
+		runId,
+		revision: held.revision,
+	});
+	assert.equal(result.kind, "candidate");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(summaries, batches === required ? ["Saved."] : []);
+	assert.equal(service.changes, batches);
+	assert.equal(service.attempts, batches);
 }
 
 async function exercise(client, previous, interrupt = false) {
@@ -299,5 +514,10 @@ if (import.meta.main) {
 	if (!previous) {
 		await exercise("script", false, true);
 		await exercise("terminal", false, true);
+		for (const client of ["script", "terminal", "direct"])
+			for (const status of ["closed", "failed"]) await closing(client, status);
+		for (const batches of [1, 2])
+			for (const required of [batches, batches + 1])
+				await resume(required, batches);
 	}
 }

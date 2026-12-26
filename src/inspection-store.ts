@@ -21,11 +21,14 @@ import {
 import {
 	maintenanceRecord,
 	record,
+	usage,
 	type Measurement,
+	type Request,
 	type MaintenanceRecord,
 } from "./inspection-record.ts";
 import { Inspection } from "./inspection.ts";
 import { maintenance } from "./maintenance.ts";
+import { completionEvidence } from "./validation.ts";
 import { resultFor, type Evidence, type Outcome } from "./output.ts";
 
 export interface InspectionScope {
@@ -55,18 +58,32 @@ function read(scope: InspectionScope, query: string, ...values: string[]) {
 	if (!existsSync(file)) return [];
 	const db = new DatabaseSync(file, { readOnly: true });
 	try {
-		const tasks = db
-			.prepare(
-				"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance'",
-			)
-			.get()
+		const table = db.prepare(
+			"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+		);
+		const tasks = table.get("maintenance")
 			? db.prepare("SELECT facts FROM maintenance WHERE run=? ORDER BY rowid")
+			: undefined;
+		const receipts = table.get("late_usage")
+			? db.prepare("SELECT request,usage FROM late_usage WHERE run=?")
 			: undefined;
 		return db
 			.prepare(query)
 			.all(...values)
 			.map((row) => {
 				const facts = record.parse(JSON.parse(String(row.facts)));
+				const late = new Map(
+					receipts?.all(row.run).map(({ request, usage }) => [request, usage]),
+				);
+				for (const request of facts.requests) {
+					const receipt = request.id && late.get(request.id);
+					if (receipt)
+						request.usage = {
+							...request.usage,
+							...usage.parse(JSON.parse(String(receipt))),
+						};
+					delete request.id;
+				}
 				const jobs = tasks?.all(row.run);
 				if (jobs?.length)
 					facts.maintenance = jobs.map((job) =>
@@ -126,12 +143,18 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			task TEXT NOT NULL,
 			facts TEXT NOT NULL CHECK(json_valid(facts)),
 			PRIMARY KEY(run,task)
+		);
+		CREATE TABLE IF NOT EXISTS late_usage (
+			run TEXT NOT NULL,
+			request TEXT NOT NULL,
+			usage TEXT NOT NULL CHECK(json_valid(usage)),
+			PRIMARY KEY(run,request)
 		)`);
 		const reference = createHash("sha256")
 			.update(JSON.stringify([scope.session, run]))
 			.digest("hex");
 		const saved = db
-			.prepare("SELECT facts FROM reports WHERE session=? AND run=?")
+			.prepare("SELECT position,facts FROM reports WHERE session=? AND run=?")
 			.get(scope.session, reference);
 		const history = db
 			.prepare(
@@ -143,7 +166,10 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			? record.parse(JSON.parse(String(saved.facts)))
 			: undefined;
 		const replace = db.prepare(
-			"INSERT OR REPLACE INTO reports(session,run,summary,facts) VALUES (?,?,?,?)",
+			"INSERT OR REPLACE INTO reports(session,run,summary,facts) SELECT ?,?,?,? WHERE (SELECT position FROM reports WHERE session=? AND run=?) IS ?",
+		);
+		const update = db.prepare(
+			"UPDATE reports SET facts=? WHERE position=? AND run=?",
 		);
 		const tasks = new WeakMap<MaintenanceRecord, string>();
 		let position: number | bigint | undefined;
@@ -159,28 +185,38 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 		}
 		return {
 			prior,
-			save(facts: Measurement) {
+			save(facts: Measurement, changed?: Request) {
 				if (incomplete) facts.earlierUnmeasured = true;
-				if (!db.isOpen && position !== undefined) {
-					const saved = position;
-					return write((connection) =>
-						connection
-							.prepare(
-								"UPDATE reports SET facts=json_set(facts,'$.requests',json(?)) WHERE run=? AND position=?",
-							)
-							.run(
-								JSON.stringify(record.parse(facts).requests),
-								reference,
-								saved,
-							),
+				if (db.isOpen) {
+					for (const request of facts.requests) request.id ??= randomUUID();
+					const snapshot = JSON.stringify(
+						record.parse({ ...facts, maintenance: undefined }),
 					);
+					const result =
+						position === undefined
+							? replace.run(
+									scope.session,
+									reference,
+									Number(summary),
+									snapshot,
+									scope.session,
+									reference,
+									saved?.position ?? null,
+								)
+							: update.run(snapshot, position, reference);
+					if (result.changes) {
+						position ??= result.lastInsertRowid;
+						return;
+					}
 				}
-				position = replace.run(
-					scope.session,
-					reference,
-					Number(summary),
-					JSON.stringify(record.parse({ ...facts, maintenance: undefined })),
-				).lastInsertRowid;
+				if (!changed?.id || !changed.usage) return;
+				const { id, usage: counts } = changed;
+				write((connection) => {
+					const merge = connection.prepare(
+						"INSERT INTO late_usage(run,request,usage) VALUES (?,?,?) ON CONFLICT(run,request) DO UPDATE SET usage=json_patch(usage,excluded.usage)",
+					);
+					merge.run(reference, id, JSON.stringify(usage.parse(counts)));
+				});
 			},
 			saveMaintenance(task: MaintenanceRecord) {
 				const key = tasks.get(task) ?? randomUUID();
@@ -227,11 +263,11 @@ async function capture<T>(
 					inspection.partial();
 				}
 			},
-			save(facts) {
+			save(facts, changed) {
 				if (!request && !facts.requests.length) return;
 				if (request?.kind === "resume" && !target.prior) facts.partial = true;
 				try {
-					target.save(facts);
+					target.save(facts, changed);
 				} catch {
 					facts.partial = true;
 				}
@@ -306,6 +342,9 @@ export async function recordSummary<T>(
 
 type Options = RunOptions & {
 	evidence?: Evidence;
+	onAnswer?(
+		event: Extract<HostResult, { kind: "candidate" }>,
+	): void | Promise<void>;
 	pendingMaintenance?: Promise<unknown>[];
 	notebook?: (
 		results: Evidence["results"],
@@ -346,6 +385,7 @@ export async function recordRun(
 		evidence,
 		signal,
 		onEvent,
+		onAnswer,
 		onDispatch,
 		onMaintenance,
 		pendingMaintenance,
@@ -353,13 +393,14 @@ export async function recordRun(
 	}: Options = {},
 ) {
 	return capture<HostResult>(scope, request, async (inspection) => {
-		const proof: Evidence = evidence ?? { expected: [], results: [] };
+		let proof = evidence;
 		const work = maintenance(
 			host,
 			{ signal, onMaintenance },
 			pendingMaintenance,
 		);
 		let result: HostResult | undefined;
+		let sawCandidate = false;
 		try {
 			const resultFromHost = await runHost(
 				{
@@ -370,16 +411,11 @@ export async function recordRun(
 				request,
 				{
 					signal,
-					onEvent(event) {
-						inspection.event(event);
-						if (
-							event.kind === "candidate" &&
-							!evidence &&
-							request.kind === "start"
-						)
-							proof.expected = structuredClone(
-								host.expectedEffects?.(request.input) ?? [],
-							);
+					async onEvent(event) {
+						proof ??= await completionEvidence(host, request, event);
+						if (event.kind === "candidate") sawCandidate = true;
+						if (event.kind !== "candidate" || !onAnswer)
+							inspection.event(event);
 						if (event.kind === "started" && request.kind === "start")
 							work?.start(request);
 						if (!evidence && event.kind === "accepted")
@@ -395,7 +431,13 @@ export async function recordRun(
 			result = resultFromHost;
 			return resultFromHost;
 		} finally {
+			proof ??= { expected: [], results: [] };
 			let status = outcome(result, proof, signal?.aborted);
+			if (!result && sawCandidate) {
+				const withheld = resultFor(proof).outcome;
+				if (withheld === "unresolved" || withheld === "denied")
+					status = withheld;
+			}
 			let state: ReturnType<NonNullable<Options["notebook"]>> | undefined;
 			try {
 				state = notebook?.(proof.results);
@@ -404,12 +446,21 @@ export async function recordRun(
 			} catch {
 				inspection.partial();
 			}
-			inspection.finish(status, state);
-			work?.finish(
+			const answer =
 				status === "answered" && result?.kind === "candidate"
 					? result
-					: undefined,
-			);
+					: undefined;
+			try {
+				if (answer && onAnswer) {
+					status = "failed";
+					inspection.event(answer);
+					await onAnswer(structuredClone(answer));
+					status = "answered";
+				}
+			} finally {
+				inspection.finish(status, state);
+				work?.finish(status === "answered" ? answer : undefined);
+			}
 		}
 	});
 }

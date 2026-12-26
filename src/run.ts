@@ -215,7 +215,9 @@ export function observe(evidence: Evidence, format?: Format) {
 export async function run(args: string[]) {
 	const { format, options } = parseRun(args);
 	const evidence: Evidence = { results: [], expected: [] };
+	let delivered: number | undefined;
 	const finish = (result: ReturnType<typeof resultFor>) => {
+		if (delivered !== undefined) return delivered;
 		if (format === "text") {
 			if (result.outcome === "answered") console.log(result.answer);
 			else console.error(result.message);
@@ -265,6 +267,9 @@ export async function run(args: string[]) {
 					onDispatch: view.dispatch,
 					onOutput: view.output,
 					onEvent: view.event,
+					onAnswer(answer) {
+						delivered = finish(view.finish(answer, signal.aborted, session));
+					},
 				});
 			} catch (error) {
 				if (!signal.aborted && error instanceof ConnectionError) {
@@ -281,7 +286,9 @@ export async function run(args: string[]) {
 				if (!signal.aborted && error instanceof SetupError)
 					return fail("configuration", error.message);
 			}
-			return finish(view.finish(completed, signal.aborted, session));
+			return (
+				delivered ?? finish(view.finish(completed, signal.aborted, session))
+			);
 		} finally {
 			session?.close();
 		}
