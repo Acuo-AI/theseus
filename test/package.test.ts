@@ -270,6 +270,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 		"stable-history.mjs",
 		"retained-evidence.mjs",
 		"checklist.mjs",
+		"checklist-order.mjs",
 	]) {
 		copyFileSync(join("test", history), join(consumer, history));
 		execFileSync(process.execPath, [history], {

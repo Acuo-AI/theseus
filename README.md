@@ -506,6 +506,10 @@ The host gets the new input and a copy of the current steps on `start` and `corr
 
 A step needs a verified receipt for the same tool name and arguments. For a read, set `expected: "value"` to require a verified observation instead. Keep returning true from `applies` for earlier results the plan still needs. Each turn rebuilds progress from the original results and recovery journal. A changed operation needs its own proof. A denied write stays open. A summary can't complete a step or authorize an action.
 
+To request two identical writes, give them separate step IDs. Each call belongs to one step and each write needs its own receipt. Use `dependsOn` to require the first receipt before the second call. Independent copies can run in one batch. Moving or removing a step won't transfer its receipt to another copy.
+
+If Iris was added before Fern and a correction requires Fern first, the Iris receipt still proves that write. The step stays waiting with `outOfOrder: true` because the order wasn't met. Theseus reports the conflict and won't repeat the write. The same prerequisite checks apply to background submissions and pending calls when the host checks approval or resumes.
+
 If a file changes or a worker loses access to an earlier answer, the next request drops the affected observations. Steps that relied on those observations wait for fresh evidence. An existing receipt can still confirm a write without showing the arguments that came from the withdrawn source. Stop leaves the receipts in place and prevents the remaining steps from running.
 
 The model adapter receives `turn.checklist` with the current steps and their status. With the Theseus engine, use `modelMessages(turn, context)` once. The default `placement: "temporary"` adds the plan and confirmations after the rest of the request. With `"recorded"`, the definition precedes the first call and each confirmation follows its verified batch. The two placements use the same text. Neither inserts a checklist into the transcript, engine checkpoint or summary requests.
