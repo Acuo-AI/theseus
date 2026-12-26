@@ -18,6 +18,8 @@ import {
 	recordBatch,
 	type Replay,
 	readHistory,
+	proposalInput,
+	resolvedTarget,
 	restoredReads,
 	saveReads,
 	saveInputs,
@@ -72,7 +74,12 @@ export type RunState = Turn &
 		pending: ToolCall[];
 		candidate?: string;
 		fileBatches?: string[][];
-		fileInputs?: { first: string; reads: string[] }[];
+		fileInputs?: {
+			first: string;
+			reads: string[];
+			repeated?: { id: string; original: string }[];
+		}[];
+		fileTargets?: { id: string; target: string }[];
 		fileDependencies?: {
 			runId: string;
 			callId: string;
@@ -80,7 +87,6 @@ export type RunState = Turn &
 			position: number;
 			external?: true;
 			target?: string;
-			computed?: true;
 			parents?: string[];
 		}[];
 		deliveries?: DeliveryCheck[];
@@ -180,7 +186,7 @@ export interface Adapters {
 	engine?: Engine;
 	verifyResult(
 		result: ToolResult,
-		history?: { followingEdits: ToolCall[] },
+		history?: { followingEdits: ToolCall[]; followingReads?: ToolCall[] },
 	): Awaitable<boolean>;
 }
 
@@ -301,7 +307,6 @@ function checkState(state: RunState, id: string) {
 						identifier(key.callId) &&
 						typeof key.digest === "string" &&
 						(key.external === undefined || key.external === true) &&
-						(key.computed === undefined || key.computed === true) &&
 						(key.parents === undefined ||
 							(Array.isArray(key.parents) &&
 								key.parents.every(
@@ -318,6 +323,18 @@ function checkState(state: RunState, id: string) {
 				),
 			"Invalid saved file records",
 		);
+	if (state.fileTargets !== undefined)
+		requireValid(
+			Array.isArray(state.fileTargets) &&
+				state.fileTargets.every(
+					(entry) =>
+						entry &&
+						identifier(entry.id) &&
+						typeof entry.target === "string" &&
+						/^[0-9a-f]{64}$/.test(entry.target),
+				),
+			"Invalid saved file targets",
+		);
 	if (state.fileInputs !== undefined)
 		requireValid(
 			Array.isArray(state.fileInputs) &&
@@ -326,7 +343,13 @@ function checkState(state: RunState, id: string) {
 						input &&
 						identifier(input.first) &&
 						Array.isArray(input.reads) &&
-						input.reads.every(identifier),
+						input.reads.every(identifier) &&
+						(input.repeated === undefined ||
+							(Array.isArray(input.repeated) &&
+								input.repeated.every(
+									(pair) =>
+										pair && identifier(pair.id) && identifier(pair.original),
+								))),
 				),
 			"Invalid saved file inputs",
 		);
@@ -357,6 +380,7 @@ async function verifyResults(
 	verify: Adapters["verifyResult"],
 	pending: ToolCall[] = [],
 ) {
+	const targets: NonNullable<RunState["fileTargets"]> = [];
 	for (const [index, result] of results.entries()) {
 		const done = activeInspection()?.verifying();
 		try {
@@ -364,14 +388,25 @@ async function verifyResults(
 				...results.slice(index + 1),
 				...pending.map((call) => ({ call })),
 			]);
+			const original = pending.length
+				? proposalInput(result, pending)
+				: copy(result);
 			requireValid(
-				(await verify(copy(result), history)) === true,
+				(await verify(original, history)) === true,
 				"Host could not verify the result",
 			);
+			const target = resolvedTarget(original.call);
+			if (
+				target &&
+				result.call.arguments.select === undefined &&
+				result.call.arguments.reference === undefined
+			)
+				targets.push({ id: result.call.id, target });
 		} finally {
 			done?.();
 		}
 	}
+	return targets;
 }
 
 async function transition(
@@ -421,8 +456,14 @@ async function transition(
 				current.status === "suspended",
 				"Suspend the run before resuming it",
 			);
-			if (current.checkpoint !== undefined)
-				await verifyResults(current.results, verify, current.pending);
+			if (current.checkpoint !== undefined) {
+				const targets = await verifyResults(
+					current.results,
+					verify,
+					current.pending,
+				);
+				if (targets.length) next.fileTargets = targets;
+			}
 			return [
 				{ ...next, status: next.pending.length ? "waiting" : "running" },
 				{ ...position, kind: "resumed", pending: next.pending },
@@ -447,7 +488,9 @@ async function transition(
 					"Match the original calls in order, including their arguments",
 				);
 			}
-			await verifyResults(results, verify);
+			const targets = await verifyResults(results, verify);
+			if (targets.length)
+				next.fileTargets = [...(next.fileTargets ?? []), ...targets];
 			return [
 				{
 					...next,
@@ -790,6 +833,7 @@ export function createHarness({
 					context,
 					retired,
 					files.obsolete,
+					files.comparison,
 				);
 				noteInputs(files.inputs, view.turn);
 				if (context?.purpose === "conversation") {
@@ -799,7 +843,8 @@ export function createHarness({
 					}
 					history = historyReads(context.history);
 				}
-				return model(view.turn, step, view.context);
+				const replies = model(files.present(view.turn), step, view.context);
+				return retired.size ? files.renew(replies) : replies;
 			};
 			for await (const output of engine(
 				currentTurn(turn),
@@ -820,7 +865,12 @@ export function createHarness({
 						history,
 						required,
 					);
-					if (currentHistory && !(await currentHistory()))
+					if (
+						currentHistory &&
+						!(await currentHistory(
+							proposal.kind === "calls" ? proposal.calls : undefined,
+						))
+					)
 						proposal = { kind: "candidate", text: unavailableFile };
 					if (signal.aborted) return;
 				}
@@ -845,18 +895,20 @@ export function createHarness({
 					typeof proposal.text === "string" &&
 					!session.candidateAccess?.aborted
 				) {
-					const view = afterEdits(
-						{
-							version,
-							runId,
-							input: state.input,
-							instructions: state.instructions,
-							tools: state.tools,
-							results: state.results,
-						},
-						undefined,
-						retired,
-					).turn;
+					const view = files.present(
+						afterEdits(
+							{
+								version,
+								runId,
+								input: state.input,
+								instructions: state.instructions,
+								tools: state.tools,
+								results: state.results,
+							},
+							undefined,
+							retired,
+						).turn,
+					);
 					const policy: CheckedPolicy | undefined = answers;
 					const earlier = (policy?.[priorFacts]?.() ?? []).filter(
 						files.eligible,
@@ -893,7 +945,7 @@ export function createHarness({
 					continue;
 				const [next, update] = finish(state, proposal);
 				if (next.status === "waiting") {
-					saveInputs(next, files.inputs);
+					saveInputs(next, files);
 					saveReads(dependencies, results.length, history);
 					saveReads(dependencies, results.length, { reads: observed });
 					if (dependencies.length) next.fileDependencies = dependencies;

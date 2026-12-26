@@ -2357,6 +2357,98 @@ test("revocation during selection or the host answer leaves no stale claim", asy
 	}
 });
 
+test("a full read needs current bytes for answers and a recorded replacement for recovery", async (t) => {
+	const f = fixture(t);
+	const access = f.open();
+	const full = f.request("read_file", { path: f.file });
+	const initial = await access.call(full);
+	assert.ok(initial && initial.outcome.kind === "value");
+	assert.deepEqual(initial.outcome.value, {
+		content: checklist,
+		version: createHash("sha256").update(checklist).digest("hex"),
+	});
+	writeFileSync(f.file, "Updated");
+	assert.equal(await access.verifyResult(initial), false);
+	assert.equal(await access.read(full, signal), undefined);
+	const current = await access.call(
+		f.request("read_file", { path: `./${name}` }),
+	);
+	assert.ok(current);
+	const replacement = (call: ToolCall) => ({
+		followingEdits: [],
+		followingReads: [call],
+	});
+	assert.equal(
+		await f.open().verifyResult(initial, replacement(current.call)),
+		true,
+	);
+	assert.equal(
+		await f
+			.open()
+			.verifyResult(initial, replacement({ ...current.call, id: "unknown" })),
+		false,
+	);
+	writeFileSync(join(f.project, "other.txt"), "Updated");
+	const other = await access.call(
+		f.request("read_file", { path: "other.txt" }),
+	);
+	assert.ok(other);
+	assert.equal(
+		await access.verifyResult(initial, replacement(other.call)),
+		false,
+	);
+	const denied = f.open(undefined, (_, path) =>
+		path === f.file ? "denied" : "allowed",
+	);
+	assert.equal(
+		await denied.verifyResult(initial, replacement(current.call)),
+		false,
+	);
+	assert.equal(await denied.verifyResult(current), false);
+	unlinkSync(f.file);
+	assert.equal(await access.verifyResult(current), false);
+});
+
+test("a competing save permits a fresh file read but cannot supply a row or count", async (t) => {
+	for (const action of ["range", "count", "other", "refresh", "revoke"]) {
+		const f = fixture(t);
+		const access = f.open();
+		const read = await access.call(f.request("read_file", { path: name }));
+		assert.ok(read);
+		const next = f.request("read_file", {
+			path: action === "other" ? "bookings.txt" : name,
+			...(action === "range" && { select: { kind: "range", from: 2 } }),
+			...(action === "count" && {
+				select: { kind: "count", contains: "Zürich" },
+			}),
+		});
+		const model = fileEvidenceModel(async function* () {
+			if (action === "revoke")
+				f.settings.change("read_file", f.settings.read("read_file"), {
+					mode: "revoke",
+				});
+			writeFileSync(f.file, "Updated");
+			yield { kind: "calls", calls: [next.call] };
+		}, access.verifyResult);
+		for await (const output of model(
+			{
+				version: 1,
+				runId: read.runId,
+				input: "Check the train.",
+				instructions: "",
+				tools: [],
+				results: [read],
+			},
+			signal,
+		)) {
+			assert.equal(output.kind, action === "refresh" ? "calls" : "candidate");
+			if (output.kind === "candidate")
+				assert.match(output.text, /couldn’t verify/);
+		}
+		assert.equal(await access.verifyResult(read), false);
+	}
+});
+
 test("an edit proves the earlier selection was replaced only for that recorded operation", async (t) => {
 	const f = fixture(t);
 	const open = f.open();
@@ -2621,8 +2713,11 @@ test("a follow-up after an edit keeps the new count and drops the old search arg
 	}
 });
 
-test("a route that remains visible after editing the departure still governs the booking count", async (t) => {
-	for (const selected of [false, true])
+test("an independent route requested again after editing the departure still governs the booking count", async (t) => {
+	const hosts = [false, true].flatMap((selected) =>
+		[false, true].map((ordinary) => ({ selected, ordinary })),
+	);
+	for (const { selected, ordinary } of hosts)
 		for (const mode of ["unchanged", "replace", "remove", "revoke"]) {
 			const f = fixture(t);
 			const routeFile = join(f.project, "route.txt");
@@ -2641,7 +2736,7 @@ test("a route that remains visible after editing the departure still governs the
 			const first = f.request("read_file", { path: name, select: line }).call;
 			const route = f.request("read_file", {
 				path: "route.txt",
-				select: line,
+				...(ordinary ? {} : { select: line }),
 			}).call;
 			const edit = f.request("edit_file", {
 				...change,
@@ -2696,11 +2791,24 @@ test("a route that remains visible after editing the departure still governs the
 				const reply = await runHost(host, await session.start(input, host));
 				assert.equal(reply.kind, "candidate");
 				const state = await store.load(reply.runId);
+				assert.ok(state);
+				const routes = state.results.filter(
+					({ call }) => call.arguments.path === "route.txt",
+				);
+				assert.equal(routes.length, 2);
+				assert.equal(routes[0].call.id, route.id);
+				assert.notEqual(routes[1].call.id, route.id);
+				assert.deepEqual(routes[0].call.arguments, routes[1].call.arguments);
+				assert.deepEqual(
+					state.fileInputs?.find((batch) => batch.first === routes[1].call.id)
+						?.reads,
+					[],
+				);
 				assert.deepEqual(
 					state?.fileInputs?.find((batch) => batch.first === "count")?.reads,
-					[route.id],
+					[routes[1].call.id],
 				);
-				assert.equal(state?.candidate, "Ready.");
+				assert.equal(state.candidate, "Ready.");
 			} finally {
 				session.close();
 			}
@@ -2740,14 +2848,16 @@ test("an edited input retires computed facts and their later lookups before corr
 			"summary",
 			"prior",
 			"prior count",
+			"prior ordinary",
+			"prior ordinary count",
 		]) {
 			const f = fixture(t);
 			const together = shape === "together";
 			const refresh =
 				shape === "refresh" || shape === "restart" || shape === "summary";
 			const compact = shape === "summary";
-			const olderCount = shape === "prior count";
-			const prior = shape === "prior" || olderCount;
+			const olderCount = shape.endsWith(" count");
+			const prior = shape.startsWith("prior");
 			writeFileSync(join(f.project, "bookings.txt"), "08:45\n09:00\n09:00\n");
 			writeFileSync(join(f.project, "platform.txt"), "West\nEast\nEast");
 			writeFileSync(
@@ -2760,7 +2870,9 @@ test("an edited input retires computed facts and their later lookups before corr
 				select: ToolCall["arguments"],
 			) => ({ id, name: "read_file", arguments: { path, select } });
 			const line = { kind: "range", from: 1 };
-			const first = read("original", name, line);
+			const first = shape.includes("ordinary")
+				? { id: "original", name: "read_file", arguments: { path: f.file } }
+				: read("original", name, line);
 			const count = read("old", "bookings.txt", {
 				kind: "count",
 				contains: "08:45",
@@ -3033,7 +3145,250 @@ test("an edited input retires computed facts and their later lookups before corr
 		}
 });
 
-test("selected reads retire across a batch, a later approval and a restarted journal", async (t) => {
+const methods = [
+	"ordinary",
+	"full",
+	"range",
+	"sample",
+	"count",
+	"source",
+] as const;
+type Method = (typeof methods)[number];
+
+function payload(result: ToolResult | false | undefined) {
+	assert.ok(result && result.outcome.kind === "value");
+	return result.outcome.value as {
+		content: string;
+		rows: { text: string }[];
+		count: number;
+		source: { path: string; reference: string };
+	};
+}
+
+async function orderedLookup(
+	t: TestContext,
+	selected: boolean,
+	source: Method,
+	lookup: Method,
+) {
+	const f = fixture(t);
+	const original = source === "count" ? "go\ngo" : "2";
+	const replacement = source === "count" ? "go" : "1";
+	writeFileSync(f.file, original);
+	for (const [path, content] of [
+		["1.txt", "East"],
+		["2.txt", "West"],
+		["platforms.txt", "East\nWest"],
+		["stops.txt", "South\nEast\nWest"],
+		["bookings.txt", "1\n2\n1"],
+		["notice.txt", "Open"],
+	])
+		writeFileSync(join(f.project, path), content);
+	const access = f.open();
+	const reference = async (path: string) =>
+		payload(
+			await access.call(
+				f.request("read_file", { path, select: { kind: "full" } }),
+			),
+		).source;
+	const read = (id: string, args: ToolCall["arguments"]) => ({
+		id,
+		name: "read_file",
+		arguments: args,
+	});
+	async function request(
+		method: Method,
+		path: string,
+		row = 1,
+	): Promise<ToolCall["arguments"]> {
+		switch (method) {
+			case "ordinary":
+				return { path };
+			case "full":
+				return { path, select: { kind: "full" } };
+			case "range":
+				return { path, select: { kind: "range", from: row, to: row } };
+			case "sample":
+				return { path, select: { kind: "sample", size: row } };
+			case "count":
+				return {
+					path,
+					select: {
+						kind: "count",
+						contains: path === "bookings.txt" ? String(row) : "go",
+					},
+				};
+			case "source":
+				return reference(path);
+		}
+	}
+	const first = read("initial", await request(source, f.file));
+	const notice = read("notice", { path: "notice.txt" });
+	const edit = f.request("edit_file", {
+		path: `./${name}`,
+		oldText: original,
+		newText: replacement,
+	}).call;
+	const fresh = read(
+		"fresh",
+		await request(source === "source" ? "ordinary" : source, name),
+	);
+	const refresh = (methods.indexOf(source) + methods.indexOf(lookup)) % 2 === 0;
+	async function dependent(id: string, result: ToolResult | undefined) {
+		const value = payload(result);
+		const row = Number(value.content ?? value.rows?.[0]?.text ?? value.count);
+		assert.equal(row, id === "old" ? 2 : 1);
+		const path =
+			lookup === "range"
+				? "platforms.txt"
+				: lookup === "sample"
+					? "stops.txt"
+					: lookup === "count"
+						? "bookings.txt"
+						: `${row}.txt`;
+		return read(id, await request(lookup, path, row));
+	}
+	let session = openSession(f.scope);
+	const { store, journal, id } = session;
+	const dispatcher = createRecoverableDispatcher({ ...access, store, journal });
+	const tools = dispatcher.discover();
+	const path =
+		lookup === "count"
+			? ["count"]
+			: lookup === "sample"
+				? ["rows", "0", "text"]
+				: ["content"];
+	const expected =
+		lookup === "count"
+			? "2"
+			: lookup === "ordinary" || lookup === "full" || lookup === "source"
+				? "East"
+				: "East\n";
+	let corrected = false;
+	const adapters: Adapters = {
+		store,
+		verifyResult: access.verifyResult,
+		engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+		model: fileEvidenceModel(async function* (turn, _, context) {
+			assert.ok(context);
+			session.recordModel(turn.runId, context);
+			const find = (id: string) =>
+				turn.results.find((result) => result.call.id === id);
+			if (!turn.results.length) yield { kind: "calls", calls: [first, notice] };
+			else if (!find(edit.id)) {
+				if (!find("old"))
+					yield {
+						kind: "calls",
+						text: "Check the previous route.",
+						calls: [await dependent("old", find("initial"))],
+					};
+				else yield { kind: "calls", calls: [edit] };
+			} else {
+				assert.equal(find("initial"), undefined);
+				assert.notEqual(find("old")?.outcome.kind, "value");
+				assert.equal(payload(find("notice")).content, "Open");
+				assert.doesNotMatch(
+					JSON.stringify(context.messages),
+					/Check the previous route/,
+				);
+				if (!find("fresh")) yield { kind: "calls", calls: [fresh] };
+				else if (refresh && !find("new"))
+					yield {
+						kind: "calls",
+						calls: [await dependent("new", find("fresh"))],
+					};
+				else yield { kind: "candidate", text: "Checking." };
+			}
+		}, access.verifyResult),
+		answers: {
+			subjects: () => [
+				{
+					kind: "fact",
+					label: "Result",
+					sources: ["old", "new"].map((callId) => ({ callId, path })),
+				},
+			],
+			claims: () => undefined,
+			correct({ turn, evidence }) {
+				assert.ok(!turn.results.some(({ call }) => call.id === "old"));
+				assert.deepEqual(evidence, [
+					refresh
+						? { kind: "value", label: "Result", value: expected }
+						: { kind: "missing", label: "Result" },
+				]);
+				corrected = true;
+				return undefined;
+			},
+		},
+	};
+	const options = selected
+		? selectTools(adapters, () => ({
+				kind: "reads",
+				reads: tools.filter(({ name }) => name === "read_file"),
+				current: (_, signal) => signal,
+				answer: (results) => {
+					assert.ok(!results.some(({ call }) => call.id === "old"));
+					return "Checking.";
+				},
+			}))
+		: adapters;
+	const host = {
+		store,
+		journal,
+		dispatcher,
+		engine: options.engine,
+		harness: createHarness(options),
+	};
+	try {
+		const reply = await runHost(
+			host,
+			await session.start("Check the route, then switch trains.", host),
+		);
+		assert.equal(reply.kind, "candidate");
+		assert.ok(corrected);
+		assert.equal(
+			reply.text,
+			refresh ? `Result is ${expected}.` : "I can’t determine Result.",
+		);
+		const saved = await store.load(reply.runId);
+		assert.equal(saved?.candidate, reply.text);
+		assert.deepEqual(
+			saved?.fileInputs?.find(({ first }) => first === "old")?.reads,
+			["initial", "notice"],
+		);
+		assert.deepEqual(
+			saved?.fileInputs?.find(({ first }) => first === "fresh")?.reads,
+			["notice"],
+		);
+		session.close();
+		session = openSession({ ...f.scope, id });
+		const history = await session.requestHistory(
+			{ tools, verifyResult: f.open().canReplay },
+			signal,
+		);
+		assert.ok(history.some(({ callId }) => callId === "notice"));
+		assert.ok(history.some(({ callId }) => callId === "fresh"));
+		assert.equal(
+			history.some(({ callId }) => callId === "new"),
+			refresh,
+		);
+		assert.ok(
+			!history.some(({ callId }) => callId === "initial" || callId === "old"),
+		);
+		assert.doesNotMatch(JSON.stringify(history), /Check the previous route/);
+	} finally {
+		session.close();
+	}
+}
+
+for (const source of methods)
+	test(`an edited ${source} input retires all six lookup forms and keeps independent reads`, async (t) => {
+		for (const selected of [false, true])
+			for (const lookup of methods)
+				await orderedLookup(t, selected, source, lookup);
+	});
+
+test("file reads retire across a batch, a later approval and a restarted journal", async (t) => {
 	for (const selected of [false, true]) {
 		for (const mode of [
 			"batch",
@@ -3042,12 +3397,15 @@ test("selected reads retire across a batch, a later approval and a restarted jou
 			"relative",
 			"absolute",
 			"same",
+			"ordinary",
+			"ordinary journal",
 		]) {
 			const f = fixture(t);
-			const { call: read } = f.request("read_file", {
-				path: name,
-				select: { kind: "range", from: 1 },
-			});
+			const line = { path: name, select: { kind: "range", from: 1 } };
+			const { call: read } = f.request(
+				"read_file",
+				mode.startsWith("ordinary") ? { path: f.file } : line,
+			);
 			const { call: edit } = f.request("edit_file", {
 				...change,
 				path:
@@ -3061,7 +3419,7 @@ test("selected reads retire across a batch, a later approval and a restarted jou
 				path: "notice.txt",
 				content: "Ready.",
 			});
-			const { call: fresh } = f.request("read_file", read.arguments);
+			const { call: fresh } = f.request("read_file", line);
 			let resumed = false;
 			let edits = 0;
 			let corrections = 0;
@@ -3088,7 +3446,7 @@ test("selected reads retire across a batch, a later approval and a restarted jou
 							const calls =
 								mode === "batch"
 									? [read, edit]
-									: mode === "journal"
+									: mode === "journal" || mode === "ordinary journal"
 										? [read, edit, later]
 										: [read];
 							yield { kind: "calls", calls };

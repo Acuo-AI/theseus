@@ -8,7 +8,7 @@ import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
 import {
-	earlierReads,
+	hasFileReads,
 	referenceFor,
 	rememberHistory,
 	rememberRead,
@@ -690,11 +690,7 @@ export function openSession(options: SessionOptions = {}) {
 		recorded?: ReturnType<typeof savedBatches>,
 	) {
 		const { results, runId } = state;
-		if (
-			state.fileBatches ||
-			results.length < 2 ||
-			!earlierReads(results).length
-		)
+		if (state.fileBatches || results.length < 2 || !hasFileReads(results))
 			return state;
 		const batches: string[][] = [];
 		const rows = db
@@ -1051,6 +1047,7 @@ export function openSession(options: SessionOptions = {}) {
 							record.allowed,
 							record.sources,
 							record.parents,
+							record.target,
 						);
 					messages.push(...batch);
 				}

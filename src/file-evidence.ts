@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { normalize } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { fingerprint } from "./selection-checkpoint.ts";
 import {
@@ -15,6 +17,7 @@ import type {
 	Model,
 	ModelContext,
 	ModelMessage,
+	ModelReply,
 	RunState,
 	Store,
 	Tool,
@@ -42,6 +45,45 @@ export function selectedFile(call: ToolCall) {
 		(call.arguments.select !== undefined ||
 			call.arguments.reference !== undefined)
 	);
+}
+
+const resolvedTargets = new WeakMap<ToolCall, string>();
+const proposed = new WeakMap<ToolCall, ToolCall[]>();
+
+export function proposalInput(result: ToolResult, calls?: ToolCall[]) {
+	const copy = structuredClone(result);
+	if (
+		calls?.length &&
+		copy.call.name === "read_file" &&
+		!selectedFile(copy.call)
+	)
+		proposed.set(copy.call, calls);
+	return copy;
+}
+
+export function guardedRefresh(
+	call: ToolCall,
+	sameTarget: (next: ToolCall) => boolean,
+) {
+	const pending = proposed.get(call);
+	return (
+		!selectedFile(call) &&
+		pending?.length &&
+		pending.every(
+			(next) =>
+				(next.name === "edit_file" ||
+					(next.name === "read_file" && !selectedFile(next))) &&
+				sameTarget(next),
+		)
+	);
+}
+
+export function rememberTarget(call: ToolCall, path: string) {
+	resolvedTargets.set(call, fingerprint(normalize(path)));
+}
+
+export function resolvedTarget(call: ToolCall) {
+	return resolvedTargets.get(call);
 }
 
 function reference(target: FileTarget, version: string) {
@@ -129,7 +171,10 @@ export function currentFile(target: FileTarget, value: Json, retired = false) {
 	if (!fields(value)) return false;
 	const { source, version } = value;
 	if (typeof version !== "string") return false;
-	if (retired) return fields(source) && source.path === target.name;
+	if (retired)
+		return source === undefined
+			? typeof value.content === "string"
+			: fields(source) && source.path === target.name;
 	if (
 		source !== undefined &&
 		(!fields(source) ||
@@ -147,46 +192,36 @@ export function readHistory(
 	{ call, outcome }: ToolResult,
 	later: () => { call: ToolCall; outcome?: ToolResult["outcome"] }[],
 ) {
-	if (!selectedFile(call) || outcome.kind !== "value") return;
+	if (call.name !== "read_file" || outcome.kind !== "value") return;
 	const { value } = outcome;
-	if (!fields(value) || !fields(value.source)) return;
-	const { path } = value.source;
-	if (typeof path !== "string") return;
-	const followingEdits = later().flatMap(({ call: edit, outcome }) => {
+	if (!fields(value)) return;
+	const path = fields(value.source) ? value.source.path : undefined;
+	const records = later();
+	const followingEdits = records.flatMap(({ call: edit, outcome }) => {
 		if (edit.name !== "edit_file") return [];
 		if (outcome)
-			return outcome.kind === "effect" && outcome.receipt.path === path
+			return outcome.kind === "effect" &&
+				(path === undefined || outcome.receipt.path === path)
 				? [edit]
 				: [];
 		return [edit];
 	});
-	if (followingEdits.length)
-		return { followingEdits: structuredClone(followingEdits) };
-}
-
-export function supersededReads(results: ToolResult[]) {
-	const edited = new Set<string>();
-	const old = new Set<ToolResult>();
-	for (const result of results.toReversed()) {
-		const { runId, call, outcome } = result;
-		if (
-			call.name === "edit_file" &&
-			outcome.kind === "effect" &&
-			typeof outcome.receipt.path === "string"
-		)
-			edited.add(JSON.stringify([runId, outcome.receipt.path]));
-		if (!edited.size || !selectedFile(call) || outcome.kind !== "value")
-			continue;
-		const { value } = outcome;
-		if (
-			fields(value) &&
-			fields(value.source) &&
-			typeof value.source.path === "string" &&
-			edited.has(JSON.stringify([runId, value.source.path]))
-		)
-			old.add(result);
-	}
-	return old;
+	const followingReads = !selectedFile(call)
+		? records.flatMap(({ call: next, outcome }) =>
+				next.name === "read_file" &&
+				!selectedFile(next) &&
+				outcome?.kind === "value" &&
+				fields(outcome.value) &&
+				outcome.value.version !== value.version
+					? [next]
+					: [],
+			)
+		: [];
+	if (followingEdits.length || followingReads.length)
+		return structuredClone({
+			followingEdits,
+			...(followingReads.length && { followingReads }),
+		});
 }
 
 export function afterEdits(
@@ -194,6 +229,7 @@ export function afterEdits(
 	context?: ModelContext,
 	old?: ReadonlySet<ToolResult>,
 	obsolete?: ReadonlySet<string>,
+	comparison?: ReadonlySet<string>,
 ) {
 	if (!old) {
 		if (
@@ -211,6 +247,7 @@ export function afterEdits(
 		});
 		old = files.retired;
 		obsolete = files.obsolete;
+		comparison = files.comparison;
 	}
 	if (!old.size) return { turn, context };
 	const ids = new Set(Array.from(old, (result) => result.call.id));
@@ -237,9 +274,10 @@ export function afterEdits(
 		context: context && {
 			...context,
 			messages: context.messages.flatMap((m): ModelMessage[] => {
-				if (m.callId && ids.has(m.callId)) return [];
-				if (!m.calls?.some((call) => ids.has(call.id))) return [m];
-				const calls = m.calls.filter((call) => !ids.has(call.id));
+				const hide = (id: string) => ids.has(id) && !comparison?.has(id);
+				if (m.callId && hide(m.callId)) return [];
+				if (!m.calls?.some((call) => hide(call.id))) return [m];
+				const calls = m.calls.filter((call) => !hide(call.id));
 				return calls.length ? [{ role: m.role, content: "", calls }] : [];
 			}),
 		},
@@ -258,11 +296,8 @@ function fileValue({ call, outcome }: ToolResult, includeOrdinary: boolean) {
 	);
 }
 
-export function earlierReads(results: ToolResult[]) {
-	const retired = supersededReads(results);
-	return results.filter(
-		(result) => fileValue(result, true) && !retired.has(result),
-	);
+export function hasFileReads(results: ToolResult[]) {
+	return results.some((result) => fileValue(result, true));
 }
 
 export function noteInputs(inputs: Set<string>, turn: Turn) {
@@ -271,23 +306,30 @@ export function noteInputs(inputs: Set<string>, turn: Turn) {
 			inputs.add(result.call.id);
 }
 
-export function saveInputs(state: RunState, inputs: Set<string>) {
-	if (
-		!state.fileBatches?.length &&
-		!state.results.some((result) => fileValue(result, true))
-	)
-		return;
+export function saveInputs(
+	state: RunState,
+	{ inputs, renewals }: ReturnType<typeof fileView>,
+) {
+	if (!state.fileBatches?.length && !hasFileReads(state.results)) return;
+	const repeated = state.pending.flatMap(({ id }) => {
+		const original = renewals.get(id);
+		return original ? [{ id, original }] : [];
+	});
 	state.fileInputs = [
 		...(state.fileInputs ?? []),
-		{ first: state.pending[0].id, reads: [...inputs] },
+		{
+			first: state.pending[0].id,
+			reads: [...inputs],
+			...(repeated.length && { repeated }),
+		},
 	];
 }
 
 export function recordBatch(state: RunState, results: ToolResult[]) {
 	if (
 		!state.fileBatches &&
-		!results.some((result) => fileValue(result, true)) &&
-		!state.results.some((result) => fileValue(result, true))
+		!hasFileReads(results) &&
+		!hasFileReads(state.results)
 	)
 		return;
 	return {
@@ -305,6 +347,7 @@ export type Replay = {
 	tool?: Tool;
 	external?: true;
 	parents?: string[];
+	target?: string;
 };
 type Resolve = (key: Dependency) => Promise<Replay[] | undefined>;
 const sources = new WeakMap<ModelMessage[], Resolve>();
@@ -340,13 +383,12 @@ export function referenceFor(result: ToolResult, position = 0): Dependency {
 		digest: fingerprint(result),
 		position,
 		...(target && { target }),
-		...(computation(result) && { computed: true }),
 	};
 }
 
 type FileTimeline = Pick<
 	RunState,
-	"results" | "fileBatches" | "fileInputs" | "fileDependencies"
+	"results" | "fileBatches" | "fileInputs" | "fileDependencies" | "fileTargets"
 > & { revision?: number };
 
 function batchStart(state: FileTimeline, index: number) {
@@ -368,17 +410,14 @@ function batchStart(state: FileTimeline, index: number) {
 
 function readTarget({ call, outcome }: ToolResult) {
 	if (call.name !== "read_file" || outcome.kind !== "value") return;
+	const target = resolvedTarget(call);
+	if (target) return target;
 	const { value } = outcome;
 	const path =
 		fields(value) && fields(value.source)
 			? value.source.path
 			: call.arguments.path;
 	if (typeof path === "string") return fingerprint(normalize(path));
-}
-
-function computation({ call }: ToolResult) {
-	const { select } = call.arguments;
-	return call.name === "read_file" && fields(select) && select.kind === "count";
 }
 
 type Presentation = {
@@ -425,6 +464,45 @@ function verifiedEdits(results: ToolResult[]) {
 	return edits;
 }
 
+function newerVersions(
+	results: ToolResult[],
+	target: (result: ToolResult) => string | undefined,
+) {
+	const replaced = new Map<ToolResult, number>();
+	const latest = new Map<
+		string,
+		{ index: number; version?: string; change?: number }
+	>();
+	for (let index = results.length - 1; index >= 0; index--) {
+		const result = results[index];
+		const { call, outcome } = result;
+		if (
+			call.name === "edit_file" &&
+			outcome.kind === "failed" &&
+			outcome.reason === errors.changed &&
+			typeof call.arguments.path === "string"
+		) {
+			latest.set(fingerprint(normalize(call.arguments.path)), { index });
+			continue;
+		}
+		if (
+			call.name !== "read_file" ||
+			selectedFile(call) ||
+			outcome.kind !== "value" ||
+			!fields(outcome.value)
+		)
+			continue;
+		const { version } = outcome.value;
+		const key = target(result);
+		if (!key || typeof version !== "string") continue;
+		const next = latest.get(key);
+		const change = next?.version === version ? next.change : next?.index;
+		if (change !== undefined) replaced.set(result, change);
+		latest.set(key, { index, version, change });
+	}
+	return replaced;
+}
+
 function expiredDependencies(
 	fileDependencies: Dependency[],
 	replaced: (
@@ -437,9 +515,7 @@ function expiredDependencies(
 		const end = replaced(key.target, key.position);
 		if (end !== undefined) expired.set(key.digest, end);
 	}
-	const inherited = new Set<string>();
 	if (expired.size) {
-		const records = new Map(fileDependencies.map((key) => [key.digest, key]));
 		let changed = true;
 		while (changed) {
 			changed = false;
@@ -448,20 +524,83 @@ function expiredDependencies(
 					const change = expired.get(digest);
 					if (
 						change === undefined ||
-						change >= (expired.get(key.digest) ?? Infinity) ||
-						(!key.computed &&
-							!records.get(digest)?.computed &&
-							!inherited.has(digest))
+						change >= (expired.get(key.digest) ?? Infinity)
 					)
 						continue;
 					expired.set(key.digest, change);
-					inherited.add(key.digest);
 					changed = true;
 				}
 			}
 		}
 	}
-	return { expired, inherited };
+	return expired;
+}
+
+const dispatched = new WeakMap<ToolResult, ToolResult>();
+
+function freshRequests(
+	byId: Map<string, ToolResult>,
+	retired: Set<ToolResult>,
+	inputs: NonNullable<RunState["fileInputs"]>,
+) {
+	const aliases = new Map<string, string>();
+	for (const { repeated } of inputs) {
+		for (const { id, original } of repeated ?? []) {
+			const read = byId.get(id);
+			const previous = byId.get(original);
+			if (
+				read &&
+				previous &&
+				!retired.has(read) &&
+				retired.has(previous) &&
+				read.call.name === "read_file" &&
+				isDeepStrictEqual(previous.call, { ...read.call, id: original })
+			)
+				aliases.set(id, original);
+		}
+	}
+	const active = new Set(aliases.values());
+	const renewals = new Map<string, string>();
+	function present(turn: Turn): Turn {
+		if (!aliases.size) return turn;
+		return {
+			...turn,
+			results: turn.results.map((result) => {
+				const id = aliases.get(result.call.id);
+				if (!id || result.runId !== turn.runId) return result;
+				const visible = { ...result, call: { ...result.call, id } };
+				dispatched.set(visible, result);
+				return visible;
+			}),
+		};
+	}
+	async function* renew(replies: AsyncIterable<ModelReply>) {
+		for await (const reply of replies) {
+			if (reply.kind !== "calls" || !Array.isArray(reply.calls)) {
+				yield reply;
+				continue;
+			}
+			const ids = new Set<string>();
+			const calls = reply.calls.map((call) => {
+				const previous = byId.get(call?.id);
+				if (
+					!previous ||
+					!retired.has(previous) ||
+					active.has(call.id) ||
+					call.name !== "read_file" ||
+					!isDeepStrictEqual(previous.call, call)
+				)
+					return call;
+				if (ids.has(call.id)) throw new Error("Each call needs a unique ID");
+				ids.add(call.id);
+				const id = randomUUID();
+				renewals.set(id, call.id);
+				return { ...call, id };
+			});
+			yield { ...reply, calls };
+		}
+	}
+	return { active, renewals, present, renew };
 }
 
 export function fileView(state: FileTimeline, session?: EngineSession) {
@@ -473,15 +612,19 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 	const edits = verifiedEdits(results);
 	const replaced = (target: string | undefined, position: number) =>
 		target ? edits.get(target)?.find((index) => index >= position) : undefined;
-	const { expired, inherited } = expiredDependencies(
-		fileDependencies,
-		replaced,
+	const expired = expiredDependencies(fileDependencies, replaced);
+	const targets = new Map(
+		state.fileTargets?.map(({ id, target }) => [id, target]),
 	);
+	const target = (result: ToolResult) =>
+		targets.get(result.call.id) ?? readTarget(result);
+	const replacements = newerVersions(results, target);
+	const comparison = new Set<string>();
 	const retired = new Set<ToolResult>();
 	const obsolete = new Set<string>();
 	const expiry = new Map<ToolResult, number>();
 	const prior = new Map<ToolResult, ToolResult[]>();
-	const timeline = session && !edits.size ? [] : results;
+	const timeline = session && !edits.size && !replacements.size ? [] : results;
 	for (const [index, result] of timeline.entries()) {
 		const start = batchStart(state, index);
 		if (start === undefined) continue;
@@ -490,39 +633,58 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 			inputs?.flatMap((id) => byId.get(id) ?? []) ??
 			results.slice(0, start).filter((read) => fileValue(read, true));
 		if (inputs && reads.length !== inputs.length) continue;
-		const sources = reads.filter(
-			(read) => (expiry.get(read) ?? Infinity) >= start,
-		);
+		const sources = reads.filter((read) => {
+			const end = expiry.get(read);
+			return end === undefined || (end >= start && end !== index);
+		});
 		prior.set(result, sources);
-		if (!fileValue(result, true) || !edits.size) continue;
-		const own = replaced(readTarget(result), index + 1);
+		if (!fileValue(result, true)) continue;
+		const edit = replaced(target(result), index + 1);
+		const replacement = replacements.get(result);
+		const own =
+			replacement !== undefined && replacement < (edit ?? Infinity)
+				? replacement
+				: edit;
 		let end = own;
-		const computed = computation(result);
 		for (const read of sources) {
 			const change = expiry.get(read);
-			if (
-				change === undefined ||
-				(!computed && !computation(read) && !obsolete.has(read.call.id))
-			)
-				continue;
+			if (change === undefined) continue;
 			end = Math.min(change, end ?? Infinity);
 		}
 		for (const key of fileDependencies) {
 			const change = expired.get(key.digest);
-			if (
-				change === undefined ||
-				change < start ||
-				key.position > index ||
-				(!computed && !key.computed && !inherited.has(key.digest))
-			)
+			if (change === undefined || change < start || key.position > index)
 				continue;
 			end = Math.min(change, end ?? Infinity);
 		}
 		if (end !== undefined) {
 			expiry.set(result, end);
 			retired.add(result);
+			if (
+				replacement === end &&
+				end === index + 1 &&
+				edit === undefined &&
+				results[end].call.name === "read_file"
+			)
+				comparison.add(result.call.id);
 			if (own === undefined) obsolete.add(result.call.id);
 		}
+	}
+	const fresh = freshRequests(byId, retired, fileInputs);
+	const refreshed = new Set<number>();
+	for (const read of timeline) {
+		const replacement = replacements.get(read);
+		if (replacement !== undefined && retired.has(results[replacement]))
+			comparison.delete(read.call.id);
+		if (retired.has(read)) continue;
+		const path = target(read);
+		if (path) for (const edit of edits.get(path) ?? []) refreshed.add(edit);
+	}
+	for (const id of obsolete) {
+		const result = byId.get(id);
+		const end = result && expiry.get(result);
+		if (end === undefined || !refreshed.has(end) || fresh.active.has(id))
+			obsolete.delete(id);
 	}
 	const inputs = new Set<string>();
 	if (session)
@@ -537,10 +699,13 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 			expired,
 		});
 	return {
+		...fresh,
 		inputs,
 		retired,
+		comparison,
 		obsolete,
 		expired,
+		target,
 		eligible(fact: ToolResult) {
 			const local = byId.get(fact.call.id);
 			if (local && local.runId === fact.runId) return !retired.has(local);
@@ -600,7 +765,7 @@ export function resolveReads(
 		}
 		const prior = view.origins(index);
 		if (!record || !prior) return;
-		const origin: Replay = { ...record, tool };
+		const origin: Replay = { ...record, tool, target: view.target(result) };
 		const sources = new Set<Replay>([origin]);
 		for (const source of prior) {
 			const required = await resolve(source);
@@ -794,7 +959,7 @@ export function saveReads(
 	history?: ReturnType<typeof historyReads>,
 ) {
 	const known = new Set(dependencies.map((key) => key.digest));
-	for (const { result, external, parents } of history?.reads ?? []) {
+	for (const { result, external, parents, target } of history?.reads ?? []) {
 		const key = referenceFor(result, position);
 		if (known.has(key.digest)) continue;
 		known.add(key.digest);
@@ -802,6 +967,7 @@ export function saveReads(
 			...key,
 			...(external && { external }),
 			...(parents && { parents }),
+			...(target && { target }),
 		});
 	}
 }
@@ -812,10 +978,11 @@ export function rememberRead(
 	allowed: Adapters["verifyResult"],
 	dependencies: Replay[] = [],
 	parents?: string[],
+	target?: string,
 ) {
 	const reads = [...dependencies];
 	if (fileValue(result, true))
-		reads.push({ result: structuredClone(result), allowed, parents });
+		reads.push({ result: structuredClone(result), allowed, parents, target });
 	if (reads.length) replay.set(message, reads);
 }
 
@@ -865,11 +1032,12 @@ export function currentReads(
 ) {
 	const reads = results.filter((result) => fileValue(result, includeOrdinary));
 	if (!reads.length && !history?.reads.length && !carried.length) return;
-	return async () => {
+	return async (calls?: ToolCall[]) => {
 		try {
 			for (const read of reads) {
 				signal.throwIfAborted();
-				if ((await verify(structuredClone(read))) !== true) return false;
+				const copy = proposalInput(dispatched.get(read) ?? read, calls);
+				if ((await verify(copy)) !== true) return false;
 			}
 			for (const read of new Set([...carried, ...(history?.reads ?? [])])) {
 				if (!read) return false;
@@ -893,7 +1061,7 @@ export function currentReads(
 export function fileEvidenceModel(
 	model: Model,
 	verify: Adapters["verifyResult"],
-	includeOrdinary = false,
+	includeOrdinary = true,
 ): Model {
 	return async function* (request, signal, messages) {
 		const { turn, context } = afterEdits(request, messages);
@@ -916,7 +1084,7 @@ export function fileEvidenceModel(
 			return;
 		}
 		for await (const reply of model(turn, signal, context)) {
-			if (!(await current())) {
+			if (!(await current(reply.kind === "calls" ? reply.calls : undefined))) {
 				yield unavailable;
 				return;
 			}

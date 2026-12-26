@@ -656,7 +656,7 @@ export function recoverySession(
 		} else if (entry.kind === "stored") {
 			const result = restored(entry, request);
 			if (!scope) return (await recheck(index, result)) ?? result;
-			if (await verify(result)) {
+			if (await verify(result, index)) {
 				if ((!retry && !wasWaiting(request)) || !negative(result))
 					return result;
 				report = result;

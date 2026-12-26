@@ -28,7 +28,11 @@ export function fileRecords(
 		scope(
 			request: ToolRequest,
 		): { worker?: string; access: string } | undefined;
-		current(result: ToolResult, retired?: boolean): boolean;
+		current(
+			result: ToolResult,
+			retired?: boolean,
+			matches?: (file: FileTarget) => boolean,
+		): boolean;
 	},
 ) {
 	const file = join(directory, "files.sqlite");
@@ -272,7 +276,9 @@ export function fileRecords(
 	function read(request: ToolRequest): ToolResult | undefined {
 		const saved = use((db) =>
 			db
-				.prepare("SELECT outcome FROM operations WHERE id=? AND request=?")
+				.prepare(
+					"SELECT outcome,target FROM operations WHERE id=? AND request=?",
+				)
 				.get(...key(request)),
 		);
 		if (typeof saved?.outcome === "string") {
@@ -281,15 +287,24 @@ export function fileRecords(
 				call: request.call,
 				outcome: JSON.parse(saved.outcome),
 			};
-			if (!reader || reader.current(result)) return result;
+			if (
+				!reader ||
+				reader.current(
+					result,
+					false,
+					(file) => saved.target === resource(request.runId, file.target),
+				)
+			)
+				return result;
 		}
 	}
 
 	const verifyResult: Adapters["verifyResult"] = (result, history) => {
 		if (isDeepStrictEqual(read(result), result)) return true;
 		if (
-			!history?.followingEdits?.length ||
-			!selectedFile(result.call) ||
+			!history ||
+			(!history.followingEdits.length && !history.followingReads?.length) ||
+			result.call.name !== "read_file" ||
 			result.outcome.kind !== "value" ||
 			!reader?.current(result, true)
 		)
@@ -301,11 +316,18 @@ export function fileRecords(
 				JOIN operations AS edit ON edit.target=prior.target AND edit.rowid>prior.rowid
 				WHERE prior.id=? AND prior.request=? AND edit.id=? AND edit.request=?
 				AND json_extract(edit.outcome,'$.kind')='effect'
-				AND json_extract(edit.outcome,'$.receipt.path')=json_extract(prior.outcome,'$.value.source.path')
+				AND (json_extract(prior.outcome,'$.value.source') IS NULL
+					OR json_extract(edit.outcome,'$.receipt.path')=json_extract(prior.outcome,'$.value.source.path'))
 			`);
-			return history.followingEdits.some((call) => {
-				if (call.name !== "edit_file") return false;
-				const proof = replaced.get(
+			const reread = db.prepare(`
+				SELECT prior.outcome FROM operations AS prior
+				JOIN operations AS fresh ON fresh.target=prior.target AND fresh.rowid>prior.rowid
+				WHERE prior.id=? AND prior.request=? AND fresh.id=? AND fresh.request=?
+				AND json_extract(fresh.outcome,'$.kind')='value'
+				AND json_extract(fresh.outcome,'$.value.version')!=json_extract(prior.outcome,'$.value.version')
+			`);
+			const matches = (query: typeof replaced, call: ToolRequest["call"]) => {
+				const proof = query.get(
 					...original,
 					...key({ runId: result.runId, call }),
 				);
@@ -313,7 +335,19 @@ export function fileRecords(
 					typeof proof?.outcome === "string" &&
 					isDeepStrictEqual(JSON.parse(proof.outcome), result.outcome)
 				);
-			});
+			};
+			return (
+				history.followingEdits.some(
+					(call) => call.name === "edit_file" && matches(replaced, call),
+				) ||
+				(!selectedFile(result.call) &&
+					history.followingReads?.some(
+						(call) =>
+							call.name === "read_file" &&
+							!selectedFile(call) &&
+							matches(reread, call),
+					) === true)
+			);
 		});
 	};
 

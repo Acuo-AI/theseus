@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import { checkAccess, editBytes, saveFile } from "./file-edits.ts";
 import {
 	currentFile,
+	guardedRefresh,
+	rememberTarget,
 	readEvidence,
 	selectedFile,
 	selectionSchema,
@@ -191,24 +193,31 @@ export function fileTools({
 	...scope
 }: Options = {}): ManagedTool[] {
 	const space = fileSpace(scope);
-	const scoped = (call: ToolCall) =>
-		selectedFile(call) || (!!worker && call.name === "read_file");
 	const records = fileRecords(space.root, space.directory, previousRuns, {
 		scope(request) {
-			if (!scoped(request.call)) return;
+			if (request.call.name !== "read_file") return;
 			const target = locate(space, request.call);
 			const policy = settings?.read("read_file");
 			const decision = access(
 				"read_file",
 				target instanceof FileError ? undefined : target.target,
 			);
+			if (
+				!worker &&
+				!selectedFile(request.call) &&
+				decision === "allowed" &&
+				!policy?.revision
+			)
+				return;
 			return { worker, access: JSON.stringify([decision, policy?.revision]) };
 		},
-		current(result, retired) {
-			if (result.outcome.kind !== "value" || !scoped(result.call)) return true;
+		current(result, retired, matches) {
+			if (result.outcome.kind !== "value" || result.call.name !== "read_file")
+				return true;
 			try {
 				const file = locate(space, result.call);
-				if (file instanceof FileError) return false;
+				if (file instanceof FileError || (matches && !matches(file)))
+					return false;
 				const policy = settings?.read("read_file");
 				if (
 					access("read_file") === "denied" ||
@@ -217,7 +226,19 @@ export function fileTools({
 					settings?.denied(result)
 				)
 					return false;
-				return currentFile(file, result.outcome.value, retired);
+				if (
+					!currentFile(file, result.outcome.value, retired) &&
+					!guardedRefresh(result.call, (next) => {
+						const requested = locate(space, next);
+						return (
+							!(requested instanceof FileError) &&
+							requested.target === file.target
+						);
+					})
+				)
+					return false;
+				rememberTarget(result.call, file.name);
+				return true;
 			} catch {
 				return false;
 			}

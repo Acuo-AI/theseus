@@ -4,6 +4,7 @@ import {
 	type CheckedPolicy,
 } from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
+import { proposalInput, readHistory } from "./file-evidence.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -657,6 +658,7 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		signal: AbortSignal,
 		recheck?: ToolResult[] | "journal",
+		pendingCalls?: RunState["pending"],
 	) {
 		const snapshots: {
 			runId: string;
@@ -803,7 +805,14 @@ export function createAssignment(options: AssignmentOptions) {
 						}
 						return blocked(request);
 					}
-					if ((await adapters.verifyResult(structuredClone(result))) === true)
+					if (
+						(await adapters.verifyResult(
+							proposalInput(result, pendingCalls),
+							runId === saved.current.runId
+								? readHistory(result, () => previous.results.slice(index + 1))
+								: undefined,
+						)) === true
+					)
 						evidence.push(result);
 					else if (result.outcome.kind !== "value") return blocked(request);
 				}
@@ -866,9 +875,10 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		evidence: ToolResult[] | "journal",
 		signal: AbortSignal,
+		pending = saved.current.pending,
 	) {
 		for (;;) {
-			const inspect = inspection(saved, signal, evidence);
+			const inspect = inspection(saved, signal, evidence, pending);
 			const checked = await inspect.collect();
 			if (await inspect.unchanged()) return checked;
 		}
@@ -1148,9 +1158,12 @@ export function createAssignment(options: AssignmentOptions) {
 			}
 		}
 		let interrupted: AssignmentState | undefined;
-		async function changed(saved: AssignmentState) {
+		async function changed(
+			saved: AssignmentState,
+			pending?: RunState["pending"],
+		) {
 			if (!evidence.length && !prefix.length) return false;
-			const checked = await review(saved, evidence, controller.signal);
+			const checked = await review(saved, evidence, controller.signal, pending);
 			if (!checked.request && isDeepStrictEqual(checked.evidence, evidence))
 				return false;
 			evidence = checked.evidence;
@@ -1230,7 +1243,7 @@ export function createAssignment(options: AssignmentOptions) {
 						if (
 							saved.current.status === "running" &&
 							(next.status === "waiting" || next.status === "answered") &&
-							(await changed(saved))
+							(await changed(saved, next.pending))
 						)
 							return false;
 					} else if (command.kind === "correct") {

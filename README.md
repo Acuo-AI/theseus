@@ -712,7 +712,7 @@ Use the count only for questions it answers. A text match can occur in a heading
 
 For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. Return those messages directly as `history` from the engine’s `context` callback. Theseus keeps the checks for replayed selections private. Serializing the messages alone loses those checks. Reopen the session to rebuild them after a restart.
 
-Keep `fileBatches`, `fileInputs` and `fileDependencies` when saving a run. They record which calls were requested together, which file results the model saw for each request and which earlier runs supplied evidence. If the model uses a saved route to request a booking count, Theseus checks the original route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
+Keep `fileBatches`, `fileInputs`, `fileDependencies` and `fileTargets` when saving a run. They record which calls were requested together, which file results the model saw, which earlier runs supplied evidence and which files a path resolved to. A read with just `{ path }` gets the same checks on current bytes and permission as a selection. If the model uses a saved route to request a booking count, Theseus checks the route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
 
 This also applies when `selectTools` supplies the route through `previous` after a summary replaced the original exchange. Reusing the count to find a platform still requires the original route and the booking records. A refreshed route needs a fresh count. An observation offered in `previous` only affects later calls once the model sees it.
 
@@ -726,9 +726,11 @@ With the same worker, connection and current permission, a selected read keeps i
 
 Theseus rechecks selected reads before answer correction and before saving an answer. If you change a departure time after counting bookings for that time, read the new time and repeat the count. The run keeps the old records for recovery. The old time, the count and later lookups based on that count no longer supply facts for an answer. If an automatic summary included them, Theseus rebuilds the context from the remaining exchanges.
 
-Changing the departure time can leave a route from another file visible. If the model then requests a count for that route, replay still checks the route and the bookings. Calls requested together remain independent.
+The same rule applies when a file supplies a name, row number or sample size. For example, switching the active train from row two to row one makes the previous platform lookup unavailable even if the platform list hasn't changed. Read the new row before answering.
 
-If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection, even when the two calls used different paths to that file. Use `reader.verifyResult(result)` without history to check a current value.
+Request independent reads together. If the route and departure time arrive in the same batch, editing the time leaves the route available. If the model saw the time before asking for the route, it can request the route again after the edit. Theseus checks access again and saves the new read separately. A booking count for that route still depends on both the route and the bookings.
+
+If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection, even when the two calls used different paths to that file. For a path-only read, `history?.followingReads` can also identify a recorded reread of the same file after a competing save. Use `reader.verifyResult(result)` without history to check a current value.
 
 ### Connect a host to the permission menus
 
