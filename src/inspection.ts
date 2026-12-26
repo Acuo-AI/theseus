@@ -33,15 +33,14 @@ export function activeInspection() {
 
 export function reportUsage(usage: Usage) {
 	const current = shared[key]?.getStore();
-	if (!current?.request) return;
-	const counts = reported(usage);
-	if (counts) {
-		current.request.usage = { ...current.request.usage, ...counts };
-		current.changed?.();
-	}
+	if (current?.request) updateUsage(current.request, usage, current.changed);
 }
 
-function reported(usage: Usage) {
+function updateUsage(
+	target: { usage?: Usage },
+	usage: Usage,
+	changed?: () => void,
+) {
 	const counts: Usage = {};
 	for (const name of [
 		"inputTokens",
@@ -61,7 +60,10 @@ function reported(usage: Usage) {
 		)
 			counts[name] = value;
 	}
-	if (Object.keys(counts).length) return counts;
+	if (Object.keys(counts).length) {
+		target.usage = { ...target.usage, ...counts };
+		changed?.();
+	}
 }
 
 export function measuredModel(model: Model, source: Source = "host"): Model {
@@ -179,12 +181,10 @@ export class Inspection {
 		return {
 			observe: child.observe.bind(child),
 			reportUsage(usage: Usage) {
-				const counts = reported(usage);
-				if (counts) {
-					const target = task.requests.at(-1) ?? task;
-					target.usage = { ...target.usage, ...counts };
-					save();
-				}
+				const current = shared[key]?.getStore();
+				if (current?.run === child && current.request)
+					updateUsage(current.request, usage, current.changed);
+				else updateUsage(task.requests.at(-1) ?? task, usage, save);
 			},
 			finish: (result: MaintenanceReport["result"]): MaintenanceReport => {
 				task.result = result;
@@ -195,11 +195,13 @@ export class Inspection {
 					purpose,
 					result,
 					elapsed: task.end,
-					usage: structuredClone(
-						task.usage
-							? [task.usage]
-							: task.requests.flatMap((request) => request.usage ?? []),
-					),
+					get usage() {
+						return structuredClone(
+							task.usage
+								? [task.usage]
+								: task.requests.flatMap((request) => request.usage ?? []),
+						);
+					},
 				};
 			},
 		};

@@ -702,6 +702,133 @@ test("Stop affects only the reply and an expired grant cannot start the next ope
 	assert.equal(reply.text, privateWord);
 });
 
+test("the host keeps late charges separate for failed and cancelled work", async () => {
+	const reports: MaintenanceReport[] = [];
+	const price: (() => void)[] = [];
+	const completed = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const stop = new AbortController();
+	const owner = host(async function* () {
+		yield answer;
+	});
+	owner.maintenance = [1, 2].map((tokens) => ({
+		after: "answer",
+		owner: "reply",
+		purpose: "summary",
+		authorize: (_, access) => access,
+		async run(_, { reportUsage }) {
+			if (tokens === 1) reportUsage({ totalTokens: tokens });
+			price.push(() => reportUsage({ totalTokens: tokens, cost: tokens / 10 }));
+			if (tokens === 1) throw new Error(privateWord);
+			started.resolve();
+			await release.promise;
+		},
+	}));
+	const result = await runHost(owner, start, {
+		signal: stop.signal,
+		async onMaintenance(report) {
+			reports.push(report);
+			Object.freeze(report);
+			if (reports.length === 2) completed.resolve();
+			throw new Error(privateWord);
+		},
+	});
+	await started.promise;
+	stop.abort();
+	release.resolve();
+	await completed.promise;
+	assert.equal(result.kind, "candidate");
+	assert.deepEqual(
+		reports.map(({ result }) => result),
+		["failed", "cancelled"],
+	);
+	assert.deepEqual(
+		reports.map(({ usage }) => usage),
+		[[{ totalTokens: 1 }], []],
+	);
+	const expected = structuredClone(reports);
+	for (const [index, report] of expected.entries()) {
+		const tokens = index + 1;
+		report.usage = [{ totalTokens: tokens, cost: tokens / 10 }];
+	}
+	for (const send of price.reverse()) {
+		send();
+		send();
+	}
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.deepEqual(reports, expected);
+	assert.equal(result.text, privateWord);
+});
+
+test("late prices follow the original measured calls in a completed operation", async (t) => {
+	const scope = { ...directory(t), session: "prices" };
+	const reports: MaintenanceReport[] = [];
+	const completed = Promise.withResolvers<void>();
+	const callback = Promise.withResolvers<void>();
+	const prices = [3, 4].map((tokens) => ({
+		tokens,
+		release: Promise.withResolvers<void>(),
+		received: Promise.withResolvers<void>(),
+	}));
+	const owner = host(async function* () {
+		yield answer;
+	});
+	owner.maintenance = [
+		{
+			after: "answer",
+			owner: "independent",
+			signal,
+			purpose: "summary",
+			authorize: (_, access) => access,
+			async run(_, { reportUsage: charge }) {
+				for (const { tokens, release, received } of prices) {
+					const model = measuredModel(async function* () {
+						reportUsage({ totalTokens: tokens });
+						release.promise.then(() => {
+							charge({ cost: tokens / 100 });
+							charge({ cost: tokens / 100 });
+							received.resolve();
+						});
+						yield { kind: "candidate", text: privateWord };
+					});
+					for await (const event of model(turn, signal))
+						assert.equal(event.kind, "candidate");
+				}
+			},
+		},
+	];
+	const result = await recordRun(scope, owner, start, {
+		onMaintenance(report) {
+			reports.push(report);
+			completed.resolve();
+			return callback.promise;
+		},
+	});
+	assert.equal(result.kind, "candidate");
+	await completed.promise;
+	const before = lastRequest(scope);
+	const initial = structuredClone(reports[0]);
+	assert.deepEqual(
+		[...initial.usage],
+		[{ totalTokens: 3 }, { totalTokens: 4 }],
+	);
+	assert.ok(before?.maintenance?.[0]);
+	for (const [index, { release, received, tokens }] of prices.entries()) {
+		release.resolve();
+		await received.promise;
+		initial.usage[index].cost = tokens / 100;
+		before.maintenance[0].requests[index].usage = initial.usage[index];
+		assert.deepEqual(reports, [initial]);
+		assert.deepEqual(lastRequest(scope), before);
+	}
+	reports[0].usage[0].cost = 99;
+	assert.deepEqual(reports, [initial]);
+	assert.deepEqual(lastRequest(scope), before);
+	assert.match(describeUsage(measurements(scope)), /7 tokens.*\nCost 0\.07/);
+	callback.resolve();
+});
+
 test("a delayed provider receipt updates the closed request once and keeps the newer answer current", async (t) => {
 	const scope = { ...directory(t), session: "late" };
 	const receipt = Promise.withResolvers<void>();

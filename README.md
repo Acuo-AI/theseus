@@ -675,7 +675,9 @@ Stop cancels work owned by the reply. In the terminal, Ctrl+C at an empty prompt
 
 Optional work can outlive `close()` and the conversation. Give it its own resources. The script writes the result as soon as it’s ready. Open connections or timers can keep the process alive afterward. If work needs to survive the process itself, keep it with a durable host. Theseus keeps the saved answer and [recorded usage](docs/inspection.md) when you reopen the conversation. It won’t replay unfinished maintenance on its own.
 
-Pass `onMaintenance(report)` to `runHost` to receive the outcome, time from the start of the request and reported usage for each operation. The driver doesn’t wait for this callback. A failed title, summary or reporting callback leaves the delivered answer intact.
+Pass `onMaintenance(report)` to `runHost` to receive one report when each operation finishes. The driver doesn’t wait for this callback. A failed title, summary or reporting callback leaves the delivered answer intact.
+
+Keep the report for each operation. Its outcome and elapsed time stay fixed. Each read of `report.usage` gives you the charges reported so far. If a price arrives later, read `report.usage` again and replace the earlier totals for that operation. For example, a summary can show three tokens at completion and the same three tokens with a cost of 0.28 later. The callback runs once even if the provider sends that price twice.
 
 ### Dispatch a tool
 

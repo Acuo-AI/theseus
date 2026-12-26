@@ -9,6 +9,7 @@ import { assignmentFactory } from "../src/assignment-host.ts";
 import type { AssignmentOptions } from "../src/assignments.js";
 import { createHarness, type ToolResult } from "../src/index.ts";
 import type { Maintenance } from "../src/host.ts";
+import { lastRequest, recordAssignment } from "../src/inspection-store.ts";
 import { openSession } from "../src/sessions.ts";
 import { steer } from "../src/steering.ts";
 import {
@@ -118,6 +119,7 @@ function setup(t: TestContext) {
 		};
 	}
 	return {
+		directory,
 		ledger,
 		handler,
 		run,
@@ -138,6 +140,7 @@ test("correcting a request replaces its title work without restarting a separate
 	const stop = new AbortController();
 	const labels: string[] = [];
 	const answers: string[] = [];
+	const prices: (() => void)[] = [];
 	let separate = 0;
 	const active = env.run(
 		async function* ({ input }) {
@@ -162,8 +165,10 @@ test("correcting a request replaces its title work without restarting a separate
 					}
 					return signal;
 				},
-				run(request) {
+				run(request, { reportUsage }) {
 					if (request.kind === "start") labels.push(request.input);
+					reportUsage({ totalTokens: 2 });
+					prices.push(() => reportUsage({ cost: 0.02 }));
 				},
 			},
 			{
@@ -172,9 +177,11 @@ test("correcting a request replaces its title work without restarting a separate
 				signal: stop.signal,
 				purpose: "maintenance",
 				authorize: (_, signal) => signal,
-				async run(_, { signal }) {
+				async run(_, { signal, reportUsage }) {
 					separate++;
 					independent.resolve(signal);
+					reportUsage({ totalTokens: 3 });
+					prices.push(() => reportUsage({ cost: 0.28 }));
 					await release.promise;
 				},
 			},
@@ -190,23 +197,46 @@ test("correcting a request replaces its title work without restarting a separate
 			},
 		],
 	);
-	const result = active.start(guide);
-	const [before, other] = await Promise.all([
-		original.promise,
-		independent.promise,
-	]);
-	assert.equal(active.correct(change), true);
-	assert.equal(before.aborted, true);
-	assert.equal(other.aborted, false);
-	assert.equal((await result).answer, corrected);
+	const scope = { directory: env.directory, session: env.session.id };
+	const result = await recordAssignment(
+		scope,
+		"guide",
+		false,
+		stop.signal,
+		async () => {
+			const pending = active.start(guide);
+			const [before, other] = await Promise.all([
+				original.promise,
+				independent.promise,
+			]);
+			assert.equal(active.correct(change), true);
+			assert.equal(before.aborted, true);
+			assert.equal(other.aborted, false);
+			return pending;
+		},
+	);
+	assert.equal(result.answer, corrected);
 	release.resolve();
 	await setImmediate();
 	assert.deepEqual(labels, [[guide, change].join("\n")]);
 	assert.deepEqual(answers, [corrected]);
 	assert.equal(separate, 1);
-	assert.equal(other.aborted, false);
+	assert.equal((await independent.promise).aborted, false);
 	assert.deepEqual(env.progress, []);
 	env.reopen();
+	const saved = lastRequest(scope);
+	assert.ok(saved?.maintenance);
+	assert.deepEqual(
+		saved.maintenance.map((task) => task.result),
+		["cancelled", "completed", "completed", "failed"],
+	);
+	for (const price of prices.reverse()) {
+		price();
+		price();
+	}
+	saved.maintenance[1].usage = { totalTokens: 3, cost: 0.28 };
+	saved.maintenance[2].usage = { totalTokens: 2, cost: 0.02 };
+	assert.deepEqual(lastRequest(scope), saved);
 	assert.deepEqual(env.history(), [labels[0], corrected]);
 });
 

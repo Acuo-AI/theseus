@@ -76,14 +76,20 @@ export function createHost(
 			await until(() => existsSync(join(folder, "summary")));
 			input.text = "Obsolete reply";
 			append("summary 7");
-			reportUsage({ inputTokens: 5, outputTokens: 2, cost: 0.03 });
+			reportUsage({ inputTokens: 5, outputTokens: 2 });
+			if (previous) return reportUsage({ cost: 0.03 });
+			void until(() => existsSync(join(folder, "price"))).then(() => {
+				reportUsage({ cost: 0.03 });
+				reportUsage({ cost: 0.03 });
+				append("priced");
+			});
 		},
 	};
 	const tasks = [title, summary];
 	const close = order.close;
 	const closing = process.env.TEST_CLOSING;
+	if (process.env.TEST_DIRECT) delete order.assignment;
 	if (closing) {
-		if (process.env.TEST_DIRECT) delete order.assignment;
 		order.maintenance = [
 			{
 				...summary,
@@ -254,8 +260,16 @@ async function closing(client, result) {
 	}
 }
 
-async function resume(required, batches) {
+async function resume(required, batches, owner) {
 	const summaries = [];
+	const reports = [];
+	const prices = [];
+	const options = {
+		onMaintenance(report) {
+			reports.push(report);
+			throw new Error("Reporting failed.");
+		},
+	};
 	let service;
 	let ready = false;
 	const open = () => {
@@ -288,24 +302,50 @@ async function resume(required, batches) {
 		};
 		target.maintenance = [
 			{
+				after: "start",
+				owner: "independent",
+				signal: new AbortController().signal,
+				purpose: "title",
+				authorize: (_, signal) => signal,
+				run(_, { reportUsage }) {
+					reportUsage({ totalTokens: 4 });
+					prices.push(() => reportUsage({ cost: 0.02 }));
+				},
+			},
+			{
 				after: "answer",
-				owner: "reply",
+				owner,
+				...(owner === "independent" && {
+					signal: new AbortController().signal,
+				}),
 				purpose: "summary",
 				authorize: (_, signal) => signal,
-				run(input) {
+				run(input, { reportUsage }) {
 					summaries.push(input.text);
+					reportUsage({ totalTokens: 3 });
+					const price = () => reportUsage({ cost: 0.28 });
+					prices.push(price);
+					if (batches === 1) price();
 				},
 			},
 		];
 		return target;
 	};
 	const runId = "receipt";
-	const pending = await runHost(open(), {
-		kind: "start",
-		input: "Hold order 218.",
-		runId,
-	});
+	const pending = await runHost(
+		open(),
+		{
+			kind: "start",
+			input: "Hold order 218.",
+			runId,
+		},
+		options,
+	);
 	assert.equal(pending.report.status, "needs_approval");
+	await until(() => reports.length === 1);
+	assert.deepEqual(reports[0].usage, [{ totalTokens: 4 }]);
+	const title = structuredClone(reports[0]);
+	if (batches === 1) prices[0]();
 	assert.equal(service.changes, batches - 1);
 	const held = await runHost(open(), {
 		kind: "suspend",
@@ -314,14 +354,33 @@ async function resume(required, batches) {
 	});
 	assert.deepEqual(summaries, []);
 	ready = true;
-	const result = await runHost(open(), {
-		kind: "resume",
-		runId,
-		revision: held.revision,
-	});
+	const result = await runHost(
+		open(),
+		{
+			kind: "resume",
+			runId,
+			revision: held.revision,
+		},
+		options,
+	);
 	assert.equal(result.kind, "candidate");
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.deepEqual(summaries, batches === required ? ["Saved."] : []);
+	assert.equal(reports.length, summaries.length + 1);
+	const summary = reports[1] && structuredClone(reports[1]);
+	if (summary) {
+		assert.deepEqual(summary.usage, [
+			{ totalTokens: 3, ...(batches === 1 ? { cost: 0.28 } : {}) },
+		]);
+		summary.usage[0].cost = 0.28;
+	}
+	for (const price of prices.reverse()) {
+		price();
+		price();
+	}
+	title.usage[0].cost = 0.02;
+	assert.deepEqual(reports, summary ? [title, summary] : [title]);
+	assert.equal(result.text, "Saved.");
 	assert.equal(service.changes, batches);
 	assert.equal(service.attempts, batches);
 }
@@ -340,6 +399,7 @@ async function exercise(client, previous, interrupt = false) {
 			USERPROFILE: folder,
 			TEST_DELIVERY: folder,
 			TEST_PREVIOUS: previous ? "1" : "0",
+			TEST_DIRECT: client === "direct" ? "1" : "",
 			TEST_STOP_AFTER_ANSWER: client === "script" && !previous ? "1" : "0",
 			TEST_EXIT_AFTER_TITLE: client === "script" && interrupt ? "1" : "0",
 			NO_COLOR: "1",
@@ -474,8 +534,21 @@ async function exercise(client, previous, interrupt = false) {
 		await until(() => log().includes("title 4"));
 		if (previous) assert.equal(reported, undefined);
 		release("summary");
-		await done;
 		await until(() => log().includes("summary 7"));
+		if (!previous) {
+			if (client === "host") {
+				await until(() => reports.length === 2);
+				assert.deepEqual(reports[1].usage, [
+					{ inputTokens: 5, outputTokens: 2 },
+				]);
+			} else {
+				await until(() => inspect().includes("Maintenance finished"));
+				assert.match(inspect(), /Cost 0\.02/);
+			}
+			release("price");
+			await until(() => log().includes("priced"));
+		}
+		await done;
 		assert.equal(reported, answer);
 		assert.equal(log().filter((line) => line === "read").length, 1);
 		assert.deepEqual(
@@ -491,7 +564,13 @@ async function exercise(client, previous, interrupt = false) {
 					reports.map((item) => item.result),
 					["failed", "completed"],
 				);
-				assert.equal(reports.flatMap((item) => item.usage).length, 2);
+				assert.deepEqual(
+					reports.flatMap((item) => item.usage),
+					[
+						{ totalTokens: 4, cost: 0.02 },
+						{ inputTokens: 5, outputTokens: 2, cost: 0.03 },
+					],
+				);
 			}
 		} else if (!previous) {
 			await until(() => inspect().includes("Maintenance finished"));
@@ -520,6 +599,7 @@ async function exercise(client, previous, interrupt = false) {
 	} finally {
 		release("title");
 		release("summary");
+		release("price");
 		await next?.leave();
 		await worker?.leave();
 		rmSync(folder, { recursive: true, force: true });
@@ -531,12 +611,14 @@ if (import.meta.main) {
 	for (const client of ["host", "script", "terminal"])
 		await exercise(client, previous);
 	if (!previous) {
+		await exercise("direct", false);
 		await exercise("script", false, true);
 		await exercise("terminal", false, true);
 		for (const client of ["script", "terminal", "direct"])
 			for (const status of ["closed", "failed"]) await closing(client, status);
 		for (const batches of [1, 2])
 			for (const required of [batches, batches + 1])
-				await resume(required, batches);
+				for (const owner of ["reply", "independent"])
+					await resume(required, batches, owner);
 	}
 }
