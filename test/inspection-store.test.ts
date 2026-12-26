@@ -1043,9 +1043,21 @@ for (const required of [2, 3]) {
 				],
 			};
 		}
+		const accepted: string[] = [];
+		const snapshots: string[][] = [];
+		const observe = {
+			onEvent(event: Event) {
+				if (event.kind === "accepted")
+					accepted.push(...event.results.map(({ call }) => call.id));
+			},
+			notebook(results: ToolResult[]) {
+				snapshots.push(results.map(({ call }) => call.id));
+				return { lines: ledger.length, repeats: 0 };
+			},
+		};
 		let command: HostRequest = start;
 		for (const [index] of receipts.entries()) {
-			const pending = await recordRun(scope, open(), command);
+			const pending = await recordRun(scope, open(), command, observe);
 			assert.equal(pending.kind, "pending");
 			assert.equal(pending.report.status, "needs_approval");
 			assert.equal(lastRequest(scope)?.outcome, "needs_approval");
@@ -1060,9 +1072,14 @@ for (const required of [2, 3]) {
 			command = { kind: "resume", runId: start.runId, revision: held.revision };
 			assert.equal(ledger.length, index);
 		}
-		assert.equal((await recordRun(scope, open(), command)).kind, "candidate");
+		assert.equal(
+			(await recordRun(scope, open(), command, observe)).kind,
+			"candidate",
+		);
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		assert.deepEqual(ledger, ["0", "1"]);
+		assert.deepEqual(accepted, ledger);
+		assert.deepEqual(snapshots, [[], ["0"], ["0", "1"]]);
 		assert.deepEqual(summaries, required === 2 ? ["Saved."] : []);
 		const before = lastRequest(scope);
 		assert.equal(before?.resumes, 2);

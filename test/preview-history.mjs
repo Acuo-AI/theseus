@@ -180,7 +180,8 @@ function compare(copy, native, source) {
 		);
 	}
 	for (const file of [...fixtures, "notebook.mjs", "compaction.mjs"]) {
-		execFileSync(process.execPath, [file], { cwd: copy, stdio: "inherit" });
+		const args = file === "notebook.mjs" ? [file, "--previous"] : [file];
+		execFileSync(process.execPath, args, { cwd: copy, stdio: "inherit" });
 	}
 	const { traces, requests, writes, attempts } = actual;
 	const elapsedMs = { reference, current, resumed };

@@ -45,6 +45,8 @@ To compare with a retained install, copy `delivery.mjs`, `terminal-client.mjs` a
 
 Run `mise run test`. The [notebook tests](test/notebook.test.ts) reopen the service and the journal independently. The [installed exercise](test/notebook.mjs) uses the runtime-only install and a fresh home for each case. Compare line contents, attempts, receipts and lookups after each interruption. Check that a saved confirmation stays separate from a service receipt after the model connection drops. The loopback servers for both routes should see ordered tool outcomes without any receipt details or notebook history.
 
+Ask for Iris and Moss in one batch and in separate batches. Run `theseus inspect --last notebook` before and after recovering the second reply. The interrupted request has no answer times. With both receipts, expect two verified writes, one answer and both answer times. Reopening the answer must leave the measurements and service ledger unchanged.
+
 Try the [walkthrough](README.md#recover-an-interrupted-notebook-reply) in the installed preview. Use Ctrl+C at the first approval, then in a fresh demo at the second. Expect zero lines, then just Iris. Reopen a completed exercise and check that the counts stay put. With a host selected, verify that a conversation named `notebook` still opens with `theseus resume notebook --host ./orders.mjs`.
 
 ### First launch and diagnostics

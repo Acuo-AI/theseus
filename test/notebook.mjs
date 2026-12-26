@@ -18,6 +18,7 @@ import { text } from "node:stream/consumers";
 const root = mkdtempSync(join(tmpdir(), "notebook exercise "));
 const cli = resolve("node_modules/@acuo/theseus/.build/cli.js");
 const resume = ["resume", "notebook"];
+const inspect = ["inspect", "--last", "notebook"];
 const allow = "yes\nyes\n";
 const pair = ["Iris", "Moss"];
 const home = () => mkdtempSync(join(root, "home "));
@@ -279,6 +280,39 @@ async function offline() {
 	}
 }
 
+function checkAnswer(report, status) {
+	if (status !== 0) {
+		assert.match(
+			report,
+			status === 5
+				? /^Permission was denied\./
+				: /^A requested result is still unconfirmed\./,
+		);
+		assert.doesNotMatch(report, /Answered\.|First useful answer|Stable answer/);
+		return;
+	}
+	assert.match(report, /^Answered\./);
+	if (process.argv.includes("--previous")) return;
+	const times = [
+		"Last tool reply",
+		"Results accepted",
+		"First useful answer",
+		"Stable answer",
+		"Total",
+	].map((label) => {
+		const match = report.match(
+			new RegExp(`^${label} ([0-9]+(?:[.][0-9]+)?) ms$`, "m"),
+		);
+		assert.ok(match, report);
+		return Number(match[1]);
+	});
+	assert.deepEqual(
+		times,
+		times.toSorted((a, b) => a - b),
+	);
+	assert.equal(times[3], times[4]);
+}
+
 async function selectedModel() {
 	const requests = [];
 	let proposals;
@@ -319,11 +353,13 @@ async function selectedModel() {
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
 	try {
-		for (const [provider, lines, scenario] of [
+		for (const [provider, lines, scenario, sequential = false] of [
 			["local", pair, "saved"],
 			["openai", pair, "missing"],
 			["local", pair, "negative"],
-			["openai", pair, "sequential"],
+			["openai", pair, "lookup", true],
+			["local", pair, "missing", true],
+			["local", pair, "negative", true],
 			["local", undefined, "saved"],
 			["local", ["Iris", "Iris"], "saved"],
 			["local", ["Iris", "Iris"], "missing"],
@@ -332,7 +368,7 @@ async function selectedModel() {
 			["local", pair, "denied"],
 		]) {
 			requests.length = 0;
-			const sequential = scenario === "sequential";
+			const lookup = scenario === "lookup";
 			proposals = sequential ? lines.map((line) => [line]) : [lines];
 			const user = home();
 			const profile = join(user, ".theseus", "models.json");
@@ -355,7 +391,7 @@ async function selectedModel() {
 			const missing = scenario === "missing" || negative;
 			const denied = scenario === "denied";
 			if (missing) args.push("--recovery", "missing");
-			if (sequential) args.push("--recovery", "lookup");
+			if (lookup) args.push("--recovery", "lookup");
 			const lost = !denied && lines?.length === 2;
 			const status = denied ? 5 : lines === pair && !negative ? 0 : 1;
 			const first = await run(
@@ -368,8 +404,21 @@ async function selectedModel() {
 			if (lines) assert.match(first, /Add "Iris" to the notebook/);
 			const expected = denied ? [] : (lines ?? []);
 			const verified = missing ? 1 : expected.length;
-			check(user, expected, sequential ? 1 : verified);
+			check(user, expected, lookup ? 1 : verified);
 			const before = session(user);
+			if (sequential) {
+				assert.deepEqual(
+					before.state.results.map(({ outcome }) => outcome),
+					[{ kind: "effect", receipt: { text: "Iris", line: 1 } }],
+				);
+				assert.deepEqual(
+					before.state.pending.map(({ arguments: args }) => args.text),
+					["Moss"],
+				);
+				const pending = await run(user, inspect, 0);
+				checkAnswer(pending, 6);
+				assert.match(pending, /2 attempts {2}0 reads {2}1 verified write/);
+			}
 			if (lost) {
 				assert.equal(before.settings.connection.model, chosen.model);
 				assert.equal(before.settings.connection.url, chosen.url);
@@ -390,7 +439,10 @@ async function selectedModel() {
 						interrupted,
 						/verified the first "Iris".*Was "Iris" added a second time\?/,
 					);
-				else assert.match(interrupted, /verify "Moss"/);
+				else {
+					assert.match(interrupted, /verify "Moss"/);
+					assert.equal(interrupted.match(/verified "Iris"/g)?.length, 1);
+				}
 				check(user, expected, verified);
 				assert.equal(session(user).entries[1].kind, "confirmed");
 				assert.equal(session(user).entries[1].occurred, !negative);
@@ -401,10 +453,33 @@ async function selectedModel() {
 			if (status === 1) assert.match(answer, /didn't complete/);
 			if (lines && lines[0] === lines[1])
 				assert.match(answer, /Repeated writes 1/);
-			check(user, expected, verified, sequential ? 1 : 0);
+			check(user, expected, verified, lookup ? 1 : 0);
 			assert.equal(session(user).settings, undefined);
+			const report = await run(user, inspect, 0);
+			checkAnswer(report, status);
+			if (sequential) {
+				assert.match(report, /2 tool calls {2}2 attempts {2}0 reads/);
+				assert.match(report, /Notebook {2}2 lines {2}0 repeated writes/);
+				if (lookup) {
+					assert.match(report, /2 verified writes/);
+					assert.match(report, /recovered by checking the service/);
+					assert.deepEqual(
+						session(user).state.results.map(({ outcome }) => outcome),
+						pair.map((text, i) => ({
+							kind: "effect",
+							receipt: { text, line: i + 1 },
+						})),
+					);
+				} else assert.match(report, /1 verified write/);
+			}
 			const reopened = await run(user, resume, status, allow);
+			if (sequential) assert.equal(await run(user, inspect, 0), report);
 			for (const output of [answer, reopened]) {
+				if (lookup)
+					assert.match(
+						output,
+						/Attempts 2 +Verified changes 2 +Repeated writes 0 +Lookups 1/,
+					);
 				if (missing) {
 					assert.match(output, /Verified changes 1/);
 					assert.ok(
@@ -417,10 +492,16 @@ async function selectedModel() {
 				if (lost)
 					assert.ok(output.includes(`2. ${JSON.stringify(lines[1])}`), output);
 			}
-			check(user, expected, verified, sequential ? 1 : 0);
-			assert.equal(requests.length, missing || sequential ? 3 : lines ? 2 : 1);
+			check(user, expected, verified, lookup ? 1 : 0);
+			assert.equal(
+				requests.length,
+				lines ? 2 + Number(sequential) + Number(missing) : 1,
+			);
 			if (missing)
-				assert.deepEqual(requests[1].body.messages, requests[2].body.messages);
+				assert.deepEqual(
+					requests.at(-2).body.messages,
+					requests.at(-1).body.messages,
+				);
 			for (const { path, auth, body } of requests) {
 				assert.equal(path, "/v1/chat/completions");
 				assert.equal(

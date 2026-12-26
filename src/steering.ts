@@ -247,7 +247,18 @@ export function steer({
 					return;
 				}
 				if (event.kind === "unresolved") {
-					active.prior = event.evidence;
+					const accepted = new Map(
+						active.evidence.results.map((result) => [result.call.id, result]),
+					);
+					active.prior = [];
+					for (const result of event.evidence) {
+						if (result.runId === event.runId)
+							accepted.set(result.call.id, result);
+						else active.prior.push(result);
+					}
+					if (event.request.runId === event.runId)
+						accepted.delete(event.request.call.id);
+					active.evidence.results = [...accepted.values()];
 					yield { ...event, kind: "suspended" };
 					return;
 				}

@@ -186,10 +186,16 @@ async function recover() {
 		);
 		const inspect = [...last, "notebook"];
 		const before = await command(inspect);
+		assert.match(before, /^A requested result is still unconfirmed\./);
+		assert.doesNotMatch(before, /First useful answer|Stable answer/);
 		assert.match(before, /2 attempts {2}0 reads {2}1 verified write/);
 		assert.match(before, /reply missing/);
 		await command(["resume", "notebook"], 0, mode === "saved" ? "" : "yes\n");
 		const after = await command(inspect);
+		assert.match(
+			after,
+			/^Answered\.[\s\S]*First useful answer[\s\S]*Stable answer/,
+		);
 		assert.match(after, /2 attempts/);
 		assert.match(after, /2 lines {2}0 repeated writes/);
 		assert.match(after, /first failure, reply missing/);

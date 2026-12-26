@@ -330,6 +330,48 @@ test("stop during a pending decision removes the old approval and preserves the 
 	assert.deepEqual(env.ledger, []);
 });
 
+for (const sequential of [false, true]) {
+	test(`a restored approval counts each change once across ${sequential ? "two batches" : "one batch"}`, async (t) => {
+		const env = setup(t);
+		const moss = { description: iris.description, details: ["target Moss"] };
+		const calls = [action("Iris"), action("Moss", "second")];
+		const model: AssignmentOptions["model"] = async function* ({ results }) {
+			if (!results.length)
+				yield { kind: "calls", calls: sequential ? calls.slice(0, 1) : calls };
+			else if (results.length === 1)
+				yield { kind: "calls", calls: calls.slice(1) };
+			else {
+				assert.deepEqual(
+					results.map(({ call }) => call),
+					calls,
+				);
+				yield { kind: "candidate", text: "Added both lines." };
+			}
+		};
+		env.handler.authorize = ({ call }, signal) =>
+			call.id === "second" ? undefined : signal;
+		const pending = await env.run(model).start("Add Iris and Moss.");
+		assert.equal(pending.outcome, "needs_approval");
+		assert.equal(pending.effects, 1);
+		env.reopen();
+		const [before] = env.session.transcript();
+		assert.deepEqual(before.changes, [iris]);
+		assert.deepEqual(before.approval, moss);
+		env.handler.authorize = (_, signal) => signal;
+		const restored = await env.run(model).resume();
+		assert.equal(restored.outcome, "answered");
+		assert.equal(restored.effects, 2);
+		env.reopen();
+		const [after] = env.session.transcript();
+		assert.deepEqual(after.changes, [iris, moss]);
+		assert.equal(after.answer, "Added both lines.");
+		assert.deepEqual(
+			env.ledger.map(({ call }) => call),
+			calls,
+		);
+	});
+}
+
 test("a late receipt is reconciled once after restart and can't authorize a second write", async (t) => {
 	const env = setup(t);
 	const ready = Promise.withResolvers<void>();
@@ -465,6 +507,72 @@ test("a saved approval no longer shows an earlier change if the receipt expires 
 	assert.equal(suspended.approval, undefined);
 	assert.deepEqual(env.ledger, []);
 });
+
+for (const [index, name] of ["Iris", "Clover", "Rose"].entries()) {
+	test(`a restored correction shows each verified change once while ${name} is unconfirmed`, async (t) => {
+		const env = setup(t);
+		const ready = Promise.withResolvers<void>();
+		const calls = [
+			action("Clover"),
+			action("Rose", "second"),
+			action("Moss", "third"),
+		];
+		const changes = [
+			iris,
+			...calls.map(({ arguments: { target } }) => ({
+				description: iris.description,
+				details: [`target ${target}`],
+			})),
+		];
+		env.handler.authorize = ({ call }, signal) =>
+			call.id === "third" ? undefined : signal;
+		const model: AssignmentOptions["model"] = async function* (
+			{ input, results },
+			signal,
+		) {
+			if (input.includes(change)) {
+				const call = calls[results.length];
+				if (call) yield { kind: "calls", calls: [call] };
+				else yield { kind: "candidate", text: "Added all four lines." };
+			} else if (!results.length)
+				yield { kind: "calls", calls: [action("Iris")] };
+			else {
+				ready.resolve();
+				await new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+			}
+		};
+		const work = env.run(model);
+		const result = work.start(guide);
+		await ready.promise;
+		work.correct(change);
+		assert.equal((await result).outcome, "needs_approval");
+		env.reopen();
+		assert.deepEqual(env.session.transcript()[0].changes, changes.slice(0, 3));
+		const [expired] = env.ledger.splice(index, 1);
+		assert.ok(expired);
+		const paused = await env.run(model).resume();
+		assert.equal(paused.outcome, "unresolved");
+		assert.equal(paused.effects, 2);
+		env.reopen();
+		const [waiting] = env.session.transcript();
+		assert.deepEqual(waiting.changes, changes.slice(0, 3).toSpliced(index, 1));
+		assert.equal(waiting.approval, undefined);
+		assert.equal(waiting.answer, undefined);
+		env.ledger.splice(index, 0, expired);
+		env.handler.authorize = (_, signal) => signal;
+		const resumed = await env.run(model).resume();
+		assert.equal(resumed.outcome, "answered");
+		assert.equal(resumed.effects, 4);
+		env.reopen();
+		assert.deepEqual(env.session.transcript()[0].changes, changes);
+		assert.deepEqual(
+			env.ledger.map(({ call }) => call),
+			[action("Iris"), ...calls],
+		);
+	});
+}
 
 test("a corrected answer restores its earlier receipt before delivery without another write", async (t) => {
 	const env = setup(t);
