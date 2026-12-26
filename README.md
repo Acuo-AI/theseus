@@ -510,6 +510,10 @@ To request two identical writes, give them separate step IDs. Each call belongs 
 
 If Iris was added before Fern and a correction requires Fern first, the Iris receipt still proves that write. The step stays waiting with `outOfOrder: true` because the order wasn't met. Theseus reports the conflict and won't repeat the write. The same prerequisite checks apply to background submissions and pending calls when the host checks approval or resumes.
 
+For a background submission, put the original task in the step's operation. A correction to the reply's wording keeps that task, its prerequisites and any receipt. To submit a different task, update the operation. A separate planned submission gets a separate step ID.
+
+With `selectTools`, a read must still pass `current` before it can confirm a step or support a dependent action. An expired read can be replaced while other readings in the batch stay available. Keep the same selection policy on restart so the host can recheck each grant.
+
 If a file changes or a worker loses access to an earlier answer, the next request drops the affected observations. Steps that relied on those observations wait for fresh evidence. An existing receipt can still confirm a write without showing the arguments that came from the withdrawn source. Stop leaves the receipts in place and prevents the remaining steps from running.
 
 The model adapter receives `turn.checklist` with the current steps and their status. With the Theseus engine, use `modelMessages(turn, context)` once. The default `placement: "temporary"` adds the plan and confirmations after the rest of the request. With `"recorded"`, the definition precedes the first call and each confirmation follows its verified batch. The two placements use the same text. Neither inserts a checklist into the transcript, engine checkpoint or summary requests.

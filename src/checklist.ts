@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type {
+	EngineSession,
 	ModelContext,
 	ModelReply,
 	ToolCall,
@@ -25,7 +26,7 @@ export type ChecklistItem = Pick<
 };
 export type Checklist = {
 	steps: ChecklistStep[];
-	retired: Operation[];
+	retired: (Operation & { stepId?: string })[];
 	bindings?: Binding[];
 	placement: "recorded" | "temporary";
 };
@@ -53,7 +54,7 @@ const plan = z.strictObject({
 			expected: z.enum(["effect", "value"]).optional(),
 		}),
 	),
-	retired: z.array(operation),
+	retired: z.array(operation.extend({ stepId: label.optional() })),
 	bindings: z
 		.array(z.strictObject({ runId: label, callId: label, stepId: label }))
 		.optional(),
@@ -121,7 +122,10 @@ export function reviseChecklist(
 	if (previous) {
 		for (const old of [
 			...previous.retired,
-			...previous.steps.map((s) => s.operation),
+			...previous.steps.map(({ id, operation }) => ({
+				...operation,
+				stepId: id,
+			})),
 		]) {
 			if (
 				!next.some((s) => sameOperation(s.operation, old)) &&
@@ -137,6 +141,7 @@ export function workingChecklist(
 	checklist: Checklist,
 	results: ToolResult[],
 	runId: string,
+	requests: string[],
 ) {
 	const ordered = validateChecklist(checklist);
 	const bindings = new Map(
@@ -339,5 +344,46 @@ export function workingChecklist(
 	function permits(pending: ToolCall[]) {
 		return select(pending, true).calls.length === pending.length;
 	}
-	return { items, input, present, propose, answer, record, permits };
+	function background(call: ToolCall, argument: string) {
+		for (const text of requests) {
+			const attempt = { ...call, arguments: { [argument]: text } };
+			const steps = checklist.steps.filter((step) =>
+				sameOperation(step.operation, attempt),
+			);
+			if (steps.length) return { call: attempt, requested: steps.some(open) };
+			const prior = checklist.retired.find((operation) =>
+				sameOperation(operation, attempt),
+			);
+			if (!prior) continue;
+			const replacement = checklist.steps.find(
+				(step) =>
+					step.id === prior.stepId &&
+					step.operation.name === call.name &&
+					Object.keys(step.operation.arguments).length === 1 &&
+					typeof step.operation.arguments[argument] === "string",
+			);
+			return replacement
+				? {
+						call: { id: call.id, ...structuredClone(replacement.operation) },
+						requested: open(replacement),
+					}
+				: { call: attempt, requested: false };
+		}
+		return { call, requested: false };
+	}
+	return {
+		items,
+		input,
+		present,
+		propose,
+		answer,
+		record,
+		permits,
+		background,
+	};
 }
+
+export const activeChecklists = new WeakMap<
+	EngineSession,
+	ReturnType<typeof workingChecklist>
+>();

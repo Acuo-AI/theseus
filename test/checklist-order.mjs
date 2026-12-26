@@ -95,7 +95,12 @@ function fixture(placement, factory, settings = {}) {
 					call.id === settings.fail
 						? { kind: "failed", reason: "Unavailable" }
 						: call.name === "read"
-							? { kind: "value", value: "text ".repeat(settings.size ?? 1) }
+							? {
+									kind: "value",
+									value: settings.current
+										? "read:" + call.id
+										: "text ".repeat(settings.size ?? 1),
+								}
 							: {
 									kind: "effect",
 									receipt: { line: writes.push(call.arguments.text) },
@@ -118,7 +123,7 @@ function fixture(placement, factory, settings = {}) {
 			checklist: { placement, steps: () => plan },
 			recovery: { journal, handlers: () => handlers, read: proof },
 			async *model(turn, _, context) {
-				if (context.purpose === "compaction") {
+				if (context?.purpose === "compaction") {
 					summaries++;
 					assert.equal(turn.checklist, undefined);
 					yield answer;
@@ -129,17 +134,31 @@ function fixture(placement, factory, settings = {}) {
 						turn.checklist.map(({ id, status }) => [id, status]),
 					),
 				);
-				prompts.push(modelMessages(turn, context));
+				prompts.push(context ? modelMessages(turn, context) : turn.results);
 				yield next;
 			},
 		};
-		const routes = settings.background
-			? selectTools(options, () => ({
-					kind: "background",
-					tool: tools[2],
-					argument: "text",
-				}))
-			: options;
+		if (settings.native === false) delete options.engine;
+		const routes =
+			settings.current || settings.background
+				? selectTools(options, ({ runId }) =>
+						settings.background === true || settings.background === runId
+							? {
+									kind: "background",
+									tool: tools[2],
+									argument: "text",
+								}
+							: {
+									kind: "reads",
+									reads: [tools[1]],
+									current: settings.current,
+									answer:
+										settings.answer ??
+										((results) =>
+											results.map((item) => item.outcome.value).join(" ")),
+								},
+					)
+				: options;
 		const binding = { assignmentId: "order", store };
 		owner = factory
 			? assignmentFactory(routes)({
@@ -161,10 +180,10 @@ function fixture(placement, factory, settings = {}) {
 		assert.equal(report.status, "complete");
 		return send({ ...event, kind: "results", results: report.results }, reply);
 	}
-	const resume = async (event) => {
+	const resume = async (event, reply) => {
 		const suspended = await send({ ...event, kind: "suspend" });
 		reopen();
-		return send({ ...suspended, kind: "resume" });
+		return send({ ...suspended, kind: "resume" }, reply);
 	};
 	return {
 		send,
@@ -464,8 +483,223 @@ async function background(placement, factory) {
 	assert.deepEqual(older.writes, []);
 }
 
+async function renewal(placement, factory, targets, expired, native = true) {
+	const host = fixture(placement, factory, {
+		native,
+		current: ({ call }, signal) => (expired.includes(call.id) ? false : signal),
+	});
+	const requests = targets.map((name) => [name, operation("read", name)]);
+	const initial = await host.send(start, calls(...requests), [check]);
+	const again = await host.complete(initial, answer);
+	assert.equal(again.kind, "calls");
+	assert.deepEqual(
+		again.calls.map((call) => call.arguments.text),
+		expired,
+	);
+	assert.ok(await host.isCurrent(again));
+	host.reopen();
+	const pending = await host.resume(again);
+	assert.deepEqual(pending.pending, again.calls);
+	const done = await host.complete(pending, answer);
+	assert.equal(done.kind, "candidate");
+	assert.deepEqual(host.views.at(-1), { check: "completed" });
+	for (const id of expired) {
+		assert.ok(!done.text.includes("read:" + id));
+		assert.ok(!JSON.stringify(host.prompts.at(-1)).includes("read:" + id));
+	}
+	for (const call of again.calls)
+		assert.ok(done.text.includes("read:" + call.id));
+	host.reopen();
+	assert.equal((await host.retry(done)).text, done.text);
+	assert.equal(host.ledger.length, targets.length + expired.length);
+}
+
+async function interruptedRenewal(placement, factory) {
+	const grant = new AbortController();
+	const settings = {
+		current: ({ call }, signal) =>
+			["page", "cover"].includes(call.id) ? grant.signal : signal,
+		answer: (results) => {
+			grant.abort();
+			return results.map(({ outcome }) => outcome.value).join(" ");
+		},
+	};
+	const host = fixture(placement, factory, settings);
+	const first = await host.send(
+		start,
+		calls(["page", page], ["cover", operation("read", "cover")]),
+		[check],
+	);
+	const pending = await host.complete(first, answer);
+	assert.equal(pending.kind, "calls");
+	assert.deepEqual(
+		pending.calls.map((call) => call.arguments.text),
+		["page", "cover"],
+	);
+	const saved = host.saved();
+	const copy = fixture(placement, factory, settings);
+	assert.ok(copy.seed(saved));
+	copy.ledger.push(...structuredClone(host.ledger));
+	const corrected = await copy.send(
+		correction(pending, "again"),
+		calls(["current", page]),
+	);
+	assert.equal((await copy.dispatch(pending)).status, "stale");
+	assert.deepEqual(copy.views.at(-1), { check: "open" });
+	const changed = await copy.complete(corrected, answer);
+	assert.equal(changed.text, "read:current");
+	assert.doesNotMatch(JSON.stringify(copy.prompts), /read:page|read:cover/);
+	assert.deepEqual(host.saved(), saved);
+	const resumed = await host.resume(pending);
+	const original = await host.complete(resumed, answer);
+	assert.equal(original.kind, "candidate");
+	assert.doesNotMatch(original.text, /read:page|read:cover/);
+	assert.equal(host.ledger.length, 4);
+	assert.equal(copy.ledger.length, 3);
+}
+
+async function changedRoute(placement, factory, withdraw) {
+	const grant = new AbortController();
+	const settings = {
+		current: () => grant.signal,
+		background: "background",
+	};
+	const host = fixture(placement, factory, settings);
+	const first = await host.send(start, calls(["page", page]), [check]);
+	const ready = await host.complete(first, answer);
+	assert.equal(ready.text, "read:page");
+	if (withdraw) grant.abort();
+	host.reopen();
+	assert.equal(await host.isCurrent(ready), !withdraw);
+	assert.equal(
+		(await host.retry(ready))?.text,
+		withdraw ? undefined : ready.text,
+	);
+	const changed = await host.send(correction(ready, "background"), undefined, [
+		check,
+		step("send", submit, ["check"]),
+	]);
+	if (withdraw) {
+		assert.equal(changed.kind, "candidate");
+		assert.match(changed.text, /Still open/);
+		assert.deepEqual(host.writes, []);
+	} else {
+		assert.deepEqual(changed.calls[0].arguments, submit.arguments);
+		await host.complete(await host.resume(changed));
+		assert.deepEqual(host.writes, [submit.arguments.text]);
+	}
+}
+
+async function selectedApproval(placement, factory, during) {
+	const access = new AbortController();
+	const config = {
+		current: ({ call }, signal) =>
+			call.id === "page" ? access.signal : signal,
+	};
+	const host = fixture(placement, factory, config);
+	const steps = [check, step("submit", submit, ["check"])];
+	const read = await host.send(start, calls(["page", page]), steps);
+	const ready = await host.complete(read, calls(["send", submit]));
+	assert.equal(ready.kind, "calls");
+	assert.ok(await host.isCurrent(ready));
+	host.reopen();
+	if (during) config.authorize = () => access.abort();
+	else access.abort();
+	assert.equal((await host.dispatch(ready)).status, "stale");
+	assert.equal(await host.isCurrent(ready), false);
+	assert.deepEqual(host.writes, []);
+	const fresh = await host.resume(ready, calls(["new", page]));
+	assert.equal(fresh.kind, "calls");
+	assert.deepEqual(
+		fresh.calls.map((call) => call.name),
+		["read"],
+	);
+	const allowed = await host.complete(fresh, calls(["ok", submit]));
+	assert.equal(allowed.kind, "calls");
+	const done = await host.complete(allowed, answer);
+	assert.equal(done.kind, "candidate");
+	assert.deepEqual(host.writes, [submit.arguments.text]);
+}
+
+async function wording(placement, factory, prerequisite) {
+	const host = fixture(placement, factory, { background: true });
+	const steps = prerequisite
+		? [check, step("send", submit, ["check"])]
+		: [step("send", submit)];
+	let prior = await host.send(start, undefined, steps);
+	if (!prerequisite) prior = await host.complete(prior);
+	assert.equal(prior.kind, "candidate");
+	host.reopen();
+	const same = await host.send({
+		...correction(prior, "wording"),
+		input: "Keep the task. Use one sentence.",
+	});
+	assert.equal(same.kind, "candidate");
+	assert.deepEqual(host.writes, prerequisite ? [] : [submit.arguments.text]);
+	if (prerequisite) assert.match(same.text, /Still open/);
+	host.reopen();
+	assert.equal((await host.retry(same)).text, same.text);
+	const change = correction(same, "new-request");
+	const changed = await host.send(change, undefined, [
+		step("send", operation("submit", change.input)),
+	]);
+	assert.equal(changed.kind, "calls");
+	assert.deepEqual(changed.calls[0].arguments, { text: change.input });
+	const completed = await host.complete(await host.resume(changed));
+	const alternate = operation("submit", "Read the cover.");
+	const edited = await host.send(correction(completed, "other"), undefined, [
+		step("send", alternate),
+	]);
+	assert.deepEqual(edited.calls[0].arguments, alternate.arguments);
+	const latest = await host.complete(edited);
+	host.reopen();
+	const final = await host.send(correction(latest, "clarify"));
+	assert.equal(final.kind, "candidate");
+	assert.deepEqual(host.writes, [
+		...(prerequisite ? [] : [submit.arguments.text]),
+		change.input,
+		alternate.arguments.text,
+	]);
+}
+
+async function independent(placement, factory) {
+	const host = fixture(placement, factory, { background: true });
+	const call = await host.send(start, undefined, [
+		step("other", operation("submit", "Independent request.")),
+	]);
+	assert.deepEqual(call.calls[0].arguments, submit.arguments);
+	await host.complete(call);
+	assert.deepEqual(host.writes, [submit.arguments.text]);
+	const pair = fixture(placement, factory, { background: true });
+	const initial = await pair.send(start, undefined, [
+		step("one", submit),
+		step("two", submit, ["one"]),
+	]);
+	const next = await pair.complete(initial);
+	const done = await pair.complete(await pair.resume(next));
+	assert.equal(done.kind, "candidate");
+	assert.deepEqual(pair.writes, [submit.arguments.text, submit.arguments.text]);
+}
+
 for (const placement of ["recorded", "temporary"]) {
 	for (const factory of [false, true]) {
+		await renewal(placement, factory, ["page"], ["page"]);
+		await renewal(
+			placement,
+			factory,
+			["page", "cover"],
+			["page", "cover"],
+			false,
+		);
+		await interruptedRenewal(placement, factory);
+		await independent(placement, factory);
+		for (const expired of [["page"], ["cover"], ["page", "cover"]])
+			await renewal(placement, factory, ["page", "cover"], expired);
+		for (const condition of [false, true]) {
+			await changedRoute(placement, factory, condition);
+			await selectedApproval(placement, factory, condition);
+			await wording(placement, factory, condition);
+		}
 		await copies(placement, factory, false);
 		await copies(placement, factory, true);
 		await partialClaim(placement, factory);

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { activeChecklists, type workingChecklist } from "./checklist.ts";
 import {
 	copyContext,
 	fileEvidenceModel,
@@ -89,6 +90,7 @@ type Choose = (request: Request & { runId: string }) => Selection | undefined;
 type Reads = Extract<Selection, { kind: "reads" }>;
 type Decision = Exclude<ModelReply, { kind: "progress" }>;
 type Plan = {
+	checklist?: ReturnType<typeof workingChecklist>;
 	verify: Adapters["verifyResult"];
 	previous: ReturnType<typeof trackSelections>;
 	evidence?: ToolResult[];
@@ -126,16 +128,25 @@ function delegate(
 	turn: Turn,
 	{ tool, argument }: Extract<Selection, { kind: "background" }>,
 	originalTools: readonly Tool[],
+	checklist?: Plan["checklist"],
 ): ModelReply {
-	const call = {
+	const generated = {
 		id: randomUUID(),
 		name: tool.name,
 		arguments: { [argument]: turn.input },
 	};
-	const result = turn.results.find((result) => sameRequest(result.call, call));
+	const request = checklist?.background(generated, argument);
+	const call = request?.call ?? generated;
+	const result = turn.results.findLast((result) =>
+		sameRequest(result.call, call),
+	);
 	const tools = result ? originalTools : turn.tools;
 	const matches = tools.some((entry) => isDeepStrictEqual(entry, tool));
-	if (!result && matches && validateBatch(turn, [call]))
+	if (
+		(!result || (request?.requested && result.outcome.kind === "effect")) &&
+		matches &&
+		validateBatch(turn, [call])
+	)
 		return { kind: "calls", calls: [call] };
 	return {
 		kind: "candidate",
@@ -512,7 +523,7 @@ async function selectedModel(
 			return;
 		}
 		if (options.kind === "background") {
-			yield delegate(turn, options, originalTools);
+			yield delegate(turn, options, originalTools, plan.checklist);
 			return;
 		}
 		let next = prepared;
@@ -609,6 +620,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 		const expired = session && filePresentation(session)?.expired;
 		const { options, verify, previous } = selections(session, turn, signal);
 		const plan: Plan = {
+			checklist: session && activeChecklists.get(session),
 			verify,
 			previous,
 			group: group.filter((call) => {
@@ -628,7 +640,7 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			repeated: [],
 			grants: [],
 		};
-		const next = await selectedModel(
+		const prepared = await selectedModel(
 			turn,
 			original.tools,
 			model,
@@ -636,6 +648,13 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			signal,
 			plan,
 		);
+		const propose = plan.checklist?.propose;
+		const next: Model = propose
+			? async function* (turn, step, context) {
+					for await (const reply of prepared(turn, step, context))
+						yield context?.purpose === "compaction" ? reply : propose(reply);
+				}
+			: prepared;
 		if (!engine && session?.checkHistory && !(await session.checkHistory())) {
 			yield { kind: "candidate", text: unavailableFile };
 			return;

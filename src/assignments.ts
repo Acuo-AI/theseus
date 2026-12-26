@@ -5,6 +5,7 @@ import {
 } from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
+	activeChecklists,
 	reviseChecklist,
 	validateChecklist,
 	workingChecklist,
@@ -60,6 +61,7 @@ import {
 	observeReceipts,
 } from "./recovery.ts";
 import { workerChecks, type WorkerStore } from "./worker-inputs.ts";
+import { selectedRead } from "./selection-checkpoint.ts";
 import {
 	createRecoverableDispatcher,
 	type PendingEvent,
@@ -288,6 +290,8 @@ function withEvidence(
 	return { ...context, messages };
 }
 
+const correction = "\n\nCorrection (takes precedence over earlier wording)\n";
+
 function projectChecklist(saved: AssignmentState, evidence: ToolResult[]) {
 	if (!saved.checklist) return;
 	const files = fileView(saved.current);
@@ -296,7 +300,19 @@ function projectChecklist(saved: AssignmentState, evidence: ToolResult[]) {
 			result.outcome.kind === "effect" ||
 			(files.eligible(result) && !actionRecord(result)),
 	);
-	return workingChecklist(saved.checklist, proof, saved.current.runId);
+	const attempts = [...saved.previous, saved.current];
+	const inputs = attempts.flatMap(({ input }, index) => {
+		const prior = index && attempts[index - 1].input + correction;
+		return prior && input.startsWith(prior)
+			? [input.slice(prior.length), input]
+			: [input];
+	});
+	return workingChecklist(
+		saved.checklist,
+		proof,
+		saved.current.runId,
+		inputs.reverse(),
+	);
 }
 
 function assignmentEngine(
@@ -311,6 +327,7 @@ function assignmentEngine(
 	const continued: Engine = async function* (turn, model, signal, session) {
 		const combined = AbortSignal.any([signal, local]);
 		const plan = checklist?.();
+		if (session && plan) activeChecklists.set(session, plan);
 		if (session && plan?.input.length) session.additionalInput = plan.input;
 		const prior = turn.results.slice(0, restored).map(visible);
 		const replies = engine(
@@ -519,9 +536,19 @@ export function createAssignment(options: AssignmentOptions) {
 		saved: AssignmentState,
 		evidence: ToolResult[],
 		signal: AbortSignal,
+		refreshing?: Set<string>,
 	) {
 		const attempts = [...saved.previous, saved.current];
-		if (!checks && !hasFileReads(evidence) && !attempts.some(usesFiles))
+		const selected =
+			saved.checklist && evidence.some((item) => item.outcome.kind === "value")
+				? readAccess(adapters.engine, saved.current, signal)
+				: undefined;
+		if (
+			!selected &&
+			!checks &&
+			!hasFileReads(evidence) &&
+			!attempts.some(usesFiles)
+		)
 			return evidence;
 		const identity = (result: ToolResult) =>
 			JSON.stringify([result.runId, result.call.id]);
@@ -531,11 +558,16 @@ export function createAssignment(options: AssignmentOptions) {
 		const available = new Set<string>();
 		const local = new Set(attempts.map((item) => item.runId));
 		const verifyInput = externalInputs(saved, signal);
-		const authorize = readAccess(adapters.engine, saved.current, signal);
+		const authorize =
+			selected ?? readAccess(adapters.engine, saved.current, signal);
 		const keep = new Map<ToolResult, ToolResult>();
 		for (const run of attempts) {
 			const state = withPending(await originalGroups(run), evidence);
 			const view = fileView(state);
+			const previous =
+				selected && run !== saved.current
+					? readAccess(adapters.engine, run, signal)
+					: undefined;
 			for (const [index, result] of state.results.entries()) {
 				const item = verified.get(identity(result));
 				if (!item || !isDeepStrictEqual(item.call, result.call)) continue;
@@ -547,17 +579,31 @@ export function createAssignment(options: AssignmentOptions) {
 					keep.set(item, item);
 					continue;
 				}
-				if (isFileRead(result)) {
+				if (
+					isFileRead(result) ||
+					(selected && result.outcome.kind === "value" && !actionRecord(result))
+				) {
 					const tool = run.tools.find((tool) => tool.name === result.call.name);
 					if (
 						!tool ||
 						!saved.current.tools.some((entry) =>
 							isDeepStrictEqual(entry, tool),
 						) ||
-						(recovery?.mayShowResult && !recovery.mayShowResult(tool)) ||
-						(authorize && !(await authorize(result, tool)))
+						(recovery?.mayShowResult && !recovery.mayShowResult(tool))
 					)
 						continue;
+					if (
+						(authorize && !(await authorize(item, tool))) ||
+						(previous && !(await previous(item, tool)))
+					) {
+						if (
+							selected &&
+							run === saved.current &&
+							selectedRead(state.checkpoint, item.call)
+						)
+							refreshing?.add(item.call.id);
+						continue;
+					}
 				}
 				const sources = view.origins(index);
 				for (const key of sources ?? [])
@@ -957,6 +1003,7 @@ export function createAssignment(options: AssignmentOptions) {
 		recheck?: ToolResult[] | "journal",
 		pendingCalls?: RunState["pending"],
 	) {
+		const refreshing = new Set<string>();
 		const snapshots: {
 			runId: string;
 			offset: number;
@@ -1063,7 +1110,10 @@ export function createAssignment(options: AssignmentOptions) {
 				for (const result of checked?.results ?? []) {
 					if (!evidence.includes(result)) evidence.push(result);
 				}
-				return { evidence: await supported(saved, evidence, signal), request };
+				return {
+					evidence: await supported(saved, evidence, signal, refreshing),
+					request,
+				};
 			}
 			const attempts = [...saved.previous];
 			if (saved.previous.length || saved.restored || saved.checklist)
@@ -1146,7 +1196,7 @@ export function createAssignment(options: AssignmentOptions) {
 				}
 			}
 			return {
-				evidence: await supported(saved, evidence, signal),
+				evidence: await supported(saved, evidence, signal, refreshing),
 				request: undefined,
 			};
 		}
@@ -1162,7 +1212,7 @@ export function createAssignment(options: AssignmentOptions) {
 						),
 				),
 			async collect(retry?: ToolRequest) {
-				const checked = await collect(retry);
+				const checked = { ...(await collect(retry)), refreshing };
 				const allowed = recovery?.mayShowResult;
 				if (!saved.checklist || !allowed) return checked;
 				const evidence = checked.evidence.filter(
@@ -1494,10 +1544,7 @@ export function createAssignment(options: AssignmentOptions) {
 				kind: "start",
 				version: protocolVersion,
 				runId: command.nextRunId,
-				input:
-					input +
-					"\n\nCorrection (takes precedence over earlier wording)\n" +
-					command.input,
+				input: input + correction + command.input,
 				instructions,
 				tools,
 			};
@@ -1575,7 +1622,12 @@ export function createAssignment(options: AssignmentOptions) {
 				);
 				if (
 					count > prefix.length &&
-					!sameEvidence(currentEvidence, view(current))
+					!sameEvidence(
+						currentEvidence,
+						view(current).filter(
+							(item) => !verified.refreshing.has(item.call.id),
+						),
+					)
 				) {
 					rebuild = true;
 					prefix = current.results;
@@ -1588,7 +1640,12 @@ export function createAssignment(options: AssignmentOptions) {
 			saved: AssignmentState,
 			pending?: RunState["pending"],
 		) {
-			if (!evidence.length && !prefix.length) return false;
+			if (
+				!evidence.length &&
+				!prefix.length &&
+				!(saved.checklist && saved.current.results.length)
+			)
+				return false;
 			const checked = await review(saved, evidence, controller.signal, pending);
 			if (!checked.request && sameEvidence(checked.evidence, evidence))
 				return false;
@@ -1721,7 +1778,9 @@ export function createAssignment(options: AssignmentOptions) {
 						proposal = saved.proposal;
 					else if (
 						(next.status === "waiting" || next.status === "answered") &&
-						(evidence.length || prefix.length)
+						(evidence.length ||
+							prefix.length ||
+							(checklist && next.results.length))
 					) {
 						proposal = { evidence: previousEvidence() };
 						const hidden = withheld(evidence);
@@ -1869,7 +1928,15 @@ export function createAssignment(options: AssignmentOptions) {
 				const checked = await inspect.collect(requested);
 				evidence = checked.evidence;
 				unresolved = checked.request;
-				if (unresolved || !sameEvidence(view(saved.current), retained())) {
+				if (
+					unresolved ||
+					!sameEvidence(
+						view(saved.current).filter(
+							(item) => !checked.refreshing.has(item.call.id),
+						),
+						retained(),
+					)
+				) {
 					interrupted = saved;
 					break;
 				}
