@@ -43,6 +43,8 @@ export type InspectionOwner = InspectionScope & {
 	preparation?: Inspection;
 };
 
+const timeout = 5000;
+
 function path({ directory, project }: InspectionScope) {
 	const root = directory ?? join(homedir(), ".theseus", "sessions");
 	const key = createHash("sha256")
@@ -56,8 +58,9 @@ function read(scope: InspectionScope, query: string, ...values: string[]) {
 		return [];
 	const file = path(scope);
 	if (!existsSync(file)) return [];
-	const db = new DatabaseSync(file, { readOnly: true });
+	const db = new DatabaseSync(file, { readOnly: true, timeout });
 	try {
+		db.exec("BEGIN");
 		const table = db.prepare(
 			"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
 		);
@@ -67,30 +70,35 @@ function read(scope: InspectionScope, query: string, ...values: string[]) {
 		const receipts = table.get("late_usage")
 			? db.prepare("SELECT request,usage FROM late_usage WHERE run=?")
 			: undefined;
-		return db
+		const rows = db
 			.prepare(query)
 			.all(...values)
-			.map((row) => {
-				const facts = record.parse(JSON.parse(String(row.facts)));
-				const late = new Map(
-					receipts?.all(row.run).map(({ request, usage }) => [request, usage]),
+			.map(({ run, facts }) => ({
+				facts,
+				receipts: receipts?.all(run),
+				jobs: tasks?.all(run),
+			}));
+		db.exec("COMMIT");
+		return rows.map((row) => {
+			const facts = record.parse(JSON.parse(String(row.facts)));
+			const late = new Map(
+				row.receipts?.map(({ request, usage }) => [request, usage]),
+			);
+			for (const request of facts.requests) {
+				const receipt = request.id && late.get(request.id);
+				if (receipt)
+					request.usage = {
+						...request.usage,
+						...usage.parse(JSON.parse(String(receipt))),
+					};
+				delete request.id;
+			}
+			if (row.jobs?.length)
+				facts.maintenance = row.jobs.map((job) =>
+					maintenanceRecord.parse(JSON.parse(String(job.facts))),
 				);
-				for (const request of facts.requests) {
-					const receipt = request.id && late.get(request.id);
-					if (receipt)
-						request.usage = {
-							...request.usage,
-							...usage.parse(JSON.parse(String(receipt))),
-						};
-					delete request.id;
-				}
-				const jobs = tasks?.all(row.run);
-				if (jobs?.length)
-					facts.maintenance = jobs.map((job) =>
-						maintenanceRecord.parse(JSON.parse(String(job.facts))),
-					);
-				return facts;
-			});
+			return facts;
+		});
 	} finally {
 		db.close();
 	}
@@ -128,7 +136,7 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			0o600,
 		),
 	);
-	const db = new DatabaseSync(file, { timeout: 5000 });
+	const db = new DatabaseSync(file, { timeout });
 	try {
 		db.exec(`CREATE TABLE IF NOT EXISTS reports (
 			position INTEGER PRIMARY KEY,
@@ -176,7 +184,7 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 		function write(action: (connection: DatabaseSync) => void) {
 			if (db.isOpen) return action(db);
 			if (!existsSync(file)) return;
-			const connection = new DatabaseSync(file, { timeout: 5000 });
+			const connection = new DatabaseSync(file, { timeout });
 			try {
 				action(connection);
 			} finally {

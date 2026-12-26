@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { Worker } from "node:worker_threads";
 import {
 	inspectionActions,
 	inspectCommand,
@@ -829,7 +831,30 @@ test("late prices follow the original measured calls in a completed operation", 
 	callback.resolve();
 });
 
-test("a delayed provider receipt updates the closed request once and keeps the newer answer current", async (t) => {
+async function duringUpdate<T>(directory: string, action: () => T) {
+	const file = readdirSync(directory, {
+		encoding: "utf8",
+		recursive: true,
+	}).find((path) => path.endsWith("inspection.sqlite"));
+	assert.ok(file);
+	const writer = new Worker(
+		new URL("./inspection-writer.ts", import.meta.url),
+		{
+			workerData: join(directory, file),
+		},
+	);
+	const closed = once(writer, "exit");
+	try {
+		await once(writer, "message");
+		writer.postMessage("release");
+		return await action();
+	} finally {
+		const [code] = await closed;
+		assert.equal(code, 0);
+	}
+}
+
+test("a delayed provider receipt survives concurrent inspection and keeps the newer answer current", async (t) => {
 	const scope = { ...directory(t), session: "late" };
 	const receipt = Promise.withResolvers<void>();
 	const reported = Promise.withResolvers<void>();
@@ -850,7 +875,7 @@ test("a delayed provider receipt updates the closed request once and keeps the n
 		}),
 		start,
 	);
-	const first = lastRequest(scope);
+	const first = await duringUpdate(scope.directory, () => lastRequest(scope));
 	assert.deepEqual(first?.requests[0].usage, { totalTokens: 6 });
 	await recordRun(
 		scope,
@@ -860,9 +885,13 @@ test("a delayed provider receipt updates the closed request once and keeps the n
 		{ ...start, runId: "new" },
 	);
 	const second = lastRequest(scope);
-	receipt.resolve();
-	await reported.promise;
-	const records = measurements(scope);
+	await duringUpdate(scope.directory, () => {
+		receipt.resolve();
+		return reported.promise;
+	});
+	const records = await duringUpdate(scope.directory, () =>
+		measurements(scope),
+	);
 	assert.deepEqual(lastRequest(scope), second);
 	assert.equal(records[0].stableAnswer, first?.stableAnswer);
 	assert.equal(records[0].outcome, "answered");

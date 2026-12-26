@@ -1,9 +1,51 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { Editor, readKeys, wrap } from "../src/terminal-editor.ts";
 import { branding, display, logo, frame } from "../src/terminal-view.ts";
+
+test("the terminal fixture gives each step its own wait and reports a stalled prompt", async () => {
+	const client = new URL("./terminal-client.mjs", import.meta.url);
+	const { startTerminal } = await import(client.href);
+	const script = `
+		process.stdin.setEncoding("utf8")
+		process.stdin.on("data", value => {
+			if (value === "end") process.exit(0)
+			process.stdout.write(value)
+		})
+		process.stdout.write("Ready.")
+	`;
+	const session = startTerminal(process.execPath, ["-e", script], {
+		timeout: 5000,
+	});
+	try {
+		await session.see("Ready.");
+		for (const marker of ["Question", "Answer", "Ctrl+D to exit."]) {
+			await delay(1800);
+			assert.equal(await session.see(marker, marker), marker);
+		}
+		session.send("end");
+		assert.equal(
+			await session.finish(0),
+			"Ready.QuestionAnswerCtrl+D to exit.",
+		);
+	} finally {
+		await session.close();
+	}
+	const stalled = startTerminal(process.execPath, ["-e", script], {
+		timeout: 200,
+	});
+	try {
+		await assert.rejects(
+			stalled.see("Receipt"),
+			/Missing Receipt.*Step exceeded 200 ms\. Exit status .*signal/,
+		);
+	} finally {
+		await stalled.close();
+	}
+});
 
 test("editing moves by grapheme and line, including wide characters", () => {
 	const editor = new Editor();

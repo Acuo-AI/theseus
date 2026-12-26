@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
+import { startTerminal } from "./terminal-client.mjs";
 
 const palette = new Set([
 	"0",
@@ -88,42 +86,20 @@ export async function terminal(options, args, mode, visit) {
 					String(width),
 					resolve("node_modules/.bin/theseus"),
 				];
-	const child = spawn(program, [...argv, ...args], { ...options, env });
-	let output = "";
-	let errors = "";
-	let position = 0;
-	child.stdout.setEncoding("utf8").on("data", (data) => (output += data));
-	child.stderr.setEncoding("utf8").on("data", (data) => (errors += data));
-	const closed = once(child, "close");
-	const send = (keys) => child.stdin.write(keys);
-	async function see(marker, keys) {
-		if (keys) send(keys);
-		let index = output.indexOf(marker, position);
-		while (index === -1) {
-			assert.ok(
-				child.exitCode === null && child.signalCode === null,
-				`Missing ${marker} in ${stripVTControlCharacters(output.slice(position))} ${errors}`,
-			);
-			await delay(10);
-			index = output.indexOf(marker, position);
-		}
-		const start = position;
-		position = index + marker.length;
-		return output.slice(start, position);
-	}
+	const session = startTerminal(program, [...argv, ...args], {
+		...options,
+		env,
+	});
 	try {
-		await visit(see);
-		send("\x04");
-		const [code] = await closed;
-		assert.equal(code, 0, errors);
-		assert.equal(errors, "");
+		await visit(session.see);
+		session.send("\x04");
+		const output = await session.finish(0);
+		assert.equal(session.errors, "");
 		assert.ok(output.endsWith("\x1b[?2004l\x1b[?25h\x1b[?1049l"));
 		assert.ok(!output.includes("\x1b]"));
 		mark(output, mode);
 		return output;
 	} finally {
-		child.stdin.end();
-		if (child.exitCode === null && child.signalCode === null) child.kill();
-		await closed;
+		await session.close();
 	}
 }
