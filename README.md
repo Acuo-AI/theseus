@@ -960,6 +960,8 @@ The saved assignment keeps its original parent. A `resumed` event can carry the 
 
 If you stopped after `accepted`, resume the worker without submitting those results again. A corrected request checks the earlier results it used along with its own accepted work. If an earlier receipt no longer verifies, use `retryReceipt` on the `unresolved` event to check the original operation. A new verified receipt updates that batch without repeating later work.
 
+The worker also checks a handoff saved in the journal before the first `results` command. When a reply was lost, a verified receipt covers the same tool and arguments even if the model proposes a new call ID. Use `applies` to decide whether that change still counts toward the request. A separate assignment can make its own change.
+
 If a file changed, a worker corrected a reply or access ended, `retryDelivery(runId)` can return `undefined`. Resume the current assignment to check what still applies. Theseus checks the earlier replies before sending them to the model. It keeps the original records for recovery. A confirmed action keeps its receipt even when the input that supplied its arguments is no longer available. A fresh lookup can have a new call ID. Handle the calls from the latest event.
 
 To correct the worker or stop it, read its latest position. Iterate the command on that worker.

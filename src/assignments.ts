@@ -1160,7 +1160,7 @@ export function createAssignment(options: AssignmentOptions) {
 			state.candidate !== unavailableFile &&
 			sources.length;
 		const journal =
-			saved.previous.length &&
+			(checks || saved.previous.length) &&
 			state.pending.length &&
 			state.status !== "cancelled" &&
 			recovery?.journal;
@@ -1373,6 +1373,10 @@ export function createAssignment(options: AssignmentOptions) {
 				original.current.pending.length &&
 				original.unresolved?.runId === original.current.runId) ||
 				((command.kind === "resume" ||
+					(command.kind === "results" &&
+						checks &&
+						recovery &&
+						original.current.status === "waiting") ||
 					(command.kind === "suspend" &&
 						original.current.status === "answered")) &&
 					!(await validProposal(original))))

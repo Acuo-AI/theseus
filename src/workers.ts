@@ -367,7 +367,7 @@ export function bindWorker(
 			return requests.commit(next, previous, run, recipient);
 		},
 	};
-	const initial = load()?.current;
+	if (recipient) load();
 	const assignment = assignmentFactory({
 		...adapters,
 		async *model(turn, signal, context) {
@@ -468,12 +468,7 @@ export function bindWorker(
 		},
 	})({
 		assignmentId,
-		resuming() {
-			const saved = load();
-			if (!saved?.restored) return initial;
-			const { runId, results } = saved.current;
-			return { runId, results: results.slice(0, saved.restored), pending: [] };
-		},
+		resuming: () => load()?.current,
 		evidence() {},
 		store,
 	});
