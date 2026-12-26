@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createAssignment, type AssignmentOptions } from "./assignments.ts";
+import { sameOperation } from "./checklist.ts";
 import { recordedAction } from "./file-evidence.ts";
 import type { RunState, Store, ToolResult } from "./index.js";
 
@@ -76,6 +77,17 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 							changes.push(structuredClone(result));
 					}
 				}
+				const open = new Set(
+					turn.checklist
+						?.filter((step) => step.status === "open")
+						.map((step) => step.id),
+				);
+				const planned =
+					changes.length && open.size
+						? (await store.load(assignmentId))?.checklist?.steps.filter(
+								(step) => open.has(step.id),
+							)
+						: undefined;
 				for await (const proposal of options.model(turn, signal, context)) {
 					if (!changes.length || proposal.kind !== "calls") {
 						yield proposal;
@@ -83,11 +95,9 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 					}
 					const calls = proposal.calls.filter(
 						(call) =>
-							!changes.some(
-								(prior) =>
-									prior.call.name === call.name &&
-									isDeepStrictEqual(prior.call.arguments, call.arguments),
-							),
+							planned?.some(({ operation }) =>
+								sameOperation(operation, call),
+							) || !changes.some((prior) => sameOperation(prior.call, call)),
 					);
 					if (calls.length) yield { ...proposal, calls };
 					else

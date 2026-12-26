@@ -42,8 +42,21 @@ import {
 	type AssignmentOptions,
 	type AssignmentCommand,
 	type AssignmentEvent,
+	type ChecklistOptions,
+	type ChecklistStep,
 	type Delivery,
 } from "@acuo/theseus/assignments";
+
+export function plannedWork(
+	options: AssignmentOptions,
+	steps: ChecklistStep[],
+) {
+	const checklist: ChecklistOptions = {
+		placement: "recorded",
+		steps: (_input, current) => (current.length ? current : steps),
+	};
+	return createAssignment({ ...options, checklist });
+}
 
 export async function correct(
 	options: AssignmentOptions,

@@ -168,6 +168,20 @@ Check the independent notebook history as well as the model's answer. Iris and M
 
 ### Assignment changes
 
+The [installed checklist comparison](test/checklist.mjs) restarts both placements on disposable copies of the same notebook task. Compare the open steps before and after an unchanged read. Lose the reply to the first write, correct the second step and change its dependencies. Check the actual lines, grants and receipts after compaction. The summary claims the task is finished while Fern is still missing. Denying a grant or withdrawing a read must leave the dependent step open.
+
+Stop a copy while the next write is pending. Check that the original can still take a correction and ignore a late result. Change an operation under the same step ID and check that the earlier receipt only confirms the original work. Repeat both placements with [worker file access](test/worker-evidence.mjs) and [worker recovery](test/worker-recovery.mjs). Withdraw a source, retry an outstanding receipt and replay the saved answer. Check the visible messages and the service record for stale details or repeated writes.
+
+The [checklist order tests](test/checklist-order.mjs) ask for two identical writes in a batch and in separate turns. Lose one reply or fail one write. Reopen, reorder and remove steps. Check the receipt for each copy and the actual line order after a correction and compaction. Try a background submission before a required read and revoke the read while approval is pending. The handler must only run while the read is valid.
+
+In the same exercise, expire one or both selections while their saved results still verify. Resume the replacement batch, correct a copy and reopen the original. Check the new answer against the fresh reads. Correct only the wording of a background reply before changing the requested task. Check the actual submissions and their arguments in both placements.
+
+Read the page before and after adding Iris. Renew the first read while Fern waits and check that Iris still appears once. Supply an earlier observation through `selectTools`, change its value or grant, then retry approval and delivery. Repeat with both assignment APIs. Check that an unavailable observation can be replaced and a newly required operation still needs its own proof.
+
+Use distinct step IDs for the two page reads, then move a single check across the write in a correction. Compare a supplied first read with a local first read. Reopen with the second check pending and compare both values against the service log. Revoke each grant separately and confirm that only the affected check needs renewal.
+
+Compare the model inputs with just the checklist messages grouped separately. Both placements must contain the same instructions and evidence, including after restart. The fixture reports completion separately from calls, consecutive matching messages and elapsed milliseconds. It estimates input and output tokens as one per four UTF-16 code units of serialized fixture data, rounded up per request and reply. These are local measurements without a provider or cache.
+
 Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and the Theseus engine, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
 
 The [assignment file checks](test/assignment-evidence.mjs) change the route before a correction, during approval and after an answer was saved. Check the model input, answer correction and delivery retry. The old count and its arguments should disappear together. Keep the independent notice and the receipt for the saved note. Repeat after a restart, with compacted history and with observations supplied directly by the host.

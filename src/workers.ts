@@ -129,6 +129,7 @@ export function bindWorker(
 		applies,
 		verifyResult,
 		answers,
+		checklist,
 	}: WorkerOptions,
 ) {
 	const { requests } = session;
@@ -178,6 +179,7 @@ export function bindWorker(
 		applies,
 		verifyResult,
 		answers,
+		checklist,
 		recovery: recovery && { ...recovery, journal },
 	};
 

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { protocolVersion as version } from "@acuo/theseus";
 import { createEngine, modelMessages } from "@acuo/theseus/engine";
-import { createFileReader } from "@acuo/theseus/selection";
+import { createFileReader, selectTools } from "@acuo/theseus/selection";
 import { openSession } from "@acuo/theseus/sessions";
 
 const connection = { provider: "local", model: "scripted" };
@@ -77,7 +77,7 @@ async function independentReads(reader, peer, reference) {
 	}
 }
 
-async function exercise(base, change) {
+async function exercise(base, change, placement) {
 	const project = join(base, "project");
 	const directory = join(base, "records");
 	mkdirSync(project);
@@ -117,10 +117,38 @@ async function exercise(base, change) {
 			worker: session.id,
 			access: (file) => (!allowed && file === path ? "denied" : "allowed"),
 		});
-		return session.worker({
+		const options = {
 			assignmentId,
 			parent: target,
 			connection,
+			checklist: placement && {
+				placement,
+				steps: () => [
+					{
+						id: "check",
+						description:
+							assignmentId === "origin"
+								? "Get the route"
+								: note
+									? "Save a note"
+									: "Count tickets",
+						expected: note && assignmentId !== "origin" ? "effect" : "value",
+						operation:
+							assignmentId === "origin"
+								? { name: source.name, arguments: source.arguments }
+								: note
+									? { name: "append", arguments: { name: marker } }
+									: {
+											name: "read_file",
+											arguments: {
+												path: "tickets.txt",
+												select: { kind: "count", contains: marker },
+											},
+										},
+					},
+				],
+				claims: (text) => (text === "Check the route." ? [] : ["check"]),
+			},
 			engine: createEngine({
 				...budget,
 				async context({ tools }, signal) {
@@ -154,7 +182,25 @@ async function exercise(base, change) {
 					? isDeepStrictEqual(written, result)
 					: reader.verifyResult(result, history),
 			async *model(turn, _, context) {
-				assert.deepEqual(turn.history, context.history);
+				assert.equal(turn.history, context.history);
+				if (placement) {
+					const completed = turn.results.length + turn.evidence.length > 0;
+					assert.equal(
+						turn.checklist[0].status,
+						completed ? "completed" : "open",
+					);
+					const messages =
+						placement === "recorded"
+							? context.messages.map((item) => item.content)
+							: context.temporary;
+					assert.ok(
+						messages.some((line) => line.startsWith("Current checklist")),
+					);
+					assert.equal(
+						messages.includes('Confirmed checklist step "check"'),
+						completed,
+					);
+				}
 				views.push({ turn, messages: modelMessages(turn, context) });
 				if (turn.runId === "route") {
 					if (!turn.results.length) yield { kind: "calls", calls: [source] };
@@ -190,7 +236,16 @@ async function exercise(base, change) {
 						],
 					};
 			},
-		});
+		};
+		if (!placement) return session.worker(options);
+		return session.worker(
+			selectTools(options, () => ({
+				kind: "reads",
+				reads: reader.handlers().map(({ tool }) => tool),
+				current: (_, signal) => signal,
+				answer: () => (assignmentId === "origin" ? marker : "One ticket."),
+			})),
+		);
 	}
 	function reopen() {
 		const { id } = session;
@@ -352,6 +407,17 @@ async function exercise(base, change) {
 	}
 }
 
+async function check(change, placement) {
+	const directory = realpathSync.native(
+		mkdtempSync(join(tmpdir(), "workers ")),
+	);
+	try {
+		await exercise(directory, change, placement);
+	} finally {
+		rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+	}
+}
+
 for (const change of [
 	"parent",
 	"later",
@@ -361,13 +427,8 @@ for (const change of [
 	"withdraw",
 	"during",
 	"receipt",
-]) {
-	const directory = realpathSync.native(
-		mkdtempSync(join(tmpdir(), "workers ")),
-	);
-	try {
-		await exercise(directory, change);
-	} finally {
-		rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
-	}
-}
+])
+	await check(change);
+for (const placement of ["recorded", "temporary"])
+	for (const change of ["edit", "hidden", "withdraw", "denied", "receipt"])
+		await check(change, placement);

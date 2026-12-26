@@ -456,6 +456,12 @@ type Resolve = (key: Dependency) => Promise<Replay[] | undefined>;
 const sources = new WeakMap<ModelMessage[], Resolve>();
 type ReadProvider = {
 	resolve(turn: Turn, signal: AbortSignal): Promise<Resolve | undefined>;
+	observations?(
+		turn: Turn,
+		signal: AbortSignal,
+		references: readonly string[],
+		matches: (left: ToolResult, right: ToolResult) => boolean,
+	): Promise<ToolResult[]>;
 	authorize?(
 		turn: Turn,
 		signal: AbortSignal,
@@ -467,8 +473,22 @@ export function provideReads(
 	engine: Engine,
 	resolve: ReadProvider["resolve"],
 	authorize?: ReadProvider["authorize"],
+	observations?: ReadProvider["observations"],
 ) {
-	providers.set(engine, { resolve, authorize });
+	providers.set(engine, { resolve, authorize, observations });
+}
+
+export function selectedObservations(
+	engine: Engine | undefined,
+	turn: Turn,
+	signal: AbortSignal,
+	references: readonly string[],
+	matches: (left: ToolResult, right: ToolResult) => boolean,
+) {
+	return (
+		engine &&
+		providers.get(engine)?.observations?.(turn, signal, references, matches)
+	);
 }
 
 export function inheritReads(engine: Engine, wrapper: Engine) {
@@ -1061,7 +1081,7 @@ export function trackSelections(
 				const [read, ...dependencies] =
 					(await (resolve ?? external)(key)) ?? [];
 				if (!isFileRead(result) && !read) {
-					const stored = await store.load(result.runId);
+					const stored = await store?.load(result.runId);
 					if (
 						stored?.runId !== result.runId ||
 						(!stored.fileInputs?.length &&

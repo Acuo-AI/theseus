@@ -141,6 +141,7 @@ export interface EngineSession {
 	candidateEvidence?: ToolResult[];
 	checkHistory?(messages?: ModelMessage[]): Promise<boolean>;
 	checkpoint?: Json;
+	additionalInput?: readonly string[];
 	originalTools?: Tool[];
 	save(checkpoint: Json): void;
 }

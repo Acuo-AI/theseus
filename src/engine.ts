@@ -301,7 +301,15 @@ export function createEngine({
 					turn,
 					contextTokens,
 					outputTokens,
-					supplied,
+					session.additionalInput?.length
+						? {
+								...supplied,
+								temporary: [
+									...(supplied?.temporary ?? []),
+									...session.additionalInput,
+								],
+							}
+						: supplied,
 				);
 				if (!plan) break;
 				plan.messages.push({ role: "user", content: instruction });

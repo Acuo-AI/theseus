@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Json, RunState, ToolCall, Turn } from "./index.js";
 import { validateBatch } from "./validation.ts";
 
@@ -42,6 +43,21 @@ function selected(checkpoint?: Json): checkpoint is Record<string, Json> {
 		typeof checkpoint === "object" &&
 		!Array.isArray(checkpoint) &&
 		checkpoint.engine === "selection"
+	);
+}
+
+export function selectedRead(checkpoint: Json | undefined, call: ToolCall) {
+	return (
+		selected(checkpoint) &&
+		Array.isArray(checkpoint.group) &&
+		checkpoint.group.some(
+			(item) =>
+				item &&
+				typeof item === "object" &&
+				"name" in item &&
+				item.name === call.name &&
+				isDeepStrictEqual(item.arguments, call.arguments),
+		)
 	);
 }
 

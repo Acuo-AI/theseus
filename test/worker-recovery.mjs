@@ -49,7 +49,7 @@ async function exercise(
 	directory,
 	external,
 	engine,
-	{ stage, kind = "value", change, next },
+	{ stage, kind = "value", change, next, placement },
 ) {
 	let parent = openSession({ directory });
 	const child = openSession({ directory });
@@ -128,6 +128,19 @@ async function exercise(
 		return parent.worker({
 			assignmentId,
 			engine,
+			checklist: placement && {
+				placement,
+				steps: () => [
+					{
+						id: "receipt",
+						description: "Get the receipt",
+						operation:
+							stage === "submit"
+								? { name: "collect", arguments: {} }
+								: { name: "append", arguments: { name: "Fern" } },
+					},
+				],
+			},
 			applies: (request) =>
 				next !== "independent" || request.call.name !== "append",
 			verifyResult(item) {
@@ -153,6 +166,11 @@ async function exercise(
 				const view = JSON.stringify([turn, context]);
 				assert.doesNotMatch(view, /private/);
 				if (withdrawn) assert.doesNotMatch(view, /Iris/);
+				if (placement)
+					assert.equal(
+						turn.checklist[0].status,
+						turns.length ? "completed" : "open",
+					);
 				turns.push([...turn.evidence, ...turn.results]);
 				yield structuredClone(proposal);
 			},
@@ -351,6 +369,13 @@ for (const kind of ["effect", "value"]) {
 	for (const change of ["revoke", "correct", "renew"])
 		scenarios.push({ kind, change, stage: "handoff" });
 	scenarios.push({ kind, change: "revoke", stage: "submit" });
+}
+for (const placement of ["temporary", "recorded"]) {
+	scenarios.push(
+		{ placement, stage: "submit", change: "revoke", kind: "effect" },
+		{ placement, stage: "accepted" },
+		{ placement, stage: "late", next: "mixed" },
+	);
 }
 for (const external of [false, true]) {
 	for (const engine of [
