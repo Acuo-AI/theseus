@@ -10,6 +10,8 @@ export type { Deliverable, DeliveryEvidence } from "./deliverables.ts";
 import { activeInspection, measuredModel } from "./inspection.ts";
 import {
 	afterEdits,
+	answerReads,
+	type AnswerStore,
 	currentReads,
 	fileView,
 	historyReads,
@@ -77,6 +79,12 @@ export type RunState = Turn &
 		fileInputs?: {
 			first: string;
 			reads: string[];
+			previous?: {
+				runId: string;
+				callId: string;
+				digest: string;
+				external?: true;
+			}[];
 			repeated?: { id: string; original: string }[];
 		}[];
 		fileTargets?: { id: string; target: string }[];
@@ -344,6 +352,17 @@ function checkState(state: RunState, id: string) {
 						identifier(input.first) &&
 						Array.isArray(input.reads) &&
 						input.reads.every(identifier) &&
+						(input.previous === undefined ||
+							(Array.isArray(input.previous) &&
+								input.previous.every(
+									(key) =>
+										key &&
+										identifier(key.runId) &&
+										identifier(key.callId) &&
+										(key.external === undefined || key.external === true) &&
+										typeof key.digest === "string" &&
+										/^[0-9a-f]{64}$/.test(key.digest),
+								))) &&
 						(input.repeated === undefined ||
 							(Array.isArray(input.repeated) &&
 								input.repeated.every(
@@ -944,12 +963,19 @@ export function createHarness({
 				if (proposal.kind === "candidate" && session.candidateAccess?.aborted)
 					continue;
 				const [next, update] = finish(state, proposal);
+				const delivery: AnswerStore = store;
 				if (next.status === "waiting") {
 					saveInputs(next, files);
 					saveReads(dependencies, results.length, history);
 					saveReads(dependencies, results.length, { reads: observed });
 					if (dependencies.length) next.fileDependencies = dependencies;
 					else delete next.fileDependencies;
+				} else if (
+					delivery[answerReads] &&
+					next.candidate !== unavailableFile
+				) {
+					saveReads(delivery[answerReads], results.length, history);
+					saveReads(delivery[answerReads], results.length, { reads: observed });
 				}
 				if (deliveries.length) next.deliveries = deliveries;
 				if (next.status === "waiting" && checkpoint !== undefined)

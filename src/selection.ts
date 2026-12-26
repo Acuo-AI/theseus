@@ -4,7 +4,9 @@ import {
 	copyContext,
 	fileEvidenceModel,
 	filePresentation,
+	provideReads,
 	retiredSelections,
+	suppliedReads,
 	trackSelections,
 	unavailableFile,
 } from "./file-evidence.ts";
@@ -569,6 +571,32 @@ async function selectedModel(
 export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 	const { engine, answers } = adapters;
 	const unverified = new Set<string>();
+	function selections(
+		session: EngineSession | undefined,
+		{ input, instructions, tools, runId }: Turn,
+		signal: AbortSignal,
+	) {
+		const options = choose(
+			structuredClone({ input, instructions, tools, runId }),
+		);
+		const verify = adapters.verifyResult.bind(adapters);
+		const previous = trackSelections(
+			session,
+			verify,
+			signal,
+			adapters.store,
+			async (result, tool) => {
+				if (
+					options?.kind !== "reads" ||
+					!tools.some((entry) => isDeepStrictEqual(entry, tool)) ||
+					!options.reads.some((entry) => isDeepStrictEqual(entry, tool))
+				)
+					return false;
+				return options.current(result, signal);
+			},
+		);
+		return { options, verify, previous };
+	}
 	const selected: Engine = async function* (turn, model, signal, session) {
 		const original = session?.originalTools
 			? { ...turn, tools: session.originalTools }
@@ -579,28 +607,10 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 		);
 		const retired = retiredSelections(session, turn.results);
 		const expired = session && filePresentation(session)?.expired;
-		const verify = adapters.verifyResult.bind(adapters);
-		const { input, instructions, tools, runId } = turn;
-		const options = choose(
-			structuredClone({ input, instructions, tools, runId }),
-		);
+		const { options, verify, previous } = selections(session, turn, signal);
 		const plan: Plan = {
 			verify,
-			previous: trackSelections(
-				session,
-				verify,
-				signal,
-				adapters.store,
-				async (result, tool) => {
-					if (
-						options?.kind !== "reads" ||
-						!tools.some((entry) => isDeepStrictEqual(entry, tool)) ||
-						!options.reads.some((entry) => isDeepStrictEqual(entry, tool))
-					)
-						return false;
-					return options.current(result, signal);
-				},
-			),
+			previous,
 			group: group.filter((call) => {
 				const latest = turn.results.findLast((result) =>
 					sameRequest(result.call, call),
@@ -699,6 +709,38 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 		}
 	};
 	selected.compaction = engine?.compaction;
+	provideReads(
+		selected,
+		async (turn, signal) => {
+			const history = await suppliedReads(engine, turn, signal);
+			const { options, previous } = selections(undefined, turn, signal);
+			return async (key) => {
+				const prior =
+					options?.kind === "reads" &&
+					options.previous?.find(
+						({ result }) => fingerprint(result) === key.digest,
+					);
+				if (prior) {
+					const grant = await previous.access(prior.result, prior.tool);
+					if (!grant || !(await grant.allowed(prior.result))) return;
+				}
+				return key.external ? previous.external(key) : history?.(key);
+			};
+		},
+		(turn, signal) => {
+			const { options, previous } = selections(undefined, turn, signal);
+			return async (result, tool) => {
+				if (
+					options?.kind !== "reads" ||
+					!options.reads.some((entry) => isDeepStrictEqual(entry, tool))
+				)
+					return true;
+				if (options.refresh && result.runId !== turn.runId) return false;
+				const grant = await previous.access(result, tool);
+				return !!grant && (await grant.allowed(result));
+			};
+		},
+	);
 	selected.validate = (state) => {
 		const { group, checkpoint } = restore(
 			state,

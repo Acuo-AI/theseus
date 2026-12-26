@@ -3,7 +3,9 @@ import { protocolVersion } from "./index.ts";
 import {
 	copyContext,
 	filePresentation,
+	historySource,
 	inheritHistory,
+	provideReads,
 	unavailableFile,
 } from "./file-evidence.ts";
 import {
@@ -362,6 +364,10 @@ export function createEngine({
 			stop.abort();
 		}
 	};
+	if (context)
+		provideReads(engine, async (turn, signal) =>
+			historySource((await context(structuredClone(turn), signal)).history),
+		);
 	engine.validate = (saved: RunState) => {
 		restore(saved, saved.checkpoint, saved.pending);
 	};

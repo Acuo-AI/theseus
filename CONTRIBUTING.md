@@ -168,6 +168,8 @@ Check the independent notebook history as well as the model's answer. Iris and M
 
 Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and the Theseus engine, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
 
+The [assignment file checks](test/assignment-evidence.mjs) change the route before a correction, during approval and after an answer was saved. Check the model input, answer correction and delivery retry. The old count and its arguments should disappear together. Keep the independent notice and the receipt for the saved note. Repeat after a restart, with compacted history and with observations supplied directly by the host.
+
 Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.
 
 Delay Moss after both writes, then try a late reply, a saved receipt, a mismatched result and no proof. Check the service log for two attempts and two lines. A rejected reply must leave Moss unresolved and Iris verified. After an inconclusive lookup, interrupt a plain resume at `resumed`, suspend and resume again. The service should still show one lookup and no user retries.

@@ -14,6 +14,7 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { assignmentFactory } from "./assignment-host.ts";
 import { createEngine } from "./engine.ts";
+import { provideReads, suppliedReads } from "./file-evidence.ts";
 import { createHarness, type Engine, type Model, type Store } from "./index.ts";
 import { createRecoverableDispatcher, type RecoveryOptions } from "./tools.ts";
 import {
@@ -527,5 +528,8 @@ export function modelDriver(
 	};
 	engine.validate = driver.validate;
 	engine.compaction = driver.compaction;
+	provideReads(engine, async (turn, signal) =>
+		suppliedReads(driver, turn, signal),
+	);
 	return { engine, model, preflight };
 }

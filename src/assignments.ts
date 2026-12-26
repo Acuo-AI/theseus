@@ -4,7 +4,23 @@ import {
 	type CheckedPolicy,
 } from "./deliverables.ts";
 import { isDeepStrictEqual } from "node:util";
-import { proposalInput, readHistory } from "./file-evidence.ts";
+import {
+	answerReads,
+	closeDependencies,
+	currentReads,
+	type Dependency,
+	fileView,
+	hasFileReads,
+	isFileRead,
+	proposalInput,
+	readAccess,
+	readHistory,
+	recordBatch,
+	referenceFor,
+	savePreviousInputs,
+	suppliedReads,
+	unavailableFile,
+} from "./file-evidence.ts";
 import {
 	createHarness,
 	protocolVersion,
@@ -43,6 +59,7 @@ export type AssignmentState = {
 		checkpoint?: RunState["checkpoint"];
 	};
 	restored?: number;
+	answerInputs?: RunState["fileDependencies"];
 	reviewDelivery?: true;
 	replaced?: RunState["pending"];
 };
@@ -107,6 +124,26 @@ function proposalEvidence(record: AssignmentState) {
 		...proposal.evidence,
 		...(proposal.retained ?? record.current.results),
 	];
+}
+
+function withPending(run: RunState, evidence: ToolResult[]) {
+	if (!run.pending.length) return run;
+	const pending = run.pending.map(
+		(call): ToolResult =>
+			evidence.find(
+				(result) =>
+					result.runId === run.runId && isDeepStrictEqual(result.call, call),
+			) ?? {
+				runId: run.runId,
+				call,
+				outcome: { kind: "failed", reason: unavailableFile },
+			},
+	);
+	return {
+		...run,
+		...recordBatch(run, pending),
+		results: [...run.results, ...pending],
+	};
 }
 
 function checkRecord(record: AssignmentState, id: string) {
@@ -323,6 +360,117 @@ export function createAssignment(options: AssignmentOptions) {
 		if (saved?.current.runId === runId) return saved.current;
 	}
 
+	function externalInputs(saved: AssignmentState, signal: AbortSignal) {
+		const { version, runId, input, instructions, tools } = saved.current;
+		const turn = { version, runId, input, instructions, tools, results: [] };
+		let source: ReturnType<typeof suppliedReads>;
+		return async (key: Dependency, earlier = false) => {
+			try {
+				source ??= suppliedReads(adapters.engine, turn, signal);
+				const records = await (await source)?.(key);
+				if (!records?.length) return false;
+				for (const { result } of records) {
+					const tool = tools.find((item) => item.name === result.call.name);
+					if (
+						!tool ||
+						(recovery?.mayShowResult && !recovery.mayShowResult(tool))
+					)
+						return false;
+					if (
+						earlier &&
+						!(await applies(
+							structuredClone({ runId: result.runId, call: result.call }),
+							input,
+						))
+					)
+						return false;
+				}
+				const check = currentReads(
+					[],
+					adapters.verifyResult,
+					signal,
+					true,
+					undefined,
+					records,
+				);
+				return !!check && check();
+			} catch {
+				signal.throwIfAborted();
+				return false;
+			}
+		};
+	}
+
+	async function supported(
+		saved: AssignmentState,
+		evidence: ToolResult[],
+		signal: AbortSignal,
+	) {
+		const attempts = [...saved.previous, saved.current];
+		if (
+			!hasFileReads(evidence) &&
+			!attempts.some(
+				(run) => run.fileInputs?.length || run.fileDependencies?.length,
+			)
+		)
+			return evidence;
+		const values = new Map(
+			evidence
+				.filter(({ outcome }) => outcome.kind === "value")
+				.map((result) => [referenceFor(result).digest, result]),
+		);
+		const available = new Set<string>();
+		const local = new Set(attempts.map((item) => item.runId));
+		const verifyInput = externalInputs(saved, signal);
+		const authorize = readAccess(adapters.engine, saved.current, signal);
+		const keep = new Set<ToolResult>();
+		for (const run of attempts) {
+			const state = withPending(run, evidence);
+			const view = fileView(state);
+			for (const [index, result] of state.results.entries()) {
+				if (result.outcome.kind !== "value") continue;
+				const { digest } = referenceFor(result);
+				const item = values.get(digest);
+				if (!item) continue;
+				if (
+					run === saved.current &&
+					index >= (saved.restored ?? 0) &&
+					view.retired.has(result)
+				) {
+					keep.add(item);
+					continue;
+				}
+				if (isFileRead(result)) {
+					const tool = run.tools.find((tool) => tool.name === result.call.name);
+					if (
+						!tool ||
+						!saved.current.tools.some((entry) =>
+							isDeepStrictEqual(entry, tool),
+						) ||
+						(recovery?.mayShowResult && !recovery.mayShowResult(tool)) ||
+						(authorize && !(await authorize(result, tool)))
+					)
+						continue;
+				}
+				const sources = view.origins(index);
+				if (!sources) continue;
+				for (const key of sources)
+					if (
+						!available.has(key.digest) &&
+						!local.has(key.runId) &&
+						(await verifyInput(key, run !== saved.current))
+					)
+						available.add(key.digest);
+				if (!sources.every((source) => available.has(source.digest))) continue;
+				available.add(digest);
+				keep.add(item);
+			}
+		}
+		return evidence.filter(
+			(result) => result.outcome.kind !== "value" || keep.has(result),
+		);
+	}
+
 	async function currentDelivery(saved: AssignmentState) {
 		const {
 			deliveries,
@@ -337,24 +485,37 @@ export function createAssignment(options: AssignmentOptions) {
 		const policy = adapters.answers;
 		if (!policy) return !deliveries;
 		if (deliveries && !deliveries.length) return false;
+		const visible = saved.proposal?.retained ?? results;
+		const files = fileView(saved.current);
 		const turn = {
 			version,
 			runId,
 			input,
 			instructions,
 			tools,
-			results: saved.proposal?.retained ?? results,
+			results: visible.filter(files.eligible),
 		};
 		const signal = active.controller.signal;
 		try {
 			const subjects = structuredClone(policy.subjects(structuredClone(turn)));
-			if (!deliveries)
-				return !subjects.some((item) => item.kind === "deliverable");
-			const checked = await checkDeliveries(policy, subjects, turn, signal);
-			return (
-				isDeepStrictEqual(deliveries, checked) &&
-				(await current(runId))?.revision === revision
-			);
+			if (!deliveries) {
+				if (subjects.some((item) => item.kind === "deliverable")) return false;
+			} else {
+				const checked = await checkDeliveries(policy, subjects, turn, signal);
+				if (
+					!isDeepStrictEqual(deliveries, checked) ||
+					(await current(runId))?.revision !== revision
+				)
+					return false;
+			}
+			if (
+				saved.current.fileDependencies?.length ||
+				saved.answerInputs?.length ||
+				hasFileReads(visible) ||
+				hasFileReads(saved.proposal?.evidence ?? [])
+			)
+				return validProposal(saved);
+			return true;
 		} catch (error) {
 			if (signal.aborted || (await current(runId))?.revision !== revision)
 				return false;
@@ -384,7 +545,9 @@ export function createAssignment(options: AssignmentOptions) {
 			if (
 				!saved ||
 				state.status !== "suspended" ||
-				!isDeepStrictEqual(saved.unresolved, event.request)
+				!isDeepStrictEqual(saved.unresolved, event.request) ||
+				(await supported(saved, event.evidence, new AbortController().signal))
+					.length !== event.evidence.length
 			)
 				return false;
 			try {
@@ -396,6 +559,12 @@ export function createAssignment(options: AssignmentOptions) {
 					);
 					for (const result of event.evidence) {
 						const { runId, call } = result;
+						if (
+							isFileRead(result) &&
+							runId !== state.runId &&
+							!(await applies(structuredClone({ runId, call }), state.input))
+						)
+							return false;
 						const checked = await inspect.check({ runId, call });
 						if (
 							checked
@@ -762,19 +931,17 @@ export function createAssignment(options: AssignmentOptions) {
 		async function collect(retry?: ToolRequest) {
 			const evidence: ToolResult[] = [];
 			const checked = retry && (await checkRequested(retry, false));
-			function blocked(request: ToolRequest) {
+			async function blocked(request: ToolRequest) {
 				for (const result of checked?.results ?? []) {
 					if (!evidence.includes(result)) evidence.push(result);
 				}
-				return { evidence, request };
+				return { evidence: await supported(saved, evidence, signal), request };
 			}
 			const attempts = [...saved.previous];
 			if (saved.previous.length || saved.restored)
 				attempts.push({
 					...saved.current,
-					results: saved.previous.length
-						? saved.current.results
-						: restoredResults(saved),
+					results: saved.current.results,
 					pending: [],
 				});
 			for (const previous of attempts) {
@@ -851,7 +1018,10 @@ export function createAssignment(options: AssignmentOptions) {
 					if (result) evidence.push(result);
 				}
 			}
-			return { evidence, request: undefined };
+			return {
+				evidence: await supported(saved, evidence, signal),
+				request: undefined,
+			};
 		}
 		return {
 			unchanged,
@@ -886,14 +1056,51 @@ export function createAssignment(options: AssignmentOptions) {
 
 	async function validProposal(saved: AssignmentState) {
 		const state = saved.current;
+		const sources = [
+			...(state.fileDependencies ?? []),
+			...(saved.answerInputs ?? []),
+		];
+		const checkFiles =
+			!saved.proposal &&
+			(state.pending.length || state.status === "answered") &&
+			state.candidate !== unavailableFile &&
+			hasFileReads(state.results);
+		const history =
+			(state.pending.length || state.status === "answered") &&
+			state.candidate !== unavailableFile &&
+			sources.length;
 		const journal =
 			saved.previous.length &&
 			state.pending.length &&
 			state.status !== "cancelled" &&
 			recovery?.journal;
-		if (!saved.proposal && !journal) return true;
+		if (!saved.proposal && !journal && !checkFiles && !history) return true;
 		const signal = new AbortController().signal;
 		try {
+			if (history) {
+				const { expired } = fileView(state);
+				const check = externalInputs(saved, signal);
+				for (const key of sources) {
+					if (!expired.has(key.digest) && !(await check(key))) return false;
+				}
+			}
+			if (checkFiles) {
+				const view = fileView(state);
+				for (const result of state.results) {
+					if (view.retired.has(result) || !isFileRead(result)) continue;
+					if (
+						(await adapters.verifyResult(
+							proposalInput(result, state.pending),
+						)) !== true
+					)
+						return false;
+				}
+				if (
+					(await supported(saved, state.results, signal)).length !==
+					state.results.length
+				)
+					return false;
+			}
 			if (journal) {
 				const batch = await journal.load(state.runId, state.results.length);
 				const stored = new Set(
@@ -1001,11 +1208,17 @@ export function createAssignment(options: AssignmentOptions) {
 			delete next.deliveries;
 			delete next.checkpoint;
 			next.pending = [];
+			if (retained.length) Object.assign(next, recordBatch(prior, retained));
+			else if (prior.pending.length && next.fileInputs)
+				next.fileInputs = next.fileInputs.filter(
+					({ first }) => first !== prior.pending[0].id,
+				);
 			if (prior.results.length || retained.length) {
 				next.results = [...prior.results, ...retained];
 				updated.restored = next.results.length;
 			} else if (saved.proposal?.checkpoint !== undefined)
 				next.checkpoint = saved.proposal.checkpoint;
+			closeDependencies(next);
 		}
 		if (!(await persist(updated, new AbortController(), true)))
 			throw new Error("Stale revision. Reload this assignment.");
@@ -1021,7 +1234,11 @@ export function createAssignment(options: AssignmentOptions) {
 				assignmentId,
 				kind: "unresolved" as const,
 				request: updated.unresolved,
-				evidence: [...proof.evidence, ...retained],
+				evidence: await supported(
+					updated,
+					[...proof.evidence, ...retained],
+					new AbortController().signal,
+				),
 			};
 			if (await isCurrent(event)) yield event;
 			else if ((await current(next.runId))?.revision === next.revision)
@@ -1116,6 +1333,7 @@ export function createAssignment(options: AssignmentOptions) {
 		let prefix =
 			original?.current.runId === runId ? restoredResults(original) : [];
 		let evidence: ToolResult[] = [];
+		let presented: ToolResult[] = [];
 		const previousEvidence = () =>
 			evidence.filter((item) => item.runId !== runId);
 		const retained = () => evidence.filter((item) => item.runId === runId);
@@ -1140,20 +1358,30 @@ export function createAssignment(options: AssignmentOptions) {
 					: prefix.length;
 			if (count) {
 				const verified = await inspection(
-					{ ...original, previous: [], restored: count },
+					{
+						...original,
+						current: { ...current, results: current.results.slice(0, count) },
+						previous: current.fileInputs?.some((item) => item.previous?.length)
+							? original.previous
+							: [],
+						restored: count,
+					},
 					controller.signal,
 					"journal",
 				).collect();
-				visible = verified.evidence.filter((item) =>
+				const currentEvidence = verified.evidence.filter(
+					(item) => item.runId === runId,
+				);
+				visible = currentEvidence.filter((item) =>
 					prefix.some((r) => r.call.id === item.call.id),
 				);
 				if (
 					count > prefix.length &&
-					!isDeepStrictEqual(verified.evidence, view(current))
+					!isDeepStrictEqual(currentEvidence, view(current))
 				) {
 					rebuild = true;
 					prefix = current.results;
-					visible = verified.evidence;
+					visible = currentEvidence;
 				}
 			}
 		}
@@ -1199,6 +1427,7 @@ export function createAssignment(options: AssignmentOptions) {
 							)
 					: undefined,
 		};
+		const delivery = { [answerReads]: [] as Dependency[] };
 		const worker = createHarness({
 			...adapters,
 			engine: reviewDelivery
@@ -1211,10 +1440,21 @@ export function createAssignment(options: AssignmentOptions) {
 					),
 			answers: checkedAnswers,
 			store: {
+				...delivery,
 				async load(id) {
 					const state = await current(id);
 					if (!state || !prefix.length) return state;
 					const projected = { ...state, results: view(state) };
+					if (projected.fileDependencies && prefix.length !== visible.length)
+						projected.fileDependencies = projected.fileDependencies.map(
+							(key) =>
+								key.position >= prefix.length
+									? {
+											...key,
+											position: key.position - prefix.length + visible.length,
+										}
+									: key,
+						);
 					if (rebuild && state.revision === original?.current.revision)
 						delete projected.checkpoint;
 					return projected;
@@ -1231,6 +1471,15 @@ export function createAssignment(options: AssignmentOptions) {
 							...next,
 							results: [...prefix, ...next.results.slice(visible.length)],
 						};
+						if (next.fileDependencies && prefix.length !== visible.length)
+							next.fileDependencies = next.fileDependencies.map((key) =>
+								key.position >= visible.length
+									? {
+											...key,
+											position: key.position - visible.length + prefix.length,
+										}
+									: key,
+							);
 					}
 					const saved = await load();
 					const revision = saved?.revision ?? 0;
@@ -1268,6 +1517,7 @@ export function createAssignment(options: AssignmentOptions) {
 						(evidence.length || prefix.length)
 					) {
 						proposal = { evidence: previousEvidence() };
+						if (next.pending.length) savePreviousInputs(next, presented);
 						if (next.results.length) proposal.retained = retained();
 						if (saved?.current.checkpoint !== undefined)
 							proposal.checkpoint = saved.current.checkpoint;
@@ -1276,6 +1526,9 @@ export function createAssignment(options: AssignmentOptions) {
 						assignmentId,
 						revision: revision + 1,
 						current: next,
+						...(next.status === "answered" && delivery[answerReads].length
+							? { answerInputs: delivery[answerReads] }
+							: {}),
 						...(reviewDelivery &&
 						(next.status === "running" || next.status === "suspended")
 							? { reviewDelivery: true }
@@ -1312,19 +1565,15 @@ export function createAssignment(options: AssignmentOptions) {
 					signal.aborted
 				)
 					return;
+				presented = previousEvidence();
 				yield* model(
 					{
 						...turn,
 						assignmentId,
-						evidence: structuredClone(previousEvidence()),
+						evidence: structuredClone(presented),
 					},
 					AbortSignal.any([signal, controller.signal]),
-					withEvidence(
-						context,
-						previousEvidence(),
-						turn.tools,
-						recovery?.mayShowResult,
-					),
+					withEvidence(context, presented, turn.tools, recovery?.mayShowResult),
 				);
 			},
 		});
@@ -1358,6 +1607,12 @@ export function createAssignment(options: AssignmentOptions) {
 						: undefined;
 				if (requested) await inspect.retry(requested);
 				if (requested && (await current(runId))?.revision !== modelRevision)
+					break;
+				if (
+					event.kind === "progress" &&
+					hasFileReads(evidence) &&
+					(await changed(saved))
+				)
 					break;
 				yield { ...event, assignmentId };
 				if (
