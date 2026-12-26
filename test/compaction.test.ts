@@ -143,8 +143,6 @@ test("deleting a note during replay keeps the verified read and drops the echoed
 
 test("a pending correction also applies while compacting the active checkpoint", async (t) => {
 	const { session, directory } = fixture(t);
-	const sibling = openSession({ directory });
-	t.after(() => sibling.close());
 	const tools = [
 		{ name: "lookup", description: "Read the order.", schema: {} },
 	];
@@ -178,7 +176,12 @@ test("a pending correction also applies while compacting the active checkpoint",
 			assert.match(turn.input, /Check the date/);
 			if (context.purpose === "compaction") {
 				summarized = true;
-				sibling.preferences.set("memory", "slip", null);
+				const sibling = openSession({ directory });
+				try {
+					sibling.preferences.set("memory", "slip", null);
+				} finally {
+					sibling.close();
+				}
 				yield { kind: "candidate", text: `Checking the date. ${note}` };
 				return;
 			}
