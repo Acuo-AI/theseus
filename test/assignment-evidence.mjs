@@ -3,7 +3,9 @@ import { execFileSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
+	realpathSync,
 	rmSync,
+	symlinkSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -57,10 +59,11 @@ function records(path, key) {
 function fixture(base, resume) {
 	const project = join(base, "schedule");
 	const directory = join(base, "records");
-	const route = join(project, "route.txt");
-	const ledger = join(project, "bookings.txt");
+	if (!resume) mkdirSync(project);
+	const target = realpathSync.native(project);
+	const route = join(target, "route.txt");
+	const ledger = join(target, "bookings.txt");
 	if (!resume) {
-		mkdirSync(project);
 		writeFileSync(route, "Express");
 		writeFileSync(ledger, "Express\nLocal\nLocal\n");
 		writeFileSync(join(project, "notice.txt"), "Cafe open");
@@ -95,11 +98,28 @@ function select(adapters, reads, previous = [], grant = (_, signal) => signal) {
 	}));
 }
 
-async function assignment(base, { selected, stage, change, ordinary, resume }) {
+async function assignment(
+	base,
+	{ selected, stage, change, ordinary, resume, outcome },
+) {
 	const { project, directory, route, ledger, store, journal } = fixture(
 		base,
 		resume,
 	);
+	if (outcome && !resume) {
+		writeFileSync(join(project, "latest.txt"), "Express\nLocal\nLocal\n");
+		if (outcome === "failed") unlinkSync(ledger);
+	}
+	if (stage === "older") {
+		const commit = store.commit;
+		store.commit = (next, revision) => {
+			if (next.current.runId === "prepare") {
+				delete next.current.fileInputs;
+				delete next.current.fileBatches;
+			}
+			return commit(next, revision);
+		};
+	}
 	const separated = ["chain", "restart", "approval", "wait"].includes(stage);
 	const countRun = separated ? "lookup" : "prepare";
 	let changed = false;
@@ -113,6 +133,7 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 		directory,
 		worker: "schedule",
 		access(target) {
+			if (outcome === "denied" && target === ledger) return "denied";
 			if (changed && change === "revoke" && target === route) return "denied";
 			if (stage === "approval" && target === ledger) return "ask";
 			return "allowed";
@@ -164,6 +185,24 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 					kind: "calls",
 					calls: [bookings(pointer.outcome.value.content)],
 				};
+			} else if (outcome && runId === "answer") {
+				last = { data: evidence, messages: context.messages };
+				const name =
+					pointer?.outcome.value.content ??
+					total?.call.arguments.select.contains;
+				if (!name) yield { kind: "candidate", text: "Unknown." };
+				else if (!results.length)
+					yield {
+						kind: "calls",
+						calls: [
+							read("latest", "latest.txt", { kind: "count", contains: name }),
+						],
+					};
+				else
+					yield {
+						kind: "candidate",
+						text: String(results.at(-1).outcome.value.count),
+					};
 			} else if (runId === "answer" && stage === "fresh") {
 				assert.ok(!total);
 				if (!results.length)
@@ -186,7 +225,7 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 					text:
 						stage === "fallback"
 							? "Checking."
-							: total
+							: total?.outcome.kind === "value"
 								? String(total.outcome.value.count)
 								: "Unknown.",
 				};
@@ -232,6 +271,7 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 			assert.equal(await open().isCurrent(event), false);
 		} else {
 			const result = await dispatch(owner, event);
+			if (outcome) assert.equal(result.results.at(-1).outcome.kind, outcome);
 			if (stage === "accepted" || stage === "wait") {
 				const pending = owner.run(result);
 				event = (await pending.next()).value;
@@ -246,7 +286,14 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 			execFileSync(process.execPath, [
 				process.argv[1],
 				base,
-				JSON.stringify({ selected, stage, change, ordinary, resume: true }),
+				JSON.stringify({
+					selected,
+					stage,
+					change,
+					ordinary,
+					resume: true,
+					outcome,
+				}),
 			]);
 			return;
 		}
@@ -263,6 +310,15 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 		result = await send(open(), { ...position(event), kind: "resume" });
 	} else result = await correct(open(), event, "answer");
 	const valid = change === "none";
+	if (outcome) {
+		const earlier = journal.load(countRun, separated ? 0 : 2).entries.at(-1);
+		assert.equal(earlier.result.outcome.kind, outcome);
+		assert.equal(earlier.call.arguments.select.contains, "Express");
+		if (valid) {
+			assert.equal(result.calls[0].arguments.path, "latest.txt");
+			result = await send(open(), await dispatch(open(), result));
+		} else assert.equal(result.kind, "candidate");
+	}
 	if (stage === "fresh") {
 		for (const id of ["current", "latest"]) {
 			assert.equal(result.calls[0].id, id);
@@ -292,7 +348,7 @@ async function assignment(base, { selected, stage, change, ordinary, resume }) {
 	assert.equal((await open().retryDelivery(result.runId)).text, result.text);
 }
 
-async function conversation(base, selected, change, answerOnly) {
+async function conversation(base, selected, change, answerOnly, note = false) {
 	const { project, directory, route, store, journal } = fixture(base);
 	const session = openSession({ directory });
 	const reader = createFileReader({
@@ -307,6 +363,21 @@ async function conversation(base, selected, change, answerOnly) {
 		journal: session.journal,
 	});
 	const tools = dispatcher.discover();
+	const saveNote = { name: "note", description: "Save the note", schema: {} };
+	let written;
+	const handler = {
+		tool: saveNote,
+		authorize: (_, signal) => signal,
+		execute(request) {
+			assert.equal(written, undefined);
+			written = {
+				...request,
+				outcome: { kind: "effect", receipt: { saved: true } },
+			};
+			return written;
+		},
+	};
+	if (note) tools.push(saveNote);
 	const source = read("route", "route.txt", line);
 	let withdrawn = false;
 	function engine() {
@@ -365,10 +436,24 @@ async function conversation(base, selected, change, answerOnly) {
 			const adapters = {
 				store: selected === "supplied" ? store : session.store,
 				engine: typeof selected === "string" ? undefined : engine(),
-				verifyResult: reader.verifyResult,
+				verifyResult(result) {
+					if (result.call.name !== saveNote.name)
+						return reader.verifyResult(result);
+					assert.deepEqual(result, written);
+					return true;
+				},
 				model: reader.model(async function* (turn, _, context) {
 					if (turn.runId === "answer") {
 						shown = { data: turn.evidence, messages: context?.messages };
+						if (note) {
+							const [receipt] = turn.evidence;
+							assert.deepEqual(receipt.outcome, written.outcome);
+							yield {
+								kind: "candidate",
+								text: receipt.call.arguments.train ?? "Note saved.",
+							};
+							return;
+						}
 						yield {
 							kind: "candidate",
 							text: turn.evidence.length ? "One." : "Unknown.",
@@ -379,7 +464,7 @@ async function conversation(base, selected, change, answerOnly) {
 					if (total) {
 						yield {
 							kind: "candidate",
-							text: String(total.outcome.value.count),
+							text: note ? "Note saved." : String(total.outcome.value.count),
 						};
 						return;
 					}
@@ -394,6 +479,17 @@ async function conversation(base, selected, change, answerOnly) {
 							).content;
 					assert.equal(route, "Express");
 					if (answerOnly) yield { kind: "candidate", text: route };
+					else if (note)
+						yield {
+							kind: "calls",
+							calls: [
+								{
+									name: saveNote.name,
+									id: "total",
+									arguments: { train: route },
+								},
+							],
+						};
 					else yield { kind: "calls", calls: [bookings(route)] };
 				}),
 			};
@@ -410,7 +506,11 @@ async function conversation(base, selected, change, answerOnly) {
 				store,
 				assignmentId: "schedule",
 				applies: () => true,
-				recovery: { ...reader, journal },
+				recovery: {
+					...reader,
+					journal,
+					...(note && { handlers: () => [...reader.handlers(), handler] }),
+				},
 			});
 		}
 		const owner = open();
@@ -431,15 +531,29 @@ async function conversation(base, selected, change, answerOnly) {
 			assert.equal(saved.answerInputs[0].runId, initial.runId);
 		}
 		assert.equal(await open().isCurrent(event), true);
+		if (note) {
+			event = await correct(open(), event, "answer");
+			assert.equal(event.text, "Express");
+			assert.equal(await open().isCurrent(event), true);
+			assert.equal((await open().retryDelivery("answer")).text, event.text);
+		}
 		if (change === "edit") writeFileSync(route, "Local");
 		if (change === "grant") withdrawn = true;
 		const valid = change === "none";
 		assert.equal(await open().isCurrent(event), valid);
 		assert.equal(
-			(await open().retryDelivery("prepare"))?.text,
+			(await open().retryDelivery(event.runId))?.text,
 			valid ? event.text : undefined,
 		);
-		if (!answerOnly) {
+		if (note && !valid) {
+			const refreshed = await send(open(), {
+				...position(event),
+				kind: "resume",
+			});
+			assert.equal(refreshed.text, "Note saved.");
+			assert.doesNotMatch(JSON.stringify(shown), /Express/);
+			assert.equal((await open().retryDelivery("answer")).text, refreshed.text);
+		} else if (!note && !answerOnly) {
 			const reply = await correct(open(), event, "answer");
 			assert.equal(reply.text, valid ? "One." : "Unknown.");
 			if (!valid) assert.doesNotMatch(JSON.stringify(shown), /Express|"total"/);
@@ -449,7 +563,7 @@ async function conversation(base, selected, change, answerOnly) {
 	}
 }
 
-async function receipt(base) {
+async function receipt(base, decision) {
 	const { project, directory, route, store, journal } = fixture(base);
 	const reader = createFileReader({
 		project,
@@ -459,27 +573,41 @@ async function receipt(base) {
 	});
 	const note = { name: "note", description: "Save the note", schema: {} };
 	const tools = [...reader.handlers().map(({ tool }) => tool), note];
-	let written;
+	const written = new Map();
+	const confirmation = {
+		kind: "value",
+		value: { confirmedBy: "user", occurred: decision },
+	};
 	const handler = {
 		tool: note,
 		authorize: (_, signal) => signal,
 		execute(request) {
-			assert.equal(written, undefined);
-			written = {
-				...request,
-				outcome: { kind: "effect", receipt: { saved: true } },
-			};
-			return written;
+			const { id } = request.call;
+			assert.equal(written.has(id), false);
+			const outcome =
+				id === "lookup"
+					? { kind: "value", value: request.call.arguments.train }
+					: id === "failed" || id === "independent"
+						? { kind: "failed", reason: "Unavailable" }
+						: id === "denied"
+							? { kind: "denied", reason: "Permission denied" }
+							: id === "confirm"
+								? confirmation
+								: { kind: "effect", receipt: { saved: true } };
+			const result = { ...request, outcome };
+			written.set(id, result);
+			if (id !== "confirm") return result;
 		},
 	};
 	const open = () =>
 		createAssignment({
+			engine: createEngine(budget),
 			store,
 			assignmentId: "schedule",
 			applies: () => true,
 			verifyResult(result) {
 				if (result.call.name !== note.name) return reader.verifyResult(result);
-				assert.deepEqual(result, written);
+				assert.deepEqual(result, written.get(result.call.id));
 				return true;
 			},
 			recovery: {
@@ -487,18 +615,42 @@ async function receipt(base) {
 				journal,
 				handlers: () => [...reader.handlers(), handler],
 			},
-			async *model(turn) {
+			async *model(turn, _, context) {
 				if (turn.runId === "answer") {
-					assert.deepEqual(turn.evidence, [written]);
+					assert.doesNotMatch(JSON.stringify([turn, context]), /Express/);
+					const ids = [
+						"independent",
+						"note",
+						...(decision === undefined ? [] : ["confirm"]),
+					];
+					assert.deepEqual(
+						turn.evidence.map(({ call }) => call.id),
+						ids,
+					);
+					for (const item of turn.evidence)
+						assert.deepEqual(item.outcome, written.get(item.call.id).outcome);
 					yield { kind: "candidate", text: "Note saved." };
 				} else if (!turn.results.length) {
-					yield { kind: "calls", calls: [read("route", "route.txt")] };
-				} else if (turn.results.length === 1) {
 					yield {
 						kind: "calls",
 						calls: [
-							bookings(turn.results[0].outcome.value.content),
-							{ name: note.name, id: "note", arguments: {} },
+							read("route", "route.txt"),
+							{ name: note.name, id: "independent", arguments: {} },
+						],
+					};
+				} else if (turn.results.length === 2) {
+					const train = turn.results[0].outcome.value.content;
+					yield {
+						kind: "calls",
+						calls: [
+							bookings(train),
+							...[
+								"lookup",
+								"failed",
+								"denied",
+								"note",
+								...(decision === undefined ? [] : ["confirm"]),
+							].map((id) => ({ name: note.name, id, arguments: { train } })),
 						],
 					};
 				} else yield { kind: "candidate", text: "Ready." };
@@ -514,9 +666,203 @@ async function receipt(base) {
 		tools,
 	});
 	event = await send(owner, await dispatch(owner, event));
+	if (decision !== undefined) {
+		const lost = await owner.dispatcher.dispatch(event);
+		assert.equal(lost.status, "missing");
+		assert.equal(lost.unresolved, undefined);
+		const held = await owner.dispatcher.dispatch(event);
+		assert.equal(held.status, "missing");
+		assert.equal(held.unresolved.call.id, "confirm");
+		assert.equal(
+			await owner.dispatcher.confirm(event, {
+				...held.unresolved,
+				occurred: decision,
+			}),
+			true,
+		);
+	}
 	await dispatch(owner, event);
+	const batch = journal.load("prepare", 2);
 	writeFileSync(route, "Local");
-	assert.equal((await correct(open(), event, "answer")).text, "Note saved.");
+	const answer = await correct(open(), event, "answer");
+	assert.equal(answer.text, "Note saved.");
+	let verified;
+	assert.equal(
+		await open().isCurrent(answer, (items) => {
+			verified = items;
+		}),
+		true,
+	);
+	assert.deepEqual(
+		verified.map(({ call }) => call.id),
+		["independent", "note", ...(decision === undefined ? [] : ["confirm"])],
+	);
+	assert.doesNotMatch(JSON.stringify(verified), /Express/);
+	assert.equal((await open().retryDelivery("answer")).text, answer.text);
+	assert.deepEqual(journal.load("prepare", 2), batch);
+	assert.equal(
+		batch.entries.find(({ call }) => call.id === "note").call.arguments.train,
+		"Express",
+	);
+}
+
+async function replay(base, change, compact) {
+	const { project, directory, route } = fixture(base);
+	const session = openSession({ directory });
+	const { store, journal } = session;
+	let withdrawn = false;
+	const reader = createFileReader({
+		project,
+		directory,
+		worker: "schedule",
+		access: (target) => (withdrawn && target === route ? "denied" : "allowed"),
+	});
+	const tool = {
+		name: "schedule",
+		description: "Check the schedule",
+		schema: {},
+	};
+	const operation = (id, args = {}) => ({
+		name: tool.name,
+		id,
+		arguments: args,
+	});
+	const records = new Map();
+	const handler = {
+		tool,
+		authorize: (_, signal) => signal,
+		execute(request) {
+			const { id } = request.call;
+			const outcome =
+				id === "lookup"
+					? { kind: "value", value: { route: "Express" } }
+					: id === "note"
+						? { kind: "effect", receipt: { saved: true } }
+						: {
+								kind: id === "blocked" ? "denied" : "failed",
+								reason: "Unavailable",
+							};
+			const result = { ...request, outcome };
+			records.set(id, result);
+			return result;
+		},
+	};
+	function verifyResult(result) {
+		if (result.call.name !== tool.name) return reader.verifyResult(result);
+		assert.deepEqual(result, records.get(result.call.id));
+		return true;
+	}
+	const dispatcher = createRecoverableDispatcher({
+		...reader,
+		store,
+		journal,
+		verifyResult,
+		handlers: () => [...reader.handlers(), handler],
+	});
+	const tools = dispatcher.discover();
+	const history = async (signal) =>
+		session.requestHistory({ tools, connection, verifyResult }, signal);
+	const engine = createEngine({
+		...budget,
+		context: async (_, signal) => ({ history: await history(signal) }),
+	});
+	const harness = createHarness({
+		store,
+		engine,
+		verifyResult,
+		async *model(turn, _, context) {
+			session.recordModel(turn.runId, context);
+			if (!turn.results.length)
+				yield {
+					kind: "calls",
+					calls: [read("route", "route.txt"), operation("independent")],
+				};
+			else if (turn.results.length === 2) {
+				const train = turn.results[0].outcome.value.content;
+				yield {
+					kind: "calls",
+					text: `Checking ${train}.`,
+					calls: [
+						operation("lookup"),
+						operation("blocked", { train }),
+						operation("missing", { train }),
+						operation("note", { train }),
+					],
+				};
+			} else yield { kind: "candidate", text: "Ready." };
+		},
+	});
+	try {
+		const host = { store, journal, engine, harness, dispatcher };
+		const input = await session.start("Prepare a schedule.", host, {
+			connection,
+			expected: [],
+		});
+		const answer = await runHost(host, input);
+		assert.equal(answer.text, "Ready.");
+		const original = store.load(answer.runId);
+		assert.deepEqual(original.fileInputs[0].reads, ["route"]);
+		if (change === "edit") writeFileSync(route, "Local");
+		if (change === "revoke") withdrawn = true;
+		const messages = await history(new AbortController().signal);
+		const calls = messages.flatMap((message) => message.calls ?? []);
+		const valid = change === "none";
+		assert.deepEqual(
+			calls.map(({ id }) => id),
+			valid
+				? ["route", "independent", "lookup", "blocked", "missing", "note"]
+				: ["independent", "note"],
+		);
+		if (valid) assert.match(JSON.stringify(messages), /Express/);
+		else assert.doesNotMatch(JSON.stringify(messages), /Express/);
+		assert.deepEqual(store.load(answer.runId), original);
+		if (compact)
+			assert.equal(
+				session
+					.stageContext()
+					.commit([{ role: "assistant", content: "Checked." }]),
+				true,
+			);
+		const prior = records.get("lookup");
+		let observed = false;
+		const next = select(
+			{
+				store,
+				engine: compact ? undefined : engine,
+				verifyResult,
+				async *model(turn) {
+					if (!turn.results.length)
+						yield { kind: "calls", calls: [prior.call] };
+					else {
+						observed = true;
+						yield {
+							kind: "candidate",
+							text: turn.results[0].outcome.value.route,
+						};
+					}
+				},
+			},
+			tools,
+			[{ tool, result: prior }],
+		);
+		const reply = (
+			await Array.fromAsync(
+				createHarness(next).run({
+					version,
+					runId: "next",
+					kind: "start",
+					input: "Use the earlier lookup.",
+					instructions: "",
+					tools,
+				}),
+			)
+		).at(-1);
+		assert.equal(reply.kind, "candidate");
+		assert.equal(observed, valid);
+		if (!valid) assert.doesNotMatch(reply.text, /Express/);
+	} finally {
+		session.close();
+	}
 }
 
 async function exercise(run) {
@@ -536,7 +882,29 @@ async function exercise(run) {
 if (process.argv[2])
 	await assignment(process.argv[2], JSON.parse(process.argv[3]));
 else {
-	await exercise(receipt);
+	await exercise(async (base) => {
+		const target = join(base, "long directory");
+		const alias = join(base, "short");
+		mkdirSync(target);
+		symlinkSync(
+			realpathSync.native(target),
+			alias,
+			process.platform === "win32" ? "junction" : "dir",
+		);
+		await assignment(alias, {
+			stage: "accepted",
+			change: "revoke",
+			selected: false,
+			ordinary: true,
+		});
+	});
+	for (const change of ["none", "edit", "revoke"])
+		for (const compact of [false, true])
+			await exercise((base) => replay(base, change, compact));
+	for (const change of ["none", "edit", "grant"])
+		await exercise((base) => conversation(base, false, change, false, true));
+	for (const decision of [undefined, true, false])
+		await exercise((base) => receipt(base, decision));
 	for (const selected of [false, true, "direct", "supplied"]) {
 		for (const change of ["none", "edit", "grant"])
 			for (const answerOnly of [false, true])
@@ -544,6 +912,30 @@ else {
 					conversation(base, selected, change, answerOnly),
 				);
 		if (typeof selected === "string") continue;
+		for (const outcome of ["failed", "denied"]) {
+			for (const [stage, change] of [
+				["accepted", "edit"],
+				["accepted", "none"],
+				["journal", "revoke"],
+				["journal", "none"],
+				["older", "edit"],
+				["older", "none"],
+				["chain", "delete"],
+				["chain", "scope"],
+				["restart", "revoke"],
+				["delivery", "edit"],
+				["fallback", "edit"],
+			])
+				await exercise((base) =>
+					assignment(base, {
+						selected,
+						stage,
+						change,
+						ordinary: !selected,
+						outcome,
+					}),
+				);
+		}
 		for (const [stage, changes] of [
 			["accepted", ["edit", "delete", "revoke", "none"]],
 			["journal", ["edit", "scope", "revoke", "none"]],

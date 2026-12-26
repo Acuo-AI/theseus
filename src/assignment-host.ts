@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createAssignment, type AssignmentOptions } from "./assignments.ts";
+import { recordedAction } from "./file-evidence.ts";
 import type { RunState, Store, ToolResult } from "./index.js";
 
 type Options = Omit<AssignmentOptions, "assignmentId" | "store" | "applies"> &
@@ -48,7 +49,7 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 				: store,
 			applies: options.applies ?? (() => true),
 			async *model(turn, signal, context) {
-				const prior = structuredClone(turn.evidence);
+				const prior = structuredClone(turn.evidence.map(recordedAction));
 				evidence(turn.runId, prior);
 				const changes = prior.filter(
 					(result) => result.outcome.kind === "effect",
@@ -58,7 +59,8 @@ export function assignmentFactory({ store: owner, ...options }: Options) {
 						...resuming.results.map(({ call }) => call),
 						...resuming.pending,
 					];
-					for (const result of turn.results) {
+					for (const view of turn.results) {
+						const result = recordedAction(view);
 						const { runId, call, outcome } = result;
 						if (
 							outcome.kind === "effect" &&

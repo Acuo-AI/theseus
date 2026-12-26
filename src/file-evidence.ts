@@ -189,6 +189,29 @@ export function currentFile(target: FileTarget, value: Json, retired = false) {
 export const unavailableFile =
 	"I couldn’t verify that file. Check access and read it again.";
 
+export function actionRecord({ outcome }: ToolResult) {
+	if (outcome.kind === "effect") return true;
+	if (outcome.kind !== "value" || !fields(outcome.value)) return false;
+	const { value } = outcome;
+	return (
+		value.confirmedBy === "user" &&
+		typeof value.occurred === "boolean" &&
+		Object.keys(value).length === 2
+	);
+}
+
+const originals = new WeakMap<ToolResult, ToolResult>();
+
+export function actionOnly(result: ToolResult) {
+	const visible = { ...result, call: { ...result.call, arguments: {} } };
+	originals.set(visible, recordedAction(result));
+	return visible;
+}
+
+export function recordedAction(result: ToolResult) {
+	return originals.get(result) ?? result;
+}
+
 export function readHistory(
 	{ call, outcome }: ToolResult,
 	later: () => { call: ToolCall; outcome?: ToolResult["outcome"] }[],
@@ -252,12 +275,18 @@ export function afterEdits(
 	}
 	if (!old.size) return { turn, context };
 	const ids = new Set(Array.from(old, (result) => result.call.id));
+	const actions = new Set(
+		Array.from(old)
+			.filter(actionRecord)
+			.map((result) => result.call.id),
+	);
 	return {
 		turn: {
 			...turn,
 			results: turn.results.flatMap((result): ToolResult[] => {
 				if (result.runId !== turn.runId || !ids.has(result.call.id))
 					return [result];
+				if (actions.has(result.call.id)) return [actionOnly(result)];
 				if (!obsolete?.has(result.call.id)) return [];
 				return [
 					{
@@ -276,9 +305,15 @@ export function afterEdits(
 			...context,
 			messages: context.messages.flatMap((m): ModelMessage[] => {
 				const hide = (id: string) => ids.has(id) && !comparison?.has(id);
-				if (m.callId && hide(m.callId)) return [];
+				if (m.callId && hide(m.callId) && !actions.has(m.callId)) return [];
 				if (!m.calls?.some((call) => hide(call.id))) return [m];
-				const calls = m.calls.filter((call) => !hide(call.id));
+				const calls = m.calls.flatMap((call) =>
+					actions.has(call.id)
+						? [{ ...call, arguments: {} }]
+						: hide(call.id)
+							? []
+							: [call],
+				);
 				return calls.length ? [{ role: m.role, content: "", calls }] : [];
 			}),
 		},
@@ -305,17 +340,39 @@ export function hasFileReads(results: ToolResult[]) {
 	return results.some(isFileRead);
 }
 
+const carriedInputs = new WeakMap<ToolResult, Dependency[]>();
+
+export function carryInputs(result: ToolResult, sources: Dependency[]) {
+	if (sources.length) carriedInputs.set(result, sources);
+}
+
+function references(keys: Omit<Dependency, "position">[]) {
+	return Array.from(
+		new Map(
+			keys.map(
+				({ runId, callId, digest, external }) =>
+					[
+						digest,
+						{ runId, callId, digest, ...(external && { external }) },
+					] as const,
+			),
+		).values(),
+	);
+}
+
 export function savePreviousInputs(state: RunState, evidence: ToolResult[]) {
-	const previous = evidence.filter(isFileRead).map((item) => {
-		const { runId, callId, digest } = referenceFor(item);
-		return { runId, callId, digest };
-	});
+	const previous = references(
+		evidence.flatMap((item) =>
+			isFileRead(item) ? [referenceFor(item)] : (carriedInputs.get(item) ?? []),
+		),
+	);
 	if (!previous.length) return;
 	const first = state.pending[0].id;
 	state.fileInputs ??= [];
 	const inputs = state.fileInputs;
 	const snapshot = inputs.find((item) => item.first === first);
-	if (snapshot) snapshot.previous = previous;
+	if (snapshot)
+		snapshot.previous = references([...(snapshot.previous ?? []), ...previous]);
 	else inputs.push({ first, reads: [], previous });
 }
 
@@ -337,28 +394,19 @@ export function closeDependencies(state: RunState) {
 			snapshot = { first, reads: reads.map(({ call }) => call.id) };
 			inputs.push(snapshot);
 		}
-		snapshot.previous = [
-			...(snapshot.previous ?? []),
-			...previous.map(({ runId, callId, digest, external }) => ({
-				runId,
-				callId,
-				digest,
-				...(external && { external }),
-			})),
-		];
+		snapshot.previous = references([...(snapshot.previous ?? []), ...previous]);
 	}
 	delete state.fileDependencies;
 }
 
 export function noteInputs(inputs: Set<string>, turn: Turn) {
 	for (const result of turn.results)
-		if (result.runId === turn.runId && fileValue(result, true))
-			inputs.add(result.call.id);
+		if (result.runId === turn.runId) inputs.add(result.call.id);
 }
 
 export function saveInputs(
 	state: RunState,
-	{ inputs, renewals }: ReturnType<typeof fileView>,
+	{ presentedInputs, renewals }: ReturnType<typeof fileView>,
 ) {
 	if (!state.fileBatches?.length && !hasFileReads(state.results)) return;
 	const repeated = state.pending.flatMap(({ id }) => {
@@ -369,7 +417,7 @@ export function saveInputs(
 		...(state.fileInputs ?? []),
 		{
 			first: state.pending[0].id,
-			reads: [...inputs],
+			...presentedInputs(),
 			...(repeated.length && { repeated }),
 		},
 	];
@@ -715,7 +763,10 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 	const expiry = new Map<ToolResult, number>();
 	const prior = new Map<ToolResult, ToolResult[]>();
 	const previous = new Map<ToolResult, Dependency[]>();
-	const timeline = session && !edits.size && !replacements.size ? [] : results;
+	const timeline =
+		session && !fileInputs.length && !hasFileReads(results) && !expired.size
+			? []
+			: results;
 	for (const [index, result] of timeline.entries()) {
 		const start = batchStart(state, index);
 		if (start === undefined) continue;
@@ -729,13 +780,17 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 			const end = expiry.get(read);
 			return end === undefined || (end >= start && end !== index);
 		});
-		prior.set(result, sources);
+		prior.set(
+			result,
+			actionRecord(result)
+				? reads.filter((item) => (expiry.get(item) ?? Infinity) >= start)
+				: sources,
+		);
 		if (snapshot?.previous)
 			previous.set(
 				result,
 				snapshot.previous.map((source) => ({ ...source, position: start })),
 			);
-		if (!fileValue(result, true)) continue;
 		const edit = replaced(target(result), index + 1);
 		const replacement = replacements.get(result);
 		const own =
@@ -764,7 +819,7 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 				results[end].call.name === "read_file"
 			)
 				comparison.add(result.call.id);
-			if (own === undefined) obsolete.add(result.call.id);
+			if (own === undefined && isFileRead(result)) obsolete.add(result.call.id);
 		}
 	}
 	const fresh = freshRequests(byId, retired, fileInputs);
@@ -789,7 +844,13 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 			inputs,
 			active: new Set(
 				results
-					.filter((read) => fileValue(read, true) && !retired.has(read))
+					.filter(
+						(read) =>
+							!retired.has(read) &&
+							(isFileRead(read) ||
+								prior.get(read)?.length ||
+								previous.get(read)?.length),
+					)
 					.map((read) => read.call.id),
 			),
 			expiry: new Map(Array.from(expiry, ([read, end]) => [read.call.id, end])),
@@ -798,6 +859,24 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 	return {
 		...fresh,
 		inputs,
+		presentedInputs() {
+			const reads = new Set<string>();
+			const earlier: Dependency[] = [];
+			for (const id of inputs) {
+				const item = byId.get(id);
+				if (!item || retired.has(item)) continue;
+				if (isFileRead(item)) reads.add(id);
+				else {
+					for (const source of prior.get(item) ?? [])
+						if (!retired.has(source)) reads.add(source.call.id);
+					earlier.push(...(previous.get(item) ?? []));
+				}
+			}
+			return {
+				reads: [...reads],
+				...(earlier.length && { previous: references(earlier) }),
+			};
+		},
 		retired,
 		comparison,
 		obsolete,
@@ -814,7 +893,7 @@ export function fileView(state: FileTimeline, session?: EngineSession) {
 			if (!reads || retired.has(result)) return;
 			return [
 				...reads
-					.filter((read) => !retired.has(read))
+					.filter((read) => !retired.has(read) || actionRecord(result))
 					.map((read) => referenceFor(read)),
 				...(previous.get(result) ?? []),
 				...fileDependencies.filter(
@@ -916,7 +995,7 @@ export function trackSelections(
 		return !check || check();
 	}
 	function register(result: ToolResult, access: AbortSignal | false) {
-		if (!fileValue(result, true)) return;
+		if (result.outcome.kind !== "value") return;
 		const grant = {
 			result,
 			allowed: () => access instanceof AbortSignal && !access.aborted,
@@ -969,15 +1048,25 @@ export function trackSelections(
 		async observe(observations: ToolResult[], history?: ModelMessage[]) {
 			const resolve = history && sources.get(history);
 			for (const result of observations) {
-				if (!grants.size || !fileValue(result, true)) continue;
+				if (!grants.size || result.outcome.kind !== "value") continue;
 				const key = referenceFor(result, 0);
 				const grant = grants.get(key.digest);
 				if (!grant || seen.has(key.digest)) continue;
 				const [read, ...dependencies] =
 					(await (resolve ?? external)(key)) ?? [];
+				if (!isFileRead(result) && !read) {
+					const stored = await store.load(result.runId);
+					if (
+						stored?.runId !== result.runId ||
+						(!stored.fileInputs?.length &&
+							!stored.fileDependencies?.length &&
+							!hasFileReads(stored.results))
+					)
+						continue;
+				}
 				if (!read) return false;
 				seen.add(key.digest);
-				reads.push(granted(read, grant));
+				if (isFileRead(result)) reads.push(granted(read, grant));
 				for (const source of dependencies) {
 					if (expired?.size && expired.has(fingerprint(source.result)))
 						continue;

@@ -8,6 +8,8 @@ import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
 import {
+	actionOnly,
+	actionRecord,
 	hasFileReads,
 	referenceFor,
 	rememberHistory,
@@ -1014,9 +1016,26 @@ export function openSession(options: SessionOptions = {}) {
 		}
 		async function checked(result: ToolResult) {
 			const [record, ...sources] = (await resolve(referenceFor(result))) ?? [];
-			if (!record || !(await allowed(record))) return;
-			for (const source of sources) if (!(await allowed(source))) return;
-			return { ...record, sources };
+			if (record) {
+				if (!(await allowed(record))) return;
+				let valid = true;
+				for (const source of sources)
+					if (!(await allowed(source))) valid = false;
+				if (valid) return { ...record, sources };
+			}
+			if (!actionRecord(result)) return;
+			const tool = definitions.get(result.call.name);
+			const original = lookup(result.runId)?.state.tools.find(
+				(item) => item.name === result.call.name,
+			);
+			if (!tool || !isDeepStrictEqual(tool, original)) return;
+			const receipt = record ?? {
+				result,
+				allowed: (value: ToolResult) =>
+					verifyResult(value, structuredClone(tool)),
+			};
+			if (!(await allowed(receipt))) return;
+			return { ...receipt, result: actionOnly(result), sources: [] };
 		}
 		rememberHistory(messages, resolve);
 		for (const [i, message] of plain.entries()) {
@@ -1038,7 +1057,12 @@ export function openSession(options: SessionOptions = {}) {
 					if (!visible.length) continue;
 					const batch = replayBatch(
 						visible.map(({ result }) => result),
-						visible.length === ids.length ? text : "",
+						visible.length === ids.length &&
+							visible.every(
+								({ result }) => result === turn.results.get(result.call.id),
+							)
+							? text
+							: "",
 					);
 					for (const [index, record] of visible.entries())
 						rememberRead(

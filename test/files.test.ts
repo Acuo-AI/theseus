@@ -3388,6 +3388,131 @@ for (const source of methods)
 				await orderedLookup(t, selected, source, lookup);
 	});
 
+test("a verified edit removes dependent failure details from the model, correction and replay", async (t) => {
+	for (const selected of [false, true]) {
+		for (const denied of [false, true]) {
+			const f = fixture(t);
+			const ledger = join(f.project, "bookings.txt");
+			if (denied) writeFileSync(ledger, "08:45\n");
+			const access = f.open(undefined, (_, target) =>
+				target === ledger && denied ? "denied" : "allowed",
+			);
+			const session = openSession(f.scope);
+			try {
+				const { store, journal } = session;
+				const dispatcher = createRecoverableDispatcher({
+					...access,
+					store,
+					journal,
+				});
+				const read = f.request("read_file", { path: name }).call;
+				const notice = f.request("read_file", { path: "notice.txt" }).call;
+				const dependent = f.request("read_file", {
+					path: "bookings.txt",
+					select: { kind: "count", contains: "08:45" },
+				}).call;
+				const edit = f.request("edit_file", change).call;
+				let checked = false;
+				const adapters: Adapters = {
+					store,
+					verifyResult: access.verifyResult,
+					engine: createEngine({ contextTokens: 16384, outputTokens: 512 }),
+					model: fileEvidenceModel(async function* (turn, _, context) {
+						assert.ok(context);
+						session.recordModel(turn.runId, context);
+						const find = (call: ToolCall) =>
+							turn.results.find((item) => item.call.id === call.id);
+						if (find(edit)) {
+							assert.equal(find(notice)?.outcome.kind, "failed");
+							assert.equal(find(dependent), undefined);
+							assert.ok(
+								!context.messages.some(
+									(message) =>
+										message.callId === dependent.id ||
+										message.calls?.some(({ id }) => id === dependent.id),
+								),
+							);
+							assert.doesNotMatch(
+								JSON.stringify(context.messages),
+								/Counting departures/,
+							);
+							yield { kind: "candidate", text: "Checking." };
+						} else if (find(dependent)) {
+							assert.equal(
+								find(dependent)?.outcome.kind,
+								denied ? "denied" : "failed",
+							);
+							yield { kind: "calls", calls: [edit] };
+						} else if (find(read)) {
+							yield {
+								kind: "calls",
+								text: "Counting departures.",
+								calls: [dependent],
+							};
+						} else yield { kind: "calls", calls: [read, notice] };
+					}, access.verifyResult),
+					answers: {
+						subjects: () => [
+							{ kind: "action", callId: edit.id, label: "change the time" },
+						],
+						claims: () => undefined,
+						correct({ turn, evidence }) {
+							assert.ok(
+								!turn.results.some(({ call }) => call.id === dependent.id),
+							);
+							assert.deepEqual(evidence, [
+								{ kind: "completed", label: "change the time" },
+							]);
+							checked = true;
+						},
+					},
+				};
+				const options = selected
+					? selectTools(adapters, () => ({
+							kind: "reads",
+							reads: dispatcher
+								.discover()
+								.filter(({ name }) => name === "read_file"),
+							current: (_, signal) => signal,
+							answer: () => "Checking.",
+						}))
+					: adapters;
+				const host = {
+					store,
+					journal,
+					dispatcher,
+					engine: options.engine,
+					harness: createHarness(options),
+				};
+				const event = await runHost(
+					host,
+					await session.start("Count, then update the time.", host),
+				);
+				assert.equal(event.kind, "candidate");
+				assert.ok(checked);
+				const history = await session.requestHistory(
+					{ tools: dispatcher.discover(), verifyResult: access.canReplay },
+					signal,
+				);
+				assert.ok(!history.some((message) => message.callId === dependent.id));
+				assert.ok(history.some((message) => message.callId === notice.id));
+				assert.ok(history.some((message) => message.callId === edit.id));
+				const restricted = await session.requestHistory(
+					{ tools: dispatcher.discover(), verifyResult: f.open().canReplay },
+					signal,
+				);
+				assert.ok(!restricted.some((message) => message.callId === edit.id));
+				assert.equal(
+					(await store.load(event.runId))?.results[2].outcome.kind,
+					denied ? "denied" : "failed",
+				);
+			} finally {
+				session.close();
+			}
+		}
+	}
+});
+
 test("file reads retire across a batch, a later approval and a restarted journal", async (t) => {
 	for (const selected of [false, true]) {
 		for (const mode of [
