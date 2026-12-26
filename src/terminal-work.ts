@@ -6,7 +6,12 @@ import {
 } from "./client.ts";
 import { appendAttachments, type Attachment } from "./attachments.ts";
 import type { HostResult } from "./host.js";
-import { publicText, reviewTarget, type Evidence } from "./output.ts";
+import {
+	publicText,
+	resultFor,
+	reviewTarget,
+	type Evidence,
+} from "./output.ts";
 import type { QueuedRequest } from "./queue.js";
 import { observe } from "./run.ts";
 import type { ApprovalLabel } from "./sessions.js";
@@ -58,6 +63,11 @@ export function foreground({
 	const view = observe(evidence);
 	let active: ReturnType<typeof steer> | undefined;
 	let loaded = false;
+	let awaitingDelivery = false;
+	function deliver() {
+		answered();
+		awaitingDelivery = false;
+	}
 	const corrections: string[] = [];
 	const additions: Attachment[] = [];
 	let attached: string | undefined;
@@ -101,10 +111,13 @@ export function foreground({
 				queued: queued?.id,
 				approve: permission,
 				onDispatch: view.dispatch,
-				onAnswer: answered,
+				onAnswer: deliver,
 				onCompaction,
 				onEvent(event) {
 					loaded = true;
+					if (event.kind === "candidate")
+						awaitingDelivery =
+							resultFor(evidence, event.text).outcome === "answered";
 					view.event(event);
 					if (event.kind === "progress" && !signal.aborted)
 						progress(publicText(event.text));
@@ -119,7 +132,10 @@ export function foreground({
 						queue: session.requests,
 						signal,
 						pendingMaintenance,
-						answered,
+						saved() {
+							awaitingDelivery = true;
+						},
+						answered: deliver,
 						current,
 						progress,
 					});
@@ -156,5 +172,10 @@ export function foreground({
 		return true;
 	}
 
-	return { run, correct, editable: () => !!active || !loaded };
+	return {
+		run,
+		correct,
+		editable: () => !!active || !loaded,
+		awaitingDelivery: () => awaitingDelivery,
+	};
 }

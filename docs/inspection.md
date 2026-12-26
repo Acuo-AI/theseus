@@ -10,7 +10,7 @@ Each call to the connected model counts once, even when the model streams severa
 
 If you change a request while it’s running, the report keeps both the interrupted attempt and the correction. Each queued request gets its own report when it starts. `/usage` counts queued requests and corrections across the conversation.
 
-Automatic summaries appear with the request that needed them. Summaries you start with `/compact` count toward `/usage` and leave `/inspect` on the last request.
+Automatic summaries appear with the request that needed them. If the price arrives after the answer or during a later turn, it updates the same summary once and leaves the answer times unchanged. Summaries you start with `/compact` count toward `/usage` and leave `/inspect` on the last request.
 
 An optional title, presentation summary or other maintenance stays with the request that started it. The report distinguishes work for that reply from a separate request. Stop and corrections cancel work for the affected reply. Separate work keeps its own cancellation signal. Reopening the conversation won’t run either job again.
 

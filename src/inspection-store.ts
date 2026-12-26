@@ -40,7 +40,7 @@ export type InspectionOwner = InspectionScope & {
 	session: string;
 	previousTurns?: number;
 	queued?: boolean;
-	preparation?: Measurement;
+	preparation?: Inspection;
 };
 
 function path({ directory, project }: InspectionScope) {
@@ -244,17 +244,17 @@ async function capture<T>(
 	request: { runId: string; kind: HostRequest["kind"] } | undefined,
 	action: (inspection: Inspection) => Promise<T>,
 ) {
+	const inspection = scope.preparation ?? new Inspection();
 	let store: ReturnType<typeof writer> | undefined;
 	try {
 		store = writer(scope, request?.runId ?? randomUUID(), !request);
 	} catch {
-		return action(new Inspection());
+		return action(inspection);
 	}
 	const target = store;
 	try {
-		const inspection = new Inspection({
+		inspection.record({
 			prior: target.prior,
-			preparation: scope.preparation,
 			queued: scope.queued,
 			saveMaintenance(task) {
 				try {
@@ -279,18 +279,14 @@ async function capture<T>(
 	}
 }
 
-export function savePreparation(scope: InspectionOwner, facts: Measurement) {
-	if (!facts.requests.length) return;
-	try {
-		const store = writer(scope, randomUUID(), true);
-		try {
-			store.save(facts);
-		} finally {
-			store.close();
-		}
-	} catch {
-		return;
-	}
+export async function savePreparation(
+	scope: InspectionOwner,
+	outcome: "cancelled" | "failed",
+) {
+	if (!scope.preparation?.hasRequests) return;
+	await capture(scope, undefined, async (inspection) => {
+		inspection.finish(outcome);
+	});
 }
 
 export async function recordAssignment<T extends { outcome: Outcome }>(

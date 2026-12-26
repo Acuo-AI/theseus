@@ -613,6 +613,7 @@ export async function perform({
 	let host = await open();
 	const setup = new Inspection();
 	const report: InspectionOwner = {
+		preparation: setup,
 		project: options.project,
 		session: session.id,
 		previousTurns: session.turnCount(),
@@ -721,7 +722,6 @@ export async function perform({
 			const pending = [...(attachments ?? [])];
 			check?.([tools, evidence.expected]);
 			if (replacePrompt) await session.replaceInput(host);
-			report.preparation = setup.finish("answered");
 			measuring = true;
 			return await runAssignment({
 				inspection: report,
@@ -777,7 +777,6 @@ export async function perform({
 			}
 		}
 		delegated = true;
-		report.preparation = setup.finish("answered");
 		measuring = true;
 		const result = await recordRun(report, observed, request, {
 			evidence,
@@ -807,10 +806,7 @@ export async function perform({
 			: result;
 	} finally {
 		if (!measuring)
-			savePreparation(
-				report,
-				setup.finish(signal?.aborted ? "cancelled" : "failed"),
-			);
+			await savePreparation(report, signal?.aborted ? "cancelled" : "failed");
 		if (!delegated) await host.close?.();
 	}
 }

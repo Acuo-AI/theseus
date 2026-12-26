@@ -80,16 +80,24 @@ type Options = {
 	save?: (facts: Measurement, changed?: Request) => void;
 	saveMaintenance?: (task: MaintenanceRecord) => void;
 	prior?: Measurement;
-	preparation?: Measurement;
 	queued?: boolean;
 };
 
 export class Inspection {
 	private readonly now: () => number;
-	private readonly save?: Options["save"];
-	private readonly saveMaintenance?: Options["saveMaintenance"];
-	private readonly start: number;
-	private readonly data: Measurement;
+	private save?: Options["save"];
+	private saveMaintenance?: Options["saveMaintenance"];
+	private start: number;
+	private data: Measurement = {
+		outcome: "interrupted",
+		elapsed: 0,
+		toolWait: 0,
+		verification: 0,
+		requests: [],
+		tools: [],
+		resumes: 0,
+	};
+	private readonly delegated = new WeakMap<Request, Request>();
 	private batch: Operation[] = [];
 	private readonly operations = new Map<string, Operation>();
 	private revision = 0;
@@ -99,33 +107,28 @@ export class Inspection {
 	constructor({
 		now = () => performance.now(),
 		save,
-		saveMaintenance,
-		prior,
-		preparation,
-		queued,
-	}: Options = {}) {
+	}: Pick<Options, "now" | "save"> = {}) {
 		this.now = now;
-		this.start =
-			now() -
-			(prior?.elapsed ?? 0) -
-			(preparation?.requests.length ? preparation.elapsed : 0);
+		this.start = now();
+		this.save = save;
+	}
+
+	get hasRequests() {
+		return this.data.requests.length > 0;
+	}
+
+	record({ save, saveMaintenance, prior, queued }: Omit<Options, "now">) {
+		if (!this.hasRequests) this.start = this.now();
 		this.save = save;
 		this.saveMaintenance = saveMaintenance;
-		this.data = prior
-			? structuredClone(prior)
-			: {
-					outcome: "interrupted",
-					elapsed: 0,
-					toolWait: 0,
-					verification: 0,
-					requests: [],
-					tools: [],
-					resumes: 0,
-				};
-		this.data.outcome = "interrupted";
+		if (prior) {
+			this.start -= prior.elapsed;
+			const previous = structuredClone(prior);
+			previous.requests.push(...this.data.requests);
+			previous.outcome = "interrupted";
+			this.data = previous;
+		}
 		if (queued) this.data.queued = true;
-		if (preparation?.requests.length)
-			this.data.requests.push(...preparation.requests);
 	}
 
 	observe<T>(run: () => T) {
@@ -133,6 +136,13 @@ export class Inspection {
 	}
 
 	private checkpoint(changed?: Request) {
+		while (changed) {
+			const request = this.delegated.get(changed);
+			if (!request) break;
+			request.usage = { ...request.usage, ...changed.usage };
+			delete changed.usage;
+			changed = request;
+		}
 		this.data.elapsed = (this.end ?? this.now()) - this.start;
 		this.save?.(this.data, changed);
 	}
@@ -200,6 +210,11 @@ export class Inspection {
 		if (wrapper) {
 			const index = this.data.requests.indexOf(wrapper);
 			if (index !== -1) this.data.requests.splice(index, 1);
+			if (wrapper.usage) {
+				current.usage = wrapper.usage;
+				delete wrapper.usage;
+			}
+			this.delegated.set(wrapper, current);
 			if (purpose === "correction") current.modelCalled = true;
 		}
 		this.data.requests.push(current);

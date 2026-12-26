@@ -161,6 +161,7 @@ export function preparePreview(directory: string) {
 		"test/stable-history.mjs",
 		"test/steering-host.mjs",
 		"test/steering.mjs",
+		"test/summary-usage.mjs",
 		"test/terminal-client.mjs",
 		"test/terminal-host.mjs",
 		"test/terminal.mjs",

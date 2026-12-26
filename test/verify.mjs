@@ -254,6 +254,7 @@ function install(record, step) {
 		run("notebook.mjs");
 		run("inspection.mjs");
 		run("delivery.mjs");
+		run("summary-usage.mjs");
 		run("evidence.mjs");
 		run("continued-evidence.mjs");
 		run("reused-evidence.mjs");

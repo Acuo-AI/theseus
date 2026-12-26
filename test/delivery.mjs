@@ -199,6 +199,7 @@ async function closing(client, result) {
 			assert.equal(reply.answer, failed ? undefined : answer);
 		} else {
 			await terminal.see(failed ? "The request failed." : answer);
+			if (failed) await terminal.see("Use Tab in /sessions");
 			await terminal.see(idle);
 		}
 		if (failed) {
@@ -208,12 +209,30 @@ async function closing(client, result) {
 				report,
 				/Answered\.|First useful answer|Stable answer|Presentation summary/,
 			);
+			assert.deepEqual(log(), ["read", "closing", "failed"]);
+			if (terminal) {
+				await terminal.see("Conversations, newest first", "/sessions\r");
+				await terminal.see(answer, "\t");
+				await terminal.see("Conversations, newest first", "\x1b");
+				await terminal.see(idle, "\x1b");
+				await terminal.leave();
+				terminal = undefined;
+			}
+			const [session] = listSessions({
+				project: cwd,
+				host,
+				directory: join(cwd, ".theseus", "sessions"),
+			});
+			terminal = interactive(options, "resume", session.id, "--host", host);
+			await terminal.see(answer);
+			await terminal.see(idle);
 			assert.deepEqual(log(), [
 				"read",
 				"closing",
 				"failed",
 				...(script ? [] : ["displayed"]),
 			]);
+			assert.equal(inspect(), report);
 		} else {
 			await until(() => log().includes("summary"));
 			assert.deepEqual(log(), [

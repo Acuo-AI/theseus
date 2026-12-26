@@ -12,9 +12,12 @@ import {
 	measurements,
 	recordRun,
 	recordSummary,
+	savePreparation,
 } from "../src/inspection-store.ts";
 import {
 	activeInspection,
+	Inspection,
+	measuredConnection,
 	measuredModel,
 	reportUsage,
 } from "../src/inspection.ts";
@@ -152,6 +155,70 @@ test("a manual summary counts once and leaves the preceding request available", 
 	assert.match(describeUsage(measurements(scope)), /11 tokens/);
 	assert.match(describeUsage(measurements(scope)), /Cost 0\.3/);
 });
+
+for (const phase of ["resume", "failed", "cancelled", "manual"] as const) {
+	test(`a late summary price follows its measured call after ${phase}`, async (t) => {
+		const scope = { ...directory(t), session: phase };
+		const release = Promise.withResolvers<void>();
+		const received = Promise.withResolvers<void>();
+		const connection = measuredConnection(async function* () {
+			reportUsage({ totalTokens: 3 });
+			yield { kind: "candidate", text: privateWord };
+		});
+		const model = measuredModel(async function* (...args) {
+			reportUsage({ inputTokens: 2 });
+			yield* connection(...args);
+			release.promise.then(() => {
+				reportUsage({ cost: 0.28 });
+				reportUsage({ cost: 0.28 });
+				received.resolve();
+			});
+		});
+		async function summarize() {
+			for await (const reply of model(turn, signal, {
+				messages: [],
+				purpose: "compaction",
+				contextTokens: 2048,
+				outputTokens: 384,
+				toolChoice: "none",
+			}))
+				assert.equal(reply.text, privateWord);
+		}
+		const preparation = new Inspection();
+		if (phase === "manual") await recordSummary(scope, signal, summarize);
+		else await preparation.observe(summarize);
+		if (phase === "resume") {
+			const target = host(
+				async function* (command) {
+					if (command.kind === "start")
+						yield { ...position, kind: "calls", calls: [call] };
+					else {
+						yield { ...position, kind: "resumed", pending: [] };
+						yield answer;
+					}
+				},
+				async () => ({ status: "needs_approval", results: [] }),
+			);
+			await recordRun({ ...scope, preparation }, target, start);
+			await recordRun(scope, target, { ...position, kind: "resume" });
+			assert.equal(lastRequest(scope)?.resumes, 1);
+		} else if (phase !== "manual") {
+			await savePreparation({ ...scope, preparation }, phase);
+			assert.equal(measurements(scope)[0].outcome, phase);
+		}
+		const before = measurements(scope);
+		assert.equal(before.length, 1);
+		assert.equal(before[0].requests.length, 1);
+		const [summary] = before[0].requests;
+		assert.equal(summary.purpose, "summary");
+		assert.deepEqual(summary.usage, { inputTokens: 2, totalTokens: 3 });
+		release.resolve();
+		await received.promise;
+		summary.usage = { ...summary.usage, cost: 0.28 };
+		assert.deepEqual(measurements(scope), before);
+		if (phase !== "resume") assert.equal(lastRequest(scope), undefined);
+	});
+}
 
 test("a missing notebook reply, restart and verified lookup leave two attempts and two lines", async (t) => {
 	const scope = { ...directory(t), session: "book" };

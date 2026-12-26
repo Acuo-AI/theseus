@@ -273,6 +273,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	const { checks } = readJSON(join(results, run, "comparison.json"));
 	for (const script of [
 		"delivery.mjs",
+		"summary-usage.mjs",
 		"assignment-evidence.mjs",
 		"foreground-evidence.mjs",
 		"evidence.mjs",

@@ -48,6 +48,7 @@ type Options = {
 	binding?: AssignmentBinding;
 	signal: AbortSignal;
 	pendingMaintenance?: Promise<unknown>[];
+	saved?(): void;
 	answered?(): void;
 	progress(text: string): void;
 	current(prompt: string): void;
@@ -61,6 +62,7 @@ export function steer({
 	binding,
 	signal,
 	pendingMaintenance,
+	saved: onSaved,
 	answered,
 	progress,
 	current,
@@ -163,6 +165,7 @@ export function steer({
 				session,
 				active.prior,
 			);
+			if (response.outcome === "answered") onSaved?.();
 			done.resolve({ ...response, completed: result });
 		};
 		active.work = maintenance(

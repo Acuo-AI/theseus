@@ -103,15 +103,17 @@ const commands: Action[] = [
 
 type PublicTurn = ReturnType<typeof previewSession>[number];
 
-function outcomeText(turn: PublicTurn, compact = false) {
+function outcomeText(turn: PublicTurn, compact = false, hideAnswer = false) {
 	const lines: string[] = [];
 	const action = publicText(turn.approval?.description ?? "").replace(
 		/\s+/g,
 		" ",
 	);
 	const details = publicText(turn.approval?.details.join(", ") ?? "");
-	if (turn.answer !== undefined) lines.push(publicText(turn.answer));
-	else if (turn.stopped) lines.push(compact ? "Stopped." : messages.cancelled);
+	if (turn.answer !== undefined) {
+		if (!hideAnswer) lines.push(publicText(turn.answer));
+	} else if (turn.stopped)
+		lines.push(compact ? "Stopped." : messages.cancelled);
 	else if (turn.approval === undefined) lines.push("Unfinished request.");
 	else if (compact)
 		lines.push(
@@ -610,16 +612,22 @@ export class Terminal {
 		);
 	}
 
-	private restore(session: Conversation, hideLast = false) {
+	private restore(session: Conversation, hide?: "turn" | "answer") {
 		const last = session.lastTurn();
 		this.waiting = session.requests.waiting();
 		const turns = session.transcript();
-		if (hideLast) turns.pop();
-		this.transcript = turns.flatMap((turn, index) => [
-			`> ${publicText(turn.input)}`,
-			...(this.commandLog.get(index) ?? []),
-			outcomeText(turn),
-		]);
+		if (hide === "turn") turns.pop();
+		this.transcript = turns.flatMap((turn, index) =>
+			[
+				`> ${publicText(turn.input)}`,
+				...(this.commandLog.get(index) ?? []),
+				outcomeText(
+					turn,
+					false,
+					hide === "answer" && index === turns.length - 1,
+				),
+			].filter(Boolean),
+		);
 		this.pending =
 			!!last && last.status !== "answered" && last.status !== "cancelled";
 		this.replaceable = this.pending && session.canReplacePrompt();
@@ -752,6 +760,7 @@ export class Terminal {
 	private async send(input?: string, queued?: QueuedRequest, change?: string) {
 		const session = this.session;
 		if (!session) return;
+		let withheld = false;
 		let controller = new AbortController();
 		const attachments = queued ? [] : this.attachments;
 		if (!queued) this.attachments = [];
@@ -762,7 +771,7 @@ export class Terminal {
 				const pendingMaintenance: Promise<unknown>[] = [];
 				this.notice = "";
 				this.scroll = 0;
-				if (this.pending) this.restore(session, true);
+				if (this.pending) this.restore(session, "turn");
 				const current = (prompt: string) => {
 					this.work = [`> ${publicText(prompt)}`, "In progress"];
 					this.waiting = session.requests
@@ -853,6 +862,7 @@ export class Terminal {
 			}
 		} catch (error) {
 			const { signal } = controller;
+			withheld = this.operation?.awaitingDelivery() ?? false;
 			if (error instanceof FileError && input && !queued)
 				this.editor.insert(input, true);
 			if (
@@ -865,10 +875,11 @@ export class Terminal {
 				this.editor.insert(input, true);
 				this.attachments = attachments;
 			}
-			this.notice =
-				error instanceof SetupError ||
-				error instanceof ConnectionError ||
-				error instanceof FileError
+			this.notice = withheld
+				? "The request failed. Use Tab in /sessions to check the saved reply."
+				: error instanceof SetupError ||
+						error instanceof ConnectionError ||
+						error instanceof FileError
 					? error.message
 					: signal.aborted
 						? error === signal.reason
@@ -883,7 +894,7 @@ export class Terminal {
 			this.menu = undefined;
 			this.paused = undefined;
 			this.work = [];
-			this.restore(session);
+			this.restore(session, withheld ? "answer" : undefined);
 			this.draw();
 		}
 		return this.resumeInput();
