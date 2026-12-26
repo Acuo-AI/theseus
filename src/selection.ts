@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { activeChecklists, type workingChecklist } from "./checklist.ts";
+import { activeChecklists, type ActiveChecklist } from "./checklist.ts";
 import {
 	copyContext,
 	fileEvidenceModel,
@@ -90,7 +90,7 @@ type Choose = (request: Request & { runId: string }) => Selection | undefined;
 type Reads = Extract<Selection, { kind: "reads" }>;
 type Decision = Exclude<ModelReply, { kind: "progress" }>;
 type Plan = {
-	checklist?: ReturnType<typeof workingChecklist>;
+	checklist?: ActiveChecklist;
 	verify: Adapters["verifyResult"];
 	previous: ReturnType<typeof trackSelections>;
 	evidence?: ToolResult[];
@@ -135,7 +135,7 @@ function delegate(
 		name: tool.name,
 		arguments: { [argument]: turn.input },
 	};
-	const request = checklist?.background(generated, argument);
+	const request = checklist?.current()?.background(generated, argument);
 	const call = request?.call ?? generated;
 	const result = turn.results.findLast((result) =>
 		sameRequest(result.call, call),
@@ -167,6 +167,25 @@ function observation(turn: Turn, options: Reads, tool: Tool, call: ToolCall) {
 	);
 	if (prior && isDeepStrictEqual(tool, prior.tool))
 		return structuredClone(prior.result);
+}
+
+async function verifiedObservation(
+	turn: Turn,
+	result: ToolResult,
+	verify: Plan["verify"],
+	signal: AbortSignal,
+) {
+	try {
+		return (
+			result.runId !== turn.runId &&
+			result.outcome.kind === "value" &&
+			validateBatch({ ...turn, results: [] }, [result.call]) &&
+			(await verify(structuredClone(result))) === true
+		);
+	} catch {
+		signal.throwIfAborted();
+		return false;
+	}
 }
 
 function retryFailure(turn: Turn, result: ToolResult) {
@@ -291,14 +310,26 @@ async function selectReads(
 			const saved = plan.grants.find((entry) =>
 				isDeepStrictEqual(entry.result, result),
 			);
-			if (tool.name === "read_file" && fileTitle(tool)) {
+			const file = tool.name === "read_file" && fileTitle(tool);
+			if (
+				plan.checklist?.current()?.expectsRead(call) &&
+				!turn.results.includes(result)
+			) {
+				if (
+					!(await plan.checklist.canUse(turn, result)) ||
+					!(await verifiedObservation(turn, result, plan.verify, signal))
+				) {
+					selected.push({ call });
+					continue;
+				}
+			} else if (file) {
 				if (!(await plan.verify(structuredClone(result)))) {
 					if (saved || turn.results.includes(result)) return unconfirmed(plan);
 					selected.push({ call });
 					continue;
 				}
-				files.push(result);
 			}
+			if (file) files.push(result);
 			plan.replacements.push(call);
 			let grant: AbortSignal | false;
 			try {
@@ -648,11 +679,12 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 			signal,
 			plan,
 		);
-		const propose = plan.checklist?.propose;
-		const next: Model = propose
+		const next: Model = plan.checklist
 			? async function* (turn, step, context) {
 					for await (const reply of prepared(turn, step, context))
-						yield context?.purpose === "compaction" ? reply : propose(reply);
+						yield context?.purpose === "compaction"
+							? reply
+							: (plan.checklist?.current()?.propose(reply) ?? reply);
 				}
 			: prepared;
 		if (!engine && session?.checkHistory && !(await session.checkHistory())) {
@@ -759,6 +791,42 @@ export function selectTools(adapters: Adapters, choose: Choose): Adapters {
 				const grant = await previous.access(result, tool);
 				return !!grant && (await grant.allowed(result));
 			};
+		},
+		async (turn, signal, references) => {
+			const { options, verify, previous } = selections(undefined, turn, signal);
+			if (
+				options?.kind !== "reads" ||
+				options.refresh ||
+				!options.previous?.length
+			)
+				return [];
+			const results: ToolResult[] = [];
+			for (const digest of references) {
+				const item = options.previous.find(
+					({ result }) => fingerprint(result) === digest,
+				);
+				if (!item) continue;
+				const result = observation(
+					{ ...turn, results: [] },
+					options,
+					item.tool,
+					item.result.call,
+				);
+				if (
+					!result ||
+					fingerprint(result) !== digest ||
+					!(await verifiedObservation(turn, result, verify, signal))
+				)
+					continue;
+				const grant = await previous.access(result, item.tool);
+				if (
+					grant &&
+					(await grant.allowed(result)) &&
+					(await previous.observe([result]))
+				)
+					results.push(result);
+			}
+			return results;
 		},
 	);
 	selected.validate = (state) => {

@@ -514,6 +514,10 @@ For a background submission, put the original task in the step's operation. A co
 
 With `selectTools`, a read must still pass `current` before it can confirm a step or support a dependent action. An expired read can be replaced while other readings in the batch stay available. Keep the same selection policy on restart so the host can recheck each grant.
 
+If the plan asks for a page before adding Iris, renewing access to that page keeps the original order. A later write can proceed once the read verifies again. Asking to read the page after adding Iris gets a fresh observation. A failed refresh leaves dependent work waiting and preserves the Iris receipt.
+
+A matching value from `selectTools.previous` can confirm a read when the model sees it. Keep the original observation available to the selector on restart. Theseus checks the tool, arguments, independent record, `applies` and current grant again before using it for a pending action or saved reply. Replacing or withdrawing the observation invalidates a request based on the old value.
+
 If a file changes or a worker loses access to an earlier answer, the next request drops the affected observations. Steps that relied on those observations wait for fresh evidence. An existing receipt can still confirm a write without showing the arguments that came from the withdrawn source. Stop leaves the receipts in place and prevents the remaining steps from running.
 
 The model adapter receives `turn.checklist` with the current steps and their status. With the Theseus engine, use `modelMessages(turn, context)` once. The default `placement: "temporary"` adds the plan and confirmations after the rest of the request. With `"recorded"`, the definition precedes the first call and each confirmation follows its verified batch. The two placements use the same text. Neither inserts a checklist into the transcript, engine checkpoint or summary requests.

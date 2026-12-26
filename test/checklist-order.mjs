@@ -64,6 +64,7 @@ function storage() {
 function fixture(placement, factory, settings = {}) {
 	const store = storage();
 	const journal = storage();
+	const runs = storage();
 	const ledger = [];
 	const writes = [];
 	const approved = [];
@@ -97,9 +98,11 @@ function fixture(placement, factory, settings = {}) {
 						: call.name === "read"
 							? {
 									kind: "value",
-									value: settings.current
-										? "read:" + call.id
-										: "text ".repeat(settings.size ?? 1),
+									value: settings.read
+										? settings.read(call, writes)
+										: settings.current
+											? "read:" + call.id
+											: "text ".repeat(settings.size ?? 1),
 								}
 							: {
 									kind: "effect",
@@ -119,7 +122,7 @@ function fixture(placement, factory, settings = {}) {
 			verifyResult: (item) =>
 				isDeepStrictEqual(item, proof(item)) &&
 				(item.call.name !== "read" || settings.visible !== false),
-			applies: () => true,
+			applies: (item) => item.runId !== "source" || settings.applies !== false,
 			checklist: { placement, steps: () => plan },
 			recovery: { journal, handlers: () => handlers, read: proof },
 			async *model(turn, _, context) {
@@ -135,28 +138,34 @@ function fixture(placement, factory, settings = {}) {
 					),
 				);
 				prompts.push(context ? modelMessages(turn, context) : turn.results);
-				yield next;
+				yield typeof next === "function" ? next(turn) : next;
 			},
 		};
 		if (settings.native === false) delete options.engine;
 		const routes =
 			settings.current || settings.background
-				? selectTools(options, ({ runId }) =>
-						settings.background === true || settings.background === runId
-							? {
-									kind: "background",
-									tool: tools[2],
-									argument: "text",
-								}
-							: {
-									kind: "reads",
-									reads: [tools[1]],
-									current: settings.current,
-									answer:
-										settings.answer ??
-										((results) =>
-											results.map((item) => item.outcome.value).join(" ")),
-								},
+				? selectTools(
+						settings.previous && !settings.detached
+							? { ...options, store: runs }
+							: options,
+						({ runId }) =>
+							settings.background === true || settings.background === runId
+								? {
+										kind: "background",
+										tool: tools[2],
+										argument: "text",
+									}
+								: {
+										kind: "reads",
+										reads: [tools[1]],
+										previous: settings.previous,
+										refresh: settings.refresh,
+										current: settings.current,
+										answer:
+											settings.answer ??
+											((results) =>
+												results.map((item) => item.outcome.value).join(" ")),
+									},
 					)
 				: options;
 		const binding = { assignmentId: "order", store };
@@ -681,8 +690,347 @@ async function independent(placement, factory) {
 	assert.deepEqual(pair.writes, [submit.arguments.text, submit.arguments.text]);
 }
 
+async function readAfterWrite(placement, factory, renew) {
+	const access = new AbortController();
+	const settings = {
+		current: ({ call }, signal) =>
+			call.id === "page" ? access.signal : signal,
+		read: (_, writes) => (renew ? "Guide" : writes.length ? "Iris" : "Empty"),
+	};
+	const host = fixture(placement, factory, settings);
+	const steps = [check, step("iris", iris, ["check"])];
+	if (renew) steps.push(step("fern", fern, ["iris"]));
+	const initial = await host.send(start, calls(["page", page]), steps);
+	const write = await host.complete(initial, calls(["iris", iris]));
+	const repeat = calls(["fresh", page]);
+	const last = calls(["fern", fern]);
+	const pending = await host.complete(
+		await host.resume(write),
+		renew ? last : repeat,
+	);
+	assert.equal(pending.kind, "calls");
+	let request = pending;
+	if (renew) {
+		assert.equal(pending.calls[0].name, "append");
+		access.abort();
+		host.reopen();
+		assert.equal(await host.isCurrent(pending), false);
+		assert.equal((await host.dispatch(pending)).status, "stale");
+		request = await host.resume(pending, repeat);
+	}
+	assert.deepEqual(
+		request.calls.map((call) => call.name),
+		["read"],
+	);
+	const outcome = await host.complete(
+		await host.resume(request),
+		renew ? last : answer,
+	);
+	let done = outcome;
+	if (renew) {
+		assert.deepEqual(host.views.at(-1), {
+			check: "completed",
+			iris: "completed",
+			fern: "open",
+		});
+		assert.deepEqual(
+			outcome.calls.map((call) => call.arguments.text),
+			["Fern"],
+		);
+		done = await host.complete(await host.resume(outcome), answer);
+	} else assert.equal(done.text, "Iris");
+	assert.doesNotMatch(done.text, /too early/);
+	assert.deepEqual(host.writes, renew ? ["Iris", "Fern"] : ["Iris"]);
+	assert.deepEqual(
+		host.ledger
+			.filter(({ call }) => call.name === "read")
+			.map(({ outcome }) => outcome.value),
+		renew ? ["Guide", "Guide"] : ["Empty", "Iris"],
+	);
+	host.reopen();
+	assert.equal((await host.retry(done)).text, done.text);
+}
+
+async function mixedReads(placement, factory) {
+	const host = fixture(placement, factory, {
+		current: (_, signal) => signal,
+		read: (_, writes) => writes.join(" ") || "Empty",
+	});
+	const pending = await host.send(
+		start,
+		calls(["before", page], ["iris", iris], ["after", page]),
+		[check, first],
+	);
+	assert.deepEqual(
+		pending.calls.map((call) => call.id),
+		["before", "iris", "after"],
+	);
+	const answerNow = await host.complete(await host.resume(pending), answer);
+	assert.equal(answerNow.text, "Iris");
+	assert.deepEqual(
+		host.ledger
+			.filter((item) => item.call.name === "read")
+			.map((item) => item.outcome.value),
+		["Empty", "Iris"],
+	);
+	assert.deepEqual(host.writes, ["Iris"]);
+}
+
+async function failedRefresh(placement, factory) {
+	const host = fixture(placement, factory, {
+		current: (_, signal) => signal,
+		fail: "refresh",
+	});
+	const steps = [
+		check,
+		step("iris", iris, ["check"]),
+		step("fern", fern, ["iris"]),
+	];
+	const initial = await host.send(start, calls(["before", page]), steps);
+	const pending = await host.complete(initial, calls(["iris", iris]));
+	const again = await host.complete(pending, calls(["refresh", page]));
+	const blocked = await host.complete(
+		again,
+		calls(["fern", fern], ["retry", page]),
+	);
+	assert.deepEqual(
+		blocked.calls.map((c) => c.id),
+		["retry"],
+	);
+	assert.deepEqual(host.views.at(-1), {
+		check: "open",
+		iris: "waiting",
+		fern: "waiting",
+	});
+	const ready = await host.complete(
+		await host.resume(blocked),
+		calls(["iris-copy", iris], ["fern", fern]),
+	);
+	assert.deepEqual(
+		ready.calls.map((c) => c.id),
+		["fern"],
+	);
+	assert.equal((await host.complete(ready, answer)).text, "read:retry");
+	assert.deepEqual(host.writes, ["Iris", "Fern"]);
+}
+
+async function rebind(placement, factory) {
+	const local = new AbortController();
+	const prior = new AbortController();
+	const result = {
+		runId: "source",
+		call: { id: "prior", ...page },
+		outcome: { kind: "value", value: "Current guide" },
+	};
+	const settings = {
+		current: (item, signal) =>
+			item.runId === "source"
+				? prior.signal
+				: item.call.id === "page"
+					? local.signal
+					: signal,
+		previous: [],
+		lost: "one",
+	};
+	const host = fixture(placement, factory, settings);
+	const steps = [
+		check,
+		step("first", iris, ["check"]),
+		step("second", iris, ["first"]),
+	];
+	const read = await host.send(start, calls(["page", page]), steps);
+	const initial = await host.complete(read, calls(["first", iris]));
+	local.abort();
+	host.ledger.push(structuredClone(result));
+	settings.previous.push({ tool: tools[1], result });
+	assert.equal((await host.dispatch(initial)).status, "stale");
+	const waiting = await host.resume(initial, (turn) =>
+		turn.results.some((item) => item.runId === "source")
+			? calls(["one", iris])
+			: calls(["repeat", page]),
+	);
+	assert.deepEqual(
+		waiting.calls.map((c) => c.id),
+		["one"],
+	);
+	assert.equal((await host.dispatch(waiting)).status, "missing");
+	const next = await host.complete(
+		await host.resume(waiting),
+		calls(["two", iris]),
+	);
+	assert.deepEqual(host.writes, ["Iris"]);
+	assert.deepEqual(host.views.at(-1), {
+		check: "completed",
+		first: "completed",
+		second: "open",
+	});
+	prior.abort();
+	assert.equal((await host.dispatch(next)).status, "stale");
+	const retry = await host.resume(next, calls(["renew", page]));
+	assert.deepEqual(
+		retry.calls.map((c) => c.name),
+		["read"],
+	);
+	const last = await host.complete(
+		await host.resume(retry),
+		calls(["again", iris], ["extra", iris]),
+	);
+	assert.deepEqual(
+		last.calls.map((c) => c.id),
+		["again"],
+	);
+	const done = await host.complete(await host.resume(last), answer);
+	assert.equal(done.text, "read:renew");
+	assert.deepEqual(host.writes, ["Iris", "Iris"]);
+	host.reopen();
+	assert.equal((await host.retry(done)).text, done.text);
+	const cover = operation("read", "cover");
+	const corrected = await host.send(
+		correction(done, "changed"),
+		calls(["cover", cover], ["duplicate", iris]),
+		[step("check", cover), ...steps.slice(1)],
+	);
+	assert.deepEqual(
+		corrected.calls.map((c) => c.id),
+		["cover"],
+	);
+	const report = await host.complete(corrected, calls(["copy", iris]));
+	assert.equal(report.kind, "candidate");
+	assert.match(report.text, /too early/);
+	assert.deepEqual(host.writes, ["Iris", "Iris"]);
+}
+
+async function previousRead(placement, factory, stage) {
+	const grant = new AbortController();
+	const result = {
+		runId: "source",
+		call: { id: "prior", ...page },
+		outcome: { kind: "value", value: "Original reading" },
+	};
+	const settings = {
+		current: (item, signal) =>
+			item.runId === "source" ? grant.signal : signal,
+		previous: [{ tool: tools[1], result }],
+		applies: stage !== "irrelevant",
+		detached: stage === "detached",
+		refresh: stage === "refresh",
+		answer: () => "Submitted.",
+	};
+	const host = fixture(placement, factory, settings);
+	if (stage !== "invalid") host.ledger.push(structuredClone(result));
+	if (stage === "denied") grant.abort();
+	const steps = [check, step("send", submit, ["check"])];
+	const propose = (turn) =>
+		turn.results.some(({ call }) => call.name === "read")
+			? calls(["submit", submit])
+			: calls(["page", page]);
+	let pending = await host.send(start, propose, steps);
+	assert.equal(pending.kind, "calls");
+	if (["invalid", "denied", "refresh", "irrelevant"].includes(stage)) {
+		assert.deepEqual(
+			pending.calls.map((c) => c.name),
+			["read"],
+		);
+		pending = await host.complete(pending, propose);
+		assert.doesNotMatch(JSON.stringify(host.prompts), /Original reading/);
+	} else {
+		assert.match(JSON.stringify(host.prompts), /Original reading/);
+		assert.doesNotMatch(
+			JSON.stringify(host.saved().checklist),
+			/Original reading/,
+		);
+		if (placement === "recorded") {
+			const messages = host.prompts.at(-1);
+			const shown = messages.findIndex(
+				(message) => message.content === "Original reading",
+			);
+			assert.ok(shown > 0);
+			assert.equal(
+				messages[shown + 1].content,
+				'Confirmed checklist step "check"',
+			);
+		}
+		assert.deepEqual(host.approved, []);
+	}
+	assert.deepEqual(host.views.at(-1), { check: "completed", send: "open" });
+	assert.deepEqual(
+		pending.calls.map((call) => call.name),
+		["submit"],
+	);
+	host.reopen();
+	assert.ok(await host.isCurrent(pending));
+	if (stage === "correction" || stage === "withdrawn") {
+		settings.applies = stage !== "withdrawn";
+		const prompts = host.prompts.length;
+		pending = await host.send(correction(pending, "new"), propose);
+		if (stage === "withdrawn") {
+			assert.deepEqual(
+				pending.calls.map((c) => c.name),
+				["read"],
+			);
+			assert.doesNotMatch(
+				JSON.stringify(host.prompts.slice(prompts)),
+				/Original reading/,
+			);
+			pending = await host.complete(pending, propose);
+		}
+		assert.deepEqual(
+			pending.calls.map((c) => c.name),
+			["submit"],
+		);
+		assert.deepEqual(host.views.at(-1), { check: "completed", send: "open" });
+	}
+	if (stage === "approval") settings.authorize = () => grant.abort();
+	if (stage === "changed")
+		settings.previous[0].result = {
+			...result,
+			outcome: { kind: "value", value: "Changed reading" },
+		};
+	if (stage === "waiting") grant.abort();
+	if (["approval", "changed", "waiting"].includes(stage)) {
+		assert.equal((await host.dispatch(pending)).status, "stale");
+		assert.deepEqual(host.writes, []);
+		assert.equal(await host.isCurrent(pending), false);
+		const retry = await host.resume(pending, propose);
+		assert.deepEqual(
+			retry.calls.map((call) => call.name),
+			["read"],
+		);
+		pending = await host.complete(retry, propose);
+	}
+	const done = await host.complete(await host.resume(pending), answer);
+	assert.equal(done.text, "Submitted.");
+	assert.deepEqual(host.writes, [submit.arguments.text]);
+	host.reopen();
+	assert.equal((await host.retry(done)).text, done.text);
+	if (stage === "delivery") {
+		grant.abort();
+		assert.equal(await host.retry(done), undefined);
+		assert.equal(await host.isCurrent(done), false);
+	}
+}
+
 for (const placement of ["recorded", "temporary"]) {
 	for (const factory of [false, true]) {
+		await mixedReads(placement, factory);
+		await failedRefresh(placement, factory);
+		await rebind(placement, factory);
+		for (const renew of [true, false])
+			await readAfterWrite(placement, factory, renew);
+		for (const stage of [
+			"delivery",
+			"changed",
+			"approval",
+			"waiting",
+			"invalid",
+			"irrelevant",
+			"detached",
+			"correction",
+			"withdrawn",
+			"denied",
+			"refresh",
+		])
+			await previousRead(placement, factory, stage);
 		await renewal(placement, factory, ["page"], ["page"]);
 		await renewal(
 			placement,
