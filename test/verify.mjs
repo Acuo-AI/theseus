@@ -249,6 +249,9 @@ function install(record, step) {
 		run("sessions.mjs");
 		run("notebook.mjs");
 		run("inspection.mjs");
+		run("evidence.mjs");
+		run("continued-evidence.mjs");
+		run("reused-evidence.mjs");
 		run("session-handoffs.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {
@@ -286,6 +289,8 @@ for (const script of ["calculator.mjs", "dispatch.mjs", "engine.mjs"])
 	example(script, "12");
 example("recovery.mjs", "Iris and Moss. 2 writes.");
 run("assignments.mjs");
+run("assignment-evidence.mjs");
+run("foreground-evidence.mjs");
 example("orders.mjs", "Order 218 ships on May 12.");
 run("orders-host.mjs");
 run("preview-orders.mjs", output);

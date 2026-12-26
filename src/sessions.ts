@@ -7,6 +7,17 @@ import { isDeepStrictEqual } from "node:util";
 import { createQueue, type ConversationQueue } from "./queue.ts";
 import { protocolVersion } from "./index.ts";
 import { replayBatch, savedBatches } from "./engine-history.ts";
+import {
+	actionOnly,
+	actionRecord,
+	hasFileReads,
+	referenceFor,
+	rememberHistory,
+	rememberRead,
+	resolveReads,
+	type Replay as Read,
+} from "./file-evidence.ts";
+import { historyState } from "./selection-checkpoint.ts";
 import { ordered } from "./tool-settings.ts";
 import { compatible, watchJournal } from "./recovery.ts";
 import type {
@@ -676,6 +687,47 @@ export function openSession(options: SessionOptions = {}) {
 		return target;
 	}
 
+	function withBatches(
+		state: RunState,
+		recorded?: ReturnType<typeof savedBatches>,
+	) {
+		const { results, runId } = state;
+		if (state.fileBatches || results.length < 2 || !hasFileReads(results))
+			return state;
+		const batches: string[][] = [];
+		const rows = db
+			.prepare(
+				"SELECT offset,record FROM journal WHERE session=? AND run=? ORDER BY offset",
+			)
+			.all(id, runId);
+		for (const row of rows) {
+			const batch = JSON.parse(String(row.record)) as RecoveryRecord;
+			if (
+				batch.runId !== runId ||
+				batch.offset !== row.offset ||
+				!batch.entries.length ||
+				!batch.entries.every(({ call }, i) =>
+					isDeepStrictEqual(call, results[batch.offset + i]?.call),
+				)
+			)
+				continue;
+			batches.push(batch.entries.map(({ call }) => call.id));
+		}
+		if (!batches.length) {
+			if (!recorded) {
+				const row = db
+					.prepare("SELECT batches FROM model_turns WHERE session=? AND run=?")
+					.get(id, runId);
+				if (row) recorded = JSON.parse(String(row.batches));
+			}
+			for (const { first, ids } of recorded ?? []) {
+				if (ids.length)
+					batches.push(first ? [...new Set([first, ...ids])] : ids);
+			}
+		}
+		return batches.length ? { ...state, fileBatches: batches } : state;
+	}
+
 	function load(runId: string) {
 		const saved = entry(runId);
 		if (!saved) return;
@@ -687,7 +739,7 @@ export function openSession(options: SessionOptions = {}) {
 			check(batch, missing);
 			verify(runId, offset, batch);
 		}
-		return state;
+		return withBatches(state);
 	}
 
 	function write(next: RunState, previous: number) {
@@ -702,13 +754,14 @@ export function openSession(options: SessionOptions = {}) {
 		if (prior && next.candidate !== undefined && next.results.length) {
 			const assignment = queue.forRun(next.runId);
 			const state = assignment?.current ?? prior;
+			const current = assignment?.restored
+				? { ...state, results: state.results.slice(assignment.restored) }
+				: state;
 			const batches = savedBatches(
-				assignment?.restored
-					? { ...state, results: state.results.slice(assignment.restored) }
-					: state,
+				historyState(current),
 				active.get(next.runId)?.messages,
 			);
-			if (batches.length)
+			if (batches.length || next.fileBatches?.length)
 				db.prepare(
 					"INSERT OR REPLACE INTO model_turns(session,run,destination,batches) VALUES (?,?,?,?)",
 				).run(
@@ -906,64 +959,121 @@ export function openSession(options: SessionOptions = {}) {
 		signal.throwIfAborted();
 		const { messages: plain, sources } = contextHistory();
 		const messages: ModelMessage[] = [];
-		const definitions = new Map(tools.map((tool) => [tool.name, tool]));
+		const definitions = new Map(
+			tools.map((tool) => [tool.name, structuredClone(tool)]),
+		);
 		const saved = db.prepare(`
 			SELECT run,external,state,batches,destination FROM turns
 			JOIN model_turns USING(session,run)
 			WHERE session=? AND run=? AND json_extract(state, '$.status')='answered'
 		`);
 		const target = destination(connection);
+		function load(run: string) {
+			const row = saved.get(id, run);
+			if (!row || typeof row.batches !== "string" || row.destination !== target)
+				return;
+			const turn = decode(row);
+			if (!turn || turn.external) return;
+			const batches: ReturnType<typeof savedBatches> = JSON.parse(row.batches);
+			const state = withBatches(turn.state, batches);
+			const results = new Map(
+				state.results.map((result) => [result.call.id, result]),
+			);
+			return {
+				state,
+				results,
+				batches: batches.filter(({ first, ids }) =>
+					results.has(first ?? ids[0]),
+				),
+			};
+		}
+		const cache = new Map<string, ReturnType<typeof load>>();
+		function lookup(run: string) {
+			if (!cache.has(run)) cache.set(run, load(run));
+			return cache.get(run);
+		}
+		const resolve = resolveReads(
+			(run) => lookup(run)?.state,
+			(result, prior) => {
+				const tool = definitions.get(result.call.name);
+				if (!tool || !isDeepStrictEqual(tool, prior)) return;
+				return {
+					result,
+					allowed: (record) => verifyResult(record, structuredClone(tool)),
+				};
+			},
+		);
+		const verified = new Map<Read, boolean>();
+		async function allowed(read: Read) {
+			if (!verified.has(read)) {
+				verified.set(
+					read,
+					(await read.allowed(structuredClone(read.result))) === true,
+				);
+				signal.throwIfAborted();
+			}
+			return verified.get(read);
+		}
+		async function checked(result: ToolResult) {
+			const [record, ...sources] = (await resolve(referenceFor(result))) ?? [];
+			if (record) {
+				if (!(await allowed(record))) return;
+				let valid = true;
+				for (const source of sources)
+					if (!(await allowed(source))) valid = false;
+				if (valid) return { ...record, sources };
+			}
+			if (!actionRecord(result)) return;
+			const tool = definitions.get(result.call.name);
+			const original = lookup(result.runId)?.state.tools.find(
+				(item) => item.name === result.call.name,
+			);
+			if (!tool || !isDeepStrictEqual(tool, original)) return;
+			const receipt = record ?? {
+				result,
+				allowed: (value: ToolResult) =>
+					verifyResult(value, structuredClone(tool)),
+			};
+			if (!(await allowed(receipt))) return;
+			return { ...receipt, result: actionOnly(result), sources: [] };
+		}
+		rememberHistory(messages, resolve);
 		for (const [i, message] of plain.entries()) {
 			const run = sources.get(message);
-			const row = run && saved.get(id, run);
-			const turn = row && decode(row);
+			const turn = run && lookup(run);
 			if (
-				row &&
 				turn &&
-				!turn.external &&
 				plain[i - 1]?.role === "user" &&
 				turn.state.input === plain[i - 1].content &&
-				turn.state.candidate === message.content &&
-				typeof row.batches === "string" &&
-				row.destination === target
+				turn.state.candidate === message.content
 			) {
-				const { results, tools } = turn.state;
-				const batches: ReturnType<typeof savedBatches> = JSON.parse(
-					row.batches,
-				);
-				const stored = new Map(
-					results.map((result) => [result.call.id, result]),
-				);
-				for (const { ids, text } of batches) {
-					const visible: ToolResult[] = [];
+				for (const { ids, text } of turn.batches) {
+					const visible: (Read & { sources: Read[] })[] = [];
 					for (const id of ids) {
-						const result = stored.get(id);
-						if (!result) continue;
-						const tool = definitions.get(result.call.name);
-						if (
-							!tool ||
-							!isDeepStrictEqual(
-								tool,
-								tools.find((t) => t.name === tool.name),
-							)
-						)
-							continue;
-						if (
-							(await verifyResult(
-								structuredClone(result),
-								structuredClone(tool),
-							)) === true
-						)
-							visible.push(result);
-						signal.throwIfAborted();
+						const result = turn.results.get(id);
+						const record = result && (await checked(result));
+						if (record) visible.push(record);
 					}
-					if (visible.length)
-						messages.push(
-							...replayBatch(
-								visible,
-								visible.length === ids.length ? text : "",
-							),
+					if (!visible.length) continue;
+					const batch = replayBatch(
+						visible.map(({ result }) => result),
+						visible.length === ids.length &&
+							visible.every(
+								({ result }) => result === turn.results.get(result.call.id),
+							)
+							? text
+							: "",
+					);
+					for (const [index, record] of visible.entries())
+						rememberRead(
+							batch[index + 1],
+							record.result,
+							record.allowed,
+							record.sources,
+							record.parents,
+							record.target,
 						);
+					messages.push(...batch);
 				}
 			}
 			messages.push(message);

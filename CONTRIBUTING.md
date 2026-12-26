@@ -62,6 +62,8 @@ Add slash commands and keyboard shortcuts together in [the terminal](src/termina
 
 Run `mise run test`. The [installed terminal checks](test/terminal.mjs) drive the command in a clean home with an offline host, including a slow answer, approval, a stopped write and a follow-up after a restart. On Linux and macOS, Python 3 also drives a [pseudo-terminal](test/terminal.py) using only its standard library. It resizes during a multiline paste, pages through long approvals and conversation lists at 30 by 7 and 18 by 5, then checks the saved terminal mode after Ctrl+C and exit.
 
+The [terminal test client](test/terminal-client.mjs) gives each expected screen and exit its own timeout. To check a slow session, delay several replies so their combined time exceeds the timeout but each arrives in time. Then stall one step and check the timeout, exit status and signal.
+
 The [steering tests](test/steering.test.ts) release two workers in both orders and check the old grant, a late receipt and a fresh request against an independent ledger. The [installed command](test/steering.mjs) uses a second copy of the package. Interrupt it after a correction and again after it saves an answer but before display. Confirm only the corrected answer appears on reopen, queued work stays in its conversation and no completed change repeats.
 
 The [compaction tests](test/compaction.test.ts) interrupt summaries, race them against newer turns and check that the original transcript and verified results survive. The [installed terminal test](test/compaction.mjs) uses a local HTTP fixture. Ask another question after correcting an order, then switch to a small context window. Compare `/compact` followed by a restart with automatic compaction. Check that the next request includes the corrected order, the read-only instruction and the shipping date. Verify a pending order change still needs permission.
@@ -77,6 +79,20 @@ Use the [installed permission checks](test/permissions-client.mjs) to compare mo
 Run `mise run test` for the installed checks, the real terminal on Linux and macOS, and the [dispatcher tests](test/permissions.test.ts). Change the handler, arguments, target and grant during authorization. Exercise both dispatchers and keep a missing reply distinct from a refusal.
 
 ### Files and attachments
+
+Run `mise run test` for the [installed file comparison](test/evidence.mjs). Verify the cancellation against the complete file, then check the exact booking outside the first page. Compare bytes at each step, elapsed milliseconds and the score separately. The sample misses the cancellation and must score zero. The scripted model reports no tokens, so uncached input stays unknown. Check a duplicate name, a missing seat, a changed file and a revoked grant. Reopen the saved source in another process with fresh approval and compare the whole file with the joined ranges.
+
+The [follow-up checks](test/continued-evidence.mjs) use a route to find a booking and its platform. Change either file or withdraw access to the route. Reopen the conversation and check the later call descriptions, arguments and results for the old route. An independent notice requested alongside the route should remain available. Run both host paths with a shorter transcript, an older conversation, an interrupted count and a fresh process after an approval wait.
+
+The [interactive checks](test/foreground-evidence.mjs) run the installed standalone client with a scripted connection and a temporary profile. Ask for the first train again, then retrieve a different row from the same source and count bookings. Each answer should stream once and match the saved reply. Repeat after restarting, changing the file, withdrawing access or correcting the question during approval.
+
+The [reuse checks](test/reused-evidence.mjs) supply the original route through `selectTools.previous` after compaction. Change the route while approving a count or preparing the answer. Check that the answer callback never receives the new route with the old count. Reuse the count to find a platform, then remove the route or withdraw access and check what the next request can see. Repeat with a host that supplies observations directly.
+
+Run the route and count together, then repeat with separate calls in one request. Retain just a later notice or omit the transcript. Reuse the count and change the route during platform approval. The independent count should still work. Check the same cases with an older run saved before `fileBatches` and a further lookup based on the platform.
+
+Edit a departure time after counting bookings for it. Check that neither the old count nor its platform reaches correction, fallback or replay. Read the new time and repeat the count. Run both host paths with alternate paths to the same file, automatic compaction, a reused count and a restart during approval. Then edit the departure before counting bookings for a route from another file. Change the route or revoke access and check that replay drops that count too.
+
+Pair each input with each lookup in the [file tests](test/files.test.ts). Cover a path alone, a full selection, a range, a sample, a count and a saved source. Change the row or filename that chose the platform. Verify that a fresh lookup can supply the new platform, the old lookup stays out of the answer and a notice requested alongside the input still replays.
 
 Run `mise run test` with the [file tests](test/files.test.ts) and [installed checks](test/file-client.mjs). Use temporary folders and the scripted connection. Compare what the model receives with the selected files, then check the saved conversation and actual bytes. Exercise out-of-project links and a competing save after each read, create and edit. Keep the old passage in the competing version. Fill an empty file, then try the same replacement in a nonempty file. Stop, revoke permission or change the saved request while the write is staged. Verify the original bytes and check for leftover temporary files. Check the receipts after a lost reply, an upgrade and a rollback.
 
@@ -153,6 +169,10 @@ Check the independent notebook history as well as the model's answer. Iris and M
 ### Assignment changes
 
 Run `mise run test` for the [installed assignment replay](test/assignments.mjs). Compare both completion orders in the default loop and the Theseus engine, including a delayed commit. Check the saved instruction, the verified trail fact and the single current answer. A separate guide must still finish independently. The replay exits after saving the correction and again after saving the answer. Delivery should need no new model request.
+
+The [assignment file checks](test/assignment-evidence.mjs) change the route before a correction, during approval and after an answer was saved. Check the model input, answer correction and delivery retry. The old count and its arguments should disappear together. Keep the independent notice and the receipt for the saved note. Repeat after a restart, with compacted history and with observations supplied directly by the host.
+
+Repeat with a missing booking file, a denied lookup and a separate tool that took the train name as an argument. Check both the saved journal and what the model receives. The journal should retain the original request. A new lookup should use the current train. Run the access check through a directory link or Windows junction as well.
 
 Correct the guide before submitting journaled results. Keep the trail fact and drop an expired forecast. Pause authorization, pause again before the write and replace the target. Only the new grant can authorize the replacement. After a completed write the original receipt must survive cancellation.
 

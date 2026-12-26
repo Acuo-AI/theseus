@@ -15,7 +15,12 @@ import {
 	type DispatchReport,
 	type ToolHandler,
 } from "@acuo/theseus/tools";
-import { selectTools, type Selection } from "@acuo/theseus/selection";
+import {
+	createFileReader,
+	selectTools,
+	type Selection,
+	type FileReaderOptions,
+} from "@acuo/theseus/selection";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
 import { openSession, listSessions } from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -135,6 +140,19 @@ export async function connect() {
 }
 export function configured(adapters: Adapters, options: Selection) {
 	return createHarness(selectTools(adapters, () => options));
+}
+
+export function files(adapters: Adapters, options: FileReaderOptions) {
+	const reader = createFileReader(options);
+	const model = reader.model(adapters.model);
+	const { store } = adapters;
+	const dispatcher = createDispatcher({ ...reader, store });
+	const harness = createHarness({
+		...adapters,
+		model,
+		verifyResult: reader.verifyResult,
+	});
+	return { dispatcher, harness } satisfies Host;
 }
 const harness = createHarness({
 	engine,

@@ -135,6 +135,8 @@ npm exec --offline -- theseus run --project ./trip --format json "Summarize the 
 
 The second command lets a saved model request project files. By default each request needs your approval. To allow unattended reads, open `npm exec --offline -- theseus --project ./trip`, enter `/permissions` and choose **Allow in this project** separately for **List a folder**, **Inspect a file or folder** and **Read a file**. These choices apply to the whole project, including hidden files. Use **Ask every time** or **Revoke access** to change them. A custom host supplies its own tools and access rules.
 
+For a long file, try “Count the lines containing cancelled in bookings.txt, then show me the first match.” Theseus can [return selected lines or a count](#select-evidence-from-a-file) while checking the whole file locally. Each follow-up read uses the same permission rules.
+
 Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
 
 Theseus checks the version of a project file you attached, read, created or edited during the request. When several changes arrive together, Theseus remembers every proposed file before the first approval, even if you close the terminal. Consecutive edits to one file can build on a verified change. If someone saves the file in the meantime, ask Theseus to read it again and propose a new edit. If a read and an edit arrive together, the model hasn't seen the new text yet. Check the new text before approving another change, even if the passage you want to replace still matches.
@@ -439,6 +441,10 @@ Check `await guide.isCurrent(event)` before showing progress, asking permission 
 
 Return true from `applies({ runId, call }, correctedInput)` for operations whose evidence still matters. Theseus checks selected evidence with `verifyResult` and supplies it as `turn.evidence` with the original run and call. The Theseus engine includes it in the conversation request. Keep `turn.results` for the current attempt. A verified trail fact can survive while an expired forecast drops out, even if the worker saved both in the journal just before the correction. An unverified effect stays unresolved.
 
+If a route file supplied the train name for a booking count, keep both reads in scope when correcting the assignment. Theseus checks the route before offering the count to a later attempt, even if the count was saved only in the journal or the two reads happened in different attempts. A changed, missing or inaccessible route leaves the count unavailable. Read the current route and count again. An independent notice requested alongside the route and a verified receipt for a completed action can still be used.
+
+Even a failed or denied lookup can carry the train name in its arguments. Theseus checks the file inputs before replaying any later tool call. If the route is no longer available, the model can still see a verified receipt or a user confirmation without the old arguments. The journal keeps the original request for recovery.
+
 For effects, supply `recovery` from the start with the handlers, journal, read and optional lookup described under [recovery](#recover-interrupted-work). Use `guide.dispatcher` to run current calls. Correcting or cancelling the assignment aborts local selection, answer checks, authorization and execution on that instance. Check the signal after waits and immediately before writing. For a separate worker or process, the host must propagate cancellation, revoke the old grant and check the current assignment and permission at the resource before acting. A changed operation needs its own grant. Keep a receipt for any effect that already happened, even if its reply arrives late.
 
 Storage can publish a correction, cancellation or suspension before acknowledging it. While an asynchronous save for any of these commands is pending, Theseus revokes the prior local tool grant. If saving fails, reload the assignment. When the original request is still current, keep its checkpoint and use the dispatcher to recover pending work. Untouched calls can get fresh grants. An interrupted invocation may already have changed the resource. Check for a receipt or confirm its outcome before asking for another write.
@@ -670,6 +676,65 @@ If a fresh attempt leaves the same facts unverified with no change in the availa
 When using [answer checks](#check-an-answer-before-saving-it), include every requested subject. The answer policy sees only calls dispatched in this run in `turn.results`. A reused observation can share a call ID with a different operation in the current run. Bind a fresh result by its exact current call. For a reused fact, supply the verified host record as a trusted `{ document, value }` source while its grant holds. A denial or failure takes precedence over the earlier record.
 
 Select `background` for an explicit background research request. Theseus puts the full input in the configured argument and requests the matching host tool once. The host schedules the work. Return an `effect` with a verifiable receipt only when the host accepts the assignment. A missing tool, refusal or failure can't confirm a handoff.
+
+### Select evidence from a file
+
+The standalone file reader accepts a `select` argument. To use the same reader in your own host, give it the project, a private storage directory outside the project and a stable worker name. The host decides who can use that name. Keep the store and journal private to that worker.
+
+```js
+import { createHarness } from "@acuo/theseus";
+import { createFileReader } from "@acuo/theseus/selection";
+import { createDispatcher } from "@acuo/theseus/tools";
+
+function fileHost({ project, directory, worker, approve, store, model }) {
+  const reader = createFileReader({
+    project, directory, worker, approve,
+    access: () => "ask",
+  });
+  const dispatcher = createDispatcher({ store, ...reader });
+  const harness = createHarness({
+    store, model: reader.model(model), verifyResult: reader.verifyResult,
+  });
+  return { harness, dispatcher, inventory: reader.inventory };
+}
+```
+
+`access()` checks the general rule. `access(target)` checks the resolved path. Return `"allowed"`, `"ask"` or `"denied"`. When a decision is needed, `approve(request, signal, description)` receives the resolved target in the description. For recovery, use `createRecoverableDispatcher({ store, journal, ...reader })`. Keep the same worker name and directory after a restart.
+
+For `read_file`, passing just `{ path }` still returns the complete `content` and its edit `version`. Add a selection to get a `source` for later verification and `coverage` with the selection kind and total line count. The version covers the original file bytes. The reader processes the file locally and returns only the requested data.
+
+| `select` | What comes back |
+| --- | --- |
+| `{ kind: "range", from: 7, to: 12 }` | Exact text with the original line endings. Lines start at one. Both endpoints count. The returned range ends at the last available line. Omit `to` for one line. |
+| `{ kind: "sample", size: 4 }` | Up to four evenly spaced rows with their line numbers and text. A sample can miss a decisive record. |
+| `{ kind: "count", contains: "cancelled" }` | The number of lines containing the case-sensitive literal, plus the first and last matching line numbers when present. A line counts once. |
+| `{ kind: "full" }` | The complete text. |
+
+To check a match, take `value` from a verified count and submit `{ ...value.source, select: { kind: "range", from: value.first } }` as a new call. Use `value.source` alone to request all the text. A source contains just the project path and a reference bound to the file and version. Pass only that source to another worker. It needs its own permission to read the file. Each call checks the resolved file again. A missing line, changed file or denied request leaves the requested evidence unavailable. Say what remains unknown. A new read without the reference starts from the current file.
+
+Use the count only for questions it answers. A text match can occur in a heading or a summary. Check the actual records when totals conflict. If two bookings have the same name, check their numbers or ask which booking the user means. The [installed comparison](test/evidence.mjs) shows these steps with `selectTools` and a second worker. When reusing observations, keep checking the live grant and calling `reader.verifyResult` for the current worker.
+
+For a saved conversation, pass `verifyResult: reader.canReplay` to `session.requestHistory` on each request. Return those messages directly as `history` from the engine’s `context` callback. Theseus keeps the checks for replayed selections private. Serializing the messages alone loses those checks. Reopen the session to rebuild them after a restart.
+
+Keep `fileBatches`, `fileInputs`, `fileDependencies` and `fileTargets` when saving a run. They record which calls were requested together, which file results the model saw, which earlier runs supplied evidence and which files a path resolved to. A read with just `{ path }` gets the same checks on current bytes and permission as a selection. If the model uses a saved route to request a booking count, Theseus checks the route again after the count, including after an approval wait or restart. Changing the route or withdrawing access makes that count unavailable for the answer. A new request can still read other files.
+
+This also applies when `selectTools` supplies the route through `previous` after a summary replaced the original exchange. Reusing the count to find a platform still requires the original route and the booking records. A refreshed route needs a fresh count. An observation offered in `previous` only affects later calls once the model sees it.
+
+If your host supplies observations without a conversation history, keep the original runs in the store and check access to each source in `current`. Pass the earlier observations again when resuming work that uses them. Theseus saves references to the results and checks them against the original records when the work continues.
+
+The same check applies when the route and count come from successive tool calls in one request. On a follow-up, Theseus checks the earlier files before sharing a later call’s arguments, description or result. A host can record just the final exchange or omit the transcript and still reuse the count safely. Reads requested together can still be shared independently.
+
+Keep the recovery journal with older conversations. Theseus can recover the original groups from that journal or the saved exchanges. When an older run has no record of which calls went together, a later read may need a fresh check of earlier files.
+
+With the same worker, connection and current permission, a selected read keeps its requested range and source across restarts. If the file changes or access requires approval again, ask for a fresh read. The earlier question and answer stay in the conversation.
+
+Theseus rechecks selected reads before answer correction and before saving an answer. If you change a departure time after counting bookings for that time, read the new time and repeat the count. The run keeps the old records for recovery. The old time, the count and later lookups based on that count no longer supply facts for an answer. If an automatic summary included them, Theseus rebuilds the context from the remaining exchanges.
+
+The same rule applies when a file supplies a name, row number or sample size. For example, switching the active train from row two to row one makes the previous platform lookup unavailable even if the platform list hasn't changed. Read the new row before answering.
+
+Request independent reads together. If the route and departure time arrive in the same batch, editing the time leaves the route available. If the model saw the time before asking for the route, it can request the route again after the edit. Theseus checks access again and saves the new read separately. A booking count for that route still depends on both the route and the bookings.
+
+If you wrap the file verifier, forward both arguments with `verifyResult: (result, history) => reader.verifyResult(result, history)`. For recovery, `history?.followingEdits` identifies later calls to check against the private records. A proposed edit alone proves nothing. Only a recorded edit in the same run on the same target can account for a replaced selection, even when the two calls used different paths to that file. For a path-only read, `history?.followingReads` can also identify a recorded reread of the same file after a competing save. Use `reader.verifyResult(result)` without history to check a current value.
 
 ### Connect a host to the permission menus
 

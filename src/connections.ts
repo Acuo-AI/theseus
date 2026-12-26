@@ -14,6 +14,7 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { assignmentFactory } from "./assignment-host.ts";
 import { createEngine } from "./engine.ts";
+import { inheritReads } from "./file-evidence.ts";
 import { createHarness, type Engine, type Model, type Store } from "./index.ts";
 import { createRecoverableDispatcher, type RecoveryOptions } from "./tools.ts";
 import {
@@ -467,13 +468,13 @@ export function createModelHost(
 		store,
 		engine,
 		model,
-		verifyResult: (result) => options.verifyResult(result),
+		verifyResult: (result, history) => options.verifyResult(result, history),
 	});
 	const dispatcher = createRecoverableDispatcher(options);
 	const assignment = assignmentFactory({
 		model,
 		engine,
-		verifyResult: (result) => options.verifyResult(result),
+		verifyResult: (result, history) => options.verifyResult(result, history),
 		recovery: options,
 	});
 	return { store, journal, engine, harness, dispatcher, assignment };
@@ -527,5 +528,5 @@ export function modelDriver(
 	};
 	engine.validate = driver.validate;
 	engine.compaction = driver.compaction;
-	return { engine, model, preflight };
+	return { engine: inheritReads(driver, engine), model, preflight };
 }
