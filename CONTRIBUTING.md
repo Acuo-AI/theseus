@@ -84,6 +84,8 @@ Run `mise run test` for the [installed file comparison](test/evidence.mjs). Veri
 
 The [follow-up checks](test/continued-evidence.mjs) use a route to find a booking and its platform. Change either file or withdraw access to the route. Reopen the conversation and check the later call descriptions, arguments and results for the old route. An independent notice requested alongside the route should remain available. Run both host paths with a shorter transcript, an older conversation, an interrupted count and a fresh process after an approval wait.
 
+The [interactive checks](test/foreground-evidence.mjs) run the installed standalone client with a scripted connection and a temporary profile. Ask for the first train again, then retrieve a different row from the same source and count bookings. Each answer should stream once and match the saved reply. Repeat after restarting, changing the file, withdrawing access or correcting the question during approval.
+
 The [reuse checks](test/reused-evidence.mjs) supply the original route through `selectTools.previous` after compaction. Change the route while approving a count or preparing the answer. Check that the answer callback never receives the new route with the old count. Reuse the count to find a platform, then remove the route or withdraw access and check what the next request can see. Repeat with a host that supplies observations directly.
 
 Run the route and count together, then repeat with separate calls in one request. Retain just a later notice or omit the transcript. Reuse the count and change the route during platform approval. The independent count should still work. Check the same cases with an older run saved before `fileBatches` and a further lookup based on the platform.

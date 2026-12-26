@@ -14,6 +14,7 @@ import {
 	type Dependency,
 	fileView,
 	hasFileReads,
+	inheritReads,
 	isFileRead,
 	proposalInput,
 	readAccess,
@@ -286,7 +287,7 @@ function assignmentEngine(
 	};
 	continued.validate = (state) =>
 		engine.validate?.({ ...state, results: state.results.slice(restored) });
-	return continued;
+	return inheritReads(engine, continued);
 }
 
 export function createAssignment(options: AssignmentOptions) {

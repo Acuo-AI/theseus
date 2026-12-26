@@ -471,6 +471,12 @@ export function provideReads(
 	providers.set(engine, { resolve, authorize });
 }
 
+export function inheritReads(engine: Engine, wrapper: Engine) {
+	const provider = providers.get(engine);
+	if (provider) providers.set(wrapper, provider);
+	return wrapper;
+}
+
 export function suppliedReads(
 	engine: Engine | undefined,
 	turn: Turn,

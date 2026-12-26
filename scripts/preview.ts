@@ -113,6 +113,7 @@ export function preparePreview(directory: string) {
 		"test/engine-upgrade.mjs",
 		"test/evidence.mjs",
 		"test/file-client.mjs",
+		"test/foreground-evidence.mjs",
 		"test/web-client.mjs",
 		"test/host.mjs",
 		"test/first-launch.mjs",
