@@ -39,7 +39,12 @@ import {
 	type ToolResult,
 	type Turn,
 } from "./index.ts";
-import { compatible, journalGuard, observeReceipts } from "./recovery.ts";
+import {
+	attemptedCount,
+	compatible,
+	journalGuard,
+	observeReceipts,
+} from "./recovery.ts";
 import { workerChecks, type WorkerStore } from "./worker-inputs.ts";
 import {
 	createRecoverableDispatcher,
@@ -419,6 +424,12 @@ export function createAssignment(options: AssignmentOptions) {
 	function withheld(results: ToolResult[]) {
 		return results.flatMap((result) =>
 			protectedActions.has(result) ? [referenceFor(result).digest] : [],
+		);
+	}
+	function sameEvidence(left: ToolResult[], right: ToolResult[]) {
+		return (
+			isDeepStrictEqual(left, right) &&
+			isDeepStrictEqual(withheld(left), withheld(right))
 		);
 	}
 	function safeResult(result: ToolResult) {
@@ -860,8 +871,7 @@ export function createAssignment(options: AssignmentOptions) {
 			}
 			if (!Array.isArray(batch.entries))
 				throw new Error("Invalid saved operation batch");
-			const ready = batch.entries.findIndex((item) => item.kind === "ready");
-			const size = ready < 0 ? batch.entries.length : ready;
+			const size = attemptedCount(batch);
 			if (
 				batch.runId !== runId ||
 				batch.offset !== offset ||
@@ -1130,7 +1140,7 @@ export function createAssignment(options: AssignmentOptions) {
 			checks &&
 			(state.pending.length ||
 				state.status === "answered" ||
-				(state.status === "running" &&
+				((state.status === "running" || state.status === "suspended") &&
 					!saved.restored &&
 					!saved.previous.length)) &&
 			!(await checks.current(saved))
@@ -1469,9 +1479,11 @@ export function createAssignment(options: AssignmentOptions) {
 					{
 						...original,
 						current: { ...current, results: current.results.slice(0, count) },
-						previous: current.fileInputs?.some((item) => item.previous?.length)
-							? original.previous
-							: [],
+						previous:
+							checks ||
+							current.fileInputs?.some((item) => item.previous?.length)
+								? original.previous
+								: [],
 						restored: count,
 					},
 					controller.signal,
@@ -1485,7 +1497,7 @@ export function createAssignment(options: AssignmentOptions) {
 				);
 				if (
 					count > prefix.length &&
-					!isDeepStrictEqual(currentEvidence, view(current))
+					!sameEvidence(currentEvidence, view(current))
 				) {
 					rebuild = true;
 					prefix = current.results;
@@ -1500,11 +1512,7 @@ export function createAssignment(options: AssignmentOptions) {
 		) {
 			if (!evidence.length && !prefix.length) return false;
 			const checked = await review(saved, evidence, controller.signal, pending);
-			if (
-				!checked.request &&
-				isDeepStrictEqual(checked.evidence, evidence) &&
-				isDeepStrictEqual(withheld(checked.evidence), withheld(evidence))
-			)
+			if (!checked.request && sameEvidence(checked.evidence, evidence))
 				return false;
 			evidence = checked.evidence;
 			unresolved = checked.request;
@@ -1746,7 +1754,7 @@ export function createAssignment(options: AssignmentOptions) {
 				const checked = await inspect.collect(requested);
 				evidence = checked.evidence;
 				unresolved = checked.request;
-				if (unresolved || !isDeepStrictEqual(view(saved.current), retained())) {
+				if (unresolved || !sameEvidence(view(saved.current), retained())) {
 					interrupted = saved;
 					break;
 				}

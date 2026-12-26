@@ -21,7 +21,12 @@ import {
 } from "./file-evidence.ts";
 import { historyState } from "./selection-checkpoint.ts";
 import { ordered } from "./tool-settings.ts";
-import { compatible, watchJournal } from "./recovery.ts";
+import {
+	attemptedCount,
+	compatible,
+	isReconciliation,
+	watchJournal,
+} from "./recovery.ts";
 import type {
 	Command,
 	Engine,
@@ -617,6 +622,31 @@ export function openSession(options: SessionOptions = {}) {
 		return target === journal ? "session" : target ? "host" : "untracked";
 	}
 
+	function earlierBatch(
+		batch: RecoveryRecord,
+		limit: number,
+		saved = entry(batch.runId),
+	) {
+		const count = attemptedCount(batch);
+		if (
+			!saved ||
+			saved.external ||
+			!count ||
+			batch.offset + count > limit ||
+			!isDeepStrictEqual(batch.tools, saved.state.tools)
+		)
+			return false;
+		return batch.entries.every((item, i) =>
+			i >= count
+				? item.kind === "ready"
+				: (item.kind === "stored" || item.kind === "confirmed") &&
+					isDeepStrictEqual(
+						item.call,
+						saved.state.results[batch.offset + i]?.call,
+					),
+		);
+	}
+
 	function watch(
 		runId: string,
 		owner?: Owner,
@@ -653,21 +683,8 @@ export function openSession(options: SessionOptions = {}) {
 				const prior = verify(runId, offset, batch);
 				check(prior.source === source, mismatch);
 				if (prior.offset > offset) {
-					const saved = entry(runId);
 					check(
-						reconciling &&
-							batch &&
-							saved &&
-							!saved.external &&
-							offset + batch.entries.length <= prior.offset &&
-							batch.entries.every(
-								(item, i) =>
-									(item.kind === "stored" || item.kind === "confirmed") &&
-									isDeepStrictEqual(
-										item.call,
-										saved.state.results[offset + i]?.call,
-									),
-							),
+						reconciling && batch && earlierBatch(batch, prior.offset),
 						mismatch,
 					);
 					return;
@@ -849,9 +866,13 @@ export function openSession(options: SessionOptions = {}) {
 				if (!turn) return false;
 				const prior = record(next.runId, next.offset);
 				const binding = verify(next.runId, next.offset, prior);
+				const earlier = next.offset < binding.offset;
 				if (
 					binding.source !== "session" ||
-					next.offset < binding.offset ||
+					(earlier &&
+						(!prior ||
+							!isReconciliation(journal, next) ||
+							!earlierBatch(next, binding.offset, turn))) ||
 					(prior?.revision ?? 0) !== previous ||
 					next.revision !== previous + 1
 				)
@@ -866,7 +887,7 @@ export function openSession(options: SessionOptions = {}) {
 					db.prepare(
 						"UPDATE journal SET record=? WHERE session=? AND run=? AND offset=?",
 					).run(JSON.stringify(next), id, next.runId, next.offset);
-				remember(next);
+				if (!earlier) remember(next);
 				return true;
 			});
 		},

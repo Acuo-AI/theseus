@@ -257,6 +257,7 @@ function install(record, step) {
 		run("worker-access.mjs");
 		run("worker-evidence.mjs");
 		run("worker-receipts.mjs");
+		run("worker-restart.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {
 			writeFileSync(

@@ -83,6 +83,9 @@ type JournalGuard = (
 
 const journalGuards = Symbol.for("@acuo/theseus/journal-guards/v1");
 const receiptSignals = Symbol.for("@acuo/theseus/receipt-signals/v1");
+const reconciliationUpdates = Symbol.for(
+	"@acuo/theseus/reconciliation-updates/v1",
+);
 type ReceiptSignals = {
 	pending: Set<ToolResult>;
 	listeners: Set<(proof: ToolResult) => void>;
@@ -90,6 +93,7 @@ type ReceiptSignals = {
 const shared = globalThis as {
 	[journalGuards]?: WeakMap<object, Map<string, JournalGuard>>;
 	[receiptSignals]?: WeakMap<RecoveryJournal, ReceiptSignals>;
+	[reconciliationUpdates]?: WeakMap<RecoveryRecord, RecoveryJournal>;
 };
 
 function signals(journal: RecoveryJournal): ReceiptSignals {
@@ -150,6 +154,18 @@ export function journalGuard(
 		guards.get(store)?.get(runId) ??
 		(journal && guards.get(journal)?.get(runId))
 	);
+}
+
+export function attemptedCount(batch: RecoveryRecord) {
+	const ready = batch.entries.findIndex((item) => item.kind === "ready");
+	return ready < 0 ? batch.entries.length : ready;
+}
+
+export function isReconciliation(
+	journal: RecoveryJournal,
+	update: RecoveryRecord,
+) {
+	return shared[reconciliationUpdates]?.get(update) === journal;
 }
 
 export function compatible(
@@ -264,12 +280,30 @@ export function recoverySession(
 		return outstanding.some((prior) => isDeepStrictEqual(prior, request));
 	}
 
+	function checkJournal(snapshot?: RecoveryRecord, releasing?: Release) {
+		return guard?.(
+			journal,
+			batch.results.length,
+			snapshot,
+			releasing,
+			reconcile,
+		);
+	}
+
 	async function save(next: RecoveryRecord) {
 		const previous = next.revision;
 		const updated = { ...next, revision: previous + 1 };
-		if ((await journal.commit(structuredClone(updated), previous)) !== true)
-			return false;
-		guard?.(journal, updated.offset, updated);
+		const snapshot = structuredClone(updated);
+		if (reconcile) {
+			shared[reconciliationUpdates] ??= new WeakMap();
+			shared[reconciliationUpdates].set(snapshot, journal);
+		}
+		try {
+			if ((await journal.commit(snapshot, previous)) !== true) return false;
+		} finally {
+			if (reconcile) shared[reconciliationUpdates]?.delete(snapshot);
+		}
+		checkJournal(updated);
 		record = updated;
 		return true;
 	}
@@ -277,7 +311,7 @@ export function recoverySession(
 	async function refresh() {
 		const latest = copy(await journal.load(record.runId, record.offset));
 		if (isDeepStrictEqual(latest, record))
-			return guard?.(journal, record.offset, record) ? "stale" : "unchanged";
+			return checkJournal(record) ? "stale" : "unchanged";
 		if (
 			!latest ||
 			!compatible(latest, batch, matches) ||
@@ -296,7 +330,7 @@ export function recoverySession(
 					);
 				return entry.kind === "stored" && next.kind !== "stored";
 			}) ||
-			guard?.(journal, latest.offset, latest)
+			checkJournal(latest)
 		)
 			return "stale";
 		record = latest;
@@ -333,7 +367,7 @@ export function recoverySession(
 		if (stopped) return stopped;
 		if (saved === undefined) {
 			if (reconcile) {
-				guard?.(journal, offset);
+				checkJournal();
 				unresolved = outstanding.find(
 					(prior) =>
 						prior.runId === runId &&
@@ -343,7 +377,7 @@ export function recoverySession(
 				return "missing";
 			}
 			if (mode !== "dispatch") return "stale";
-			guard?.(journal, offset);
+			checkJournal();
 			if (
 				!(await save({
 					version,
@@ -361,13 +395,7 @@ export function recoverySession(
 			const snapshot = copy(saved);
 			if (!snapshot || !compatible(snapshot, state, matches))
 				return "unexpected";
-			const pendingRelease = guard?.(
-				journal,
-				offset,
-				snapshot,
-				undefined,
-				reconcile,
-			);
+			const pendingRelease = checkJournal(snapshot);
 			record = snapshot;
 			if (
 				pendingRelease &&
@@ -459,7 +487,7 @@ export function recoverySession(
 	async function release(index: number, reason?: "authorization") {
 		const entry = record.entries[index];
 		for (;;) {
-			guard?.(journal, record.offset, record, { index, reason });
+			checkJournal(record, { index, reason });
 			if (await update(index, { kind: "ready", call: entry.call }, reason))
 				return true;
 			if (!(await advanced())) return false;

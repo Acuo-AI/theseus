@@ -958,6 +958,8 @@ for await (const event of resumed.resume()) {
 
 The saved assignment keeps its original parent. A `resumed` event can carry the original pending calls. The dispatcher checks their receipts before starting untouched work. A `saved` reply needs no new model request.
 
+If you stopped after `accepted`, resume the worker without submitting those results again. A corrected request checks the earlier results it used along with its own accepted work. If an earlier receipt no longer verifies, use `retryReceipt` on the `unresolved` event to check the original operation. A new verified receipt updates that batch without repeating later work.
+
 If a file changed, a worker corrected a reply or access ended, `retryDelivery(runId)` can return `undefined`. Resume the current assignment to check what still applies. Theseus checks the earlier replies before sending them to the model. It keeps the original records for recovery. A confirmed action keeps its receipt even when the input that supplied its arguments is no longer available. A fresh lookup can have a new call ID. Handle the calls from the latest event.
 
 To correct the worker or stop it, read its latest position. Iterate the command on that worker.
