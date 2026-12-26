@@ -22,7 +22,11 @@ import {
 	type FileReaderOptions,
 } from "@acuo/theseus/selection";
 import { connectMcpTool, type McpToolOptions } from "@acuo/theseus/mcp";
-import { openSession, listSessions } from "@acuo/theseus/sessions";
+import {
+	openSession,
+	listSessions,
+	type WorkerOptions,
+} from "@acuo/theseus/sessions";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createEngine, type EngineOptions } from "@acuo/theseus/engine";
 import { createDshEngine, type DshOptions } from "@acuo/theseus/dsh";
@@ -220,5 +224,22 @@ export async function reopen(project: string) {
 		return session.history();
 	} finally {
 		session.close();
+	}
+}
+
+export async function resumeWorker(
+	session: ReturnType<typeof openSession>,
+	parent: ReturnType<typeof openSession>,
+	options: WorkerOptions,
+	access: AbortSignal,
+) {
+	const worker = session.worker(options);
+	for await (const reply of worker.resume()) {
+		if (reply.kind === "saved" || reply.kind === "candidate") {
+			return worker.handoff(parent, reply, undefined, ({ answer }) => ({
+				access,
+				outcome: { kind: "value", value: answer },
+			}));
+		}
 	}
 }

@@ -162,6 +162,12 @@ export function preparePreview(directory: string) {
 		"test/tool-host.mjs",
 		"test/verify.mjs",
 		"test/worker.mjs",
+		"test/worker-access.mjs",
+		"test/worker-evidence.mjs",
+		"test/worker-receipts.mjs",
+		"test/worker-recovery.mjs",
+		"test/worker-restart.mjs",
+		"test/workers.mjs",
 	])
 		copyFileSync(file, join(directory, basename(file)));
 	return { original, upgrade };

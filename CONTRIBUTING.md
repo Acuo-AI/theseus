@@ -208,6 +208,14 @@ The [handoff tests](test/session-handoffs.mjs) use each pairing of session and h
 
 The installed test also loads a [host](test/session-host.mjs) from a second project with its own copy of the package. Remove its journal after a write, then put back the copy from before dispatch. Both attempts to resume must stop. Restore the original journal and check that the notebook still contains Iris exactly once.
 
+Run `mise run test` for the [installed worker exercise](test/workers.mjs). It uses separate processes and a copy of the sessions. Compare each worker's requests with its own previous messages. Try one worker, then interleave Iris and Moss in both orders. Check for one append per worker after a lost reply, no repeat after another delivery, and one append total when the other worker stops before writing. Revoke access to a read before resuming and correct a worker during authorization. Check the parent receives only approved receipt fields and the current answer wins.
+
+The [file handoff exercise](test/worker-evidence.mjs) reopens a worker that used an earlier route to count tickets. Change the route, hide the reader or withdraw permission. Check that the parent drops the stale count, a second worker needs its own grant, and the original worker can still verify an append without revealing the route.
+
+The [worker permission exercise](test/worker-access.mjs) changes a worker's reply or withdraws permission before an append, during approval and inside the handler. Repeat with the name coming from an earlier conversation turn. Check that the service sees no stale write, the next model request omits the withdrawn name, and a confirmed append still has just one receipt.
+
+The [worker receipt exercise](test/worker-receipts.mjs) passes a name as a value or a receipt field, then keeps just a later lookup after a correction. Check both saved results and replies held only in the journal. Withdrawing the name must prevent a new append even when an intervening call failed or was denied. A completed append can still supply its line number.
+
 ## MCP changes
 
 Run `mise run test`. The [installed host](test/mcp.mjs) starts a separate [stdio server](test/mcp-server.mjs). The server generates a fresh mark for each stamp and keeps the canvas in memory. It records protocol messages and the canvas separately on stderr. Check the selected server, listing pages, wire arguments and reply ID against that record. A local handler with the same underlying tool name must remain unused during remote dispatch.

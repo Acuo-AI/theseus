@@ -253,6 +253,12 @@ function install(record, step) {
 		run("continued-evidence.mjs");
 		run("reused-evidence.mjs");
 		run("session-handoffs.mjs");
+		run("workers.mjs");
+		run("worker-access.mjs");
+		run("worker-evidence.mjs");
+		run("worker-receipts.mjs");
+		run("worker-recovery.mjs");
+		run("worker-restart.mjs");
 		const project = mkdtempSync(resolve("other host "));
 		try {
 			writeFileSync(

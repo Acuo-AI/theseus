@@ -39,7 +39,13 @@ import {
 	type ToolResult,
 	type Turn,
 } from "./index.ts";
-import { compatible, journalGuard, observeReceipts } from "./recovery.ts";
+import {
+	attemptedCount,
+	compatible,
+	journalGuard,
+	observeReceipts,
+} from "./recovery.ts";
+import { workerChecks, type WorkerStore } from "./worker-inputs.ts";
 import {
 	createRecoverableDispatcher,
 	type PendingEvent,
@@ -293,6 +299,8 @@ function assignmentEngine(
 export function createAssignment(options: AssignmentOptions) {
 	const { assignmentId, store, model, recovery, applies, ...adapters } =
 		options;
+	const assignmentStore: WorkerStore = store;
+	const checks = assignmentStore[workerChecks];
 	if (!assignmentId.trim()) throw new Error("Provide an assignment ID");
 	let active = {
 		revision: 0,
@@ -418,6 +426,12 @@ export function createAssignment(options: AssignmentOptions) {
 			protectedActions.has(result) ? [referenceFor(result).digest] : [],
 		);
 	}
+	function sameEvidence(left: ToolResult[], right: ToolResult[]) {
+		return (
+			isDeepStrictEqual(left, right) &&
+			isDeepStrictEqual(withheld(left), withheld(right))
+		);
+	}
 	function safeResult(result: ToolResult) {
 		return protectedActions.has(result) ? actionOnly(result) : result;
 	}
@@ -463,7 +477,8 @@ export function createAssignment(options: AssignmentOptions) {
 		signal: AbortSignal,
 	) {
 		const attempts = [...saved.previous, saved.current];
-		if (!hasFileReads(evidence) && !attempts.some(usesFiles)) return evidence;
+		if (!checks && !hasFileReads(evidence) && !attempts.some(usesFiles))
+			return evidence;
 		const identity = (result: ToolResult) =>
 			JSON.stringify([result.runId, result.call.id]);
 		const verified = new Map(
@@ -508,11 +523,13 @@ export function createAssignment(options: AssignmentOptions) {
 						(await verifyInput(key, run !== saved.current))
 					)
 						available.add(key.digest);
-				if (!sources?.every((source) => available.has(source.digest))) {
+				if (
+					!sources?.every((source) => available.has(source.digest)) ||
+					(checks && !(await checks.available(saved, item, evidence)))
+				) {
 					if (actionRecord(item)) {
 						const receipt = { ...item };
-						if (Object.keys(item.call.arguments).length)
-							protectedActions.add(receipt);
+						protectedActions.add(receipt);
 						keep.set(item, receipt);
 					}
 					continue;
@@ -853,8 +870,7 @@ export function createAssignment(options: AssignmentOptions) {
 			}
 			if (!Array.isArray(batch.entries))
 				throw new Error("Invalid saved operation batch");
-			const ready = batch.entries.findIndex((item) => item.kind === "ready");
-			const size = ready < 0 ? batch.entries.length : ready;
+			const size = attemptedCount(batch);
 			if (
 				batch.runId !== runId ||
 				batch.offset !== offset ||
@@ -1118,6 +1134,17 @@ export function createAssignment(options: AssignmentOptions) {
 
 	async function validProposal(saved: AssignmentState) {
 		const state = saved.current;
+		if (checks && state.status === "cancelled") return true;
+		if (
+			checks &&
+			(state.pending.length ||
+				state.status === "answered" ||
+				((state.status === "running" || state.status === "suspended") &&
+					!saved.restored &&
+					!saved.previous.length)) &&
+			!(await checks.current(saved))
+		)
+			return false;
 		const sources = [
 			...(state.fileDependencies ?? []),
 			...(saved.answerInputs ?? []),
@@ -1132,11 +1159,14 @@ export function createAssignment(options: AssignmentOptions) {
 			state.candidate !== unavailableFile &&
 			sources.length;
 		const journal =
-			saved.previous.length &&
+			(checks || saved.previous.length) &&
 			state.pending.length &&
 			state.status !== "cancelled" &&
 			recovery?.journal;
-		if (!saved.proposal && !journal && !checkFiles && !history) return true;
+		if (!saved.proposal && !journal && !checkFiles && !history)
+			return (
+				!checks || (await current(state.runId))?.revision === state.revision
+			);
 		const signal = new AbortController().signal;
 		try {
 			if (history) {
@@ -1342,6 +1372,10 @@ export function createAssignment(options: AssignmentOptions) {
 				original.current.pending.length &&
 				original.unresolved?.runId === original.current.runId) ||
 				((command.kind === "resume" ||
+					(command.kind === "results" &&
+						checks &&
+						recovery &&
+						original.current.status === "waiting") ||
 					(command.kind === "suspend" &&
 						original.current.status === "answered")) &&
 					!(await validProposal(original))))
@@ -1448,9 +1482,11 @@ export function createAssignment(options: AssignmentOptions) {
 					{
 						...original,
 						current: { ...current, results: current.results.slice(0, count) },
-						previous: current.fileInputs?.some((item) => item.previous?.length)
-							? original.previous
-							: [],
+						previous:
+							checks ||
+							current.fileInputs?.some((item) => item.previous?.length)
+								? original.previous
+								: [],
 						restored: count,
 					},
 					controller.signal,
@@ -1464,7 +1500,7 @@ export function createAssignment(options: AssignmentOptions) {
 				);
 				if (
 					count > prefix.length &&
-					!isDeepStrictEqual(currentEvidence, view(current))
+					!sameEvidence(currentEvidence, view(current))
 				) {
 					rebuild = true;
 					prefix = current.results;
@@ -1479,11 +1515,7 @@ export function createAssignment(options: AssignmentOptions) {
 		) {
 			if (!evidence.length && !prefix.length) return false;
 			const checked = await review(saved, evidence, controller.signal, pending);
-			if (
-				!checked.request &&
-				isDeepStrictEqual(checked.evidence, evidence) &&
-				isDeepStrictEqual(withheld(checked.evidence), withheld(evidence))
-			)
+			if (!checked.request && sameEvidence(checked.evidence, evidence))
 				return false;
 			evidence = checked.evidence;
 			unresolved = checked.request;
@@ -1725,7 +1757,7 @@ export function createAssignment(options: AssignmentOptions) {
 				const checked = await inspect.collect(requested);
 				evidence = checked.evidence;
 				unresolved = checked.request;
-				if (unresolved || !isDeepStrictEqual(view(saved.current), retained())) {
+				if (unresolved || !sameEvidence(view(saved.current), retained())) {
 					interrupted = saved;
 					break;
 				}
