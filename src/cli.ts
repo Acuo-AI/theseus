@@ -2,7 +2,15 @@
 import { readFileSync } from "node:fs";
 import type { CliCommand } from "./commands.ts";
 
+let version: string;
 const commands: CliCommand[] = [
+	{
+		name: "acp",
+		usage: "acp [--unattended]",
+		summary:
+			"Connect an Agent Client Protocol client over standard input and output.",
+		run: async (args) => (await import("./acp.ts")).acp(args, version),
+	},
 	{
 		name: "doctor",
 		usage: "doctor [--host file] [--model name] [--project folder]",
@@ -50,9 +58,9 @@ const commands: CliCommand[] = [
 
 try {
 	const { route } = await import("./commands.ts");
-	const { version } = JSON.parse(
+	version = JSON.parse(
 		readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-	);
+	).version;
 	process.exitCode = await route(process.argv.slice(2), commands, version);
 } catch {
 	const diagnostic = process.argv[2] === "doctor";

@@ -205,7 +205,7 @@ function install(record, step) {
 	const runtimeOnly = step === "pinned";
 	runNpm(
 		"ci",
-		runtimeOnly ? "--omit=dev" : "--include=dev",
+		...(runtimeOnly ? ["--omit=dev", "--omit=optional"] : ["--include=dev"]),
 		...(step === "original" ? [] : ["--offline"]),
 	);
 	checkPin(record);
@@ -249,6 +249,7 @@ function install(record, step) {
 	if (runtimeOnly) {
 		assert.ok(!existsSync("node_modules/typescript"));
 		assert.ok(!existsSync("node_modules/@modelcontextprotocol/server"));
+		run("acp.mjs");
 		run("interrupt.mjs");
 		run("sessions.mjs");
 		run("notebook.mjs");
