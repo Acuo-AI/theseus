@@ -1348,3 +1348,277 @@ test("streaming accepts split exponent notation but cannot replace a supplied ty
 		{ kind: "calls", calls: [call] },
 	]);
 });
+
+const responseOptions = {
+	api: "responses" as const,
+	reasoningEffort: "medium" as const,
+	store: false,
+};
+const thinking = {
+	type: "reasoning",
+	id: "rs_one",
+	summary: [],
+	encrypted_content: "opaque-state",
+};
+const lookup = {
+	type: "function_call",
+	id: "fc_one",
+	call_id: call.id,
+	name: call.name,
+	arguments: '{"order": 218}',
+	status: "completed",
+};
+const responseUsage = {
+	input_tokens: 54,
+	input_tokens_details: { cached_tokens: 4, cache_write_tokens: 0 },
+	output_tokens: 13,
+	output_tokens_details: { reasoning_tokens: 6 },
+	total_tokens: 67,
+};
+function responseText(text: string, phase = "final_answer") {
+	return {
+		type: "message",
+		role: "assistant",
+		status: "completed",
+		phase,
+		content: [{ type: "output_text", text, annotations: [] }],
+	};
+}
+function completed(...output: unknown[]) {
+	return {
+		type: "response.completed",
+		response: { status: "completed", output },
+	};
+}
+
+test("Responses replays ordered encrypted tool context after restart and reports only supplied usage", async (t) => {
+	const preface = responseText("Looking.", "commentary");
+	const fixture = await endpoint(t, (res, i) => {
+		if (!i) {
+			const event = completed(
+				{ ...thinking, content: [{ text: "private chain" }] },
+				preface,
+				{ ...lookup, async_: false },
+			);
+			sse(
+				res,
+				{ type: "response.created", response: { status: "in_progress" } },
+				{ type: "response.output_text.delta", delta: "Looking." },
+				{ type: "response.function_call_arguments.delta", delta: '{"or' },
+				{ type: "response.function_call_arguments.delta", delta: 'der": 218}' },
+				{ ...event, response: { ...event.response, usage: responseUsage } },
+			);
+		} else {
+			sse(
+				res,
+				{ type: "response.output_text.delta", delta: "May " },
+				{ type: "response.output_text.delta", delta: "12 🔎" },
+				completed(responseText("May 12 🔎")),
+			);
+		}
+		res.end();
+	});
+	const usage: Usage[] = [];
+	const open = () =>
+		createProvider(
+			{ ...fixture.hosted, ...responseOptions },
+			{
+				env,
+				onUsage: (u) => usage.push(u),
+			},
+		);
+	const messages: ModelContext["messages"] = [
+		{ role: "system", content: turn.instructions },
+		{ role: "user", content: turn.input },
+	];
+	const context: ModelContext = {
+		...budget,
+		purpose: "conversation",
+		toolChoice: "auto",
+		messages,
+	};
+	const proposal = await collect(open()(turn, signal, context));
+	const reply = proposal.at(-1);
+	assert.equal(reply?.kind, "calls");
+	assert.deepEqual(reply.calls, [call]);
+	assert.ok(reply.reasoning);
+	assert.doesNotMatch(JSON.stringify(proposal), /private chain/);
+	const result = {
+		runId: turn.runId,
+		call,
+		outcome: { kind: "value" as const, value: "May 12" },
+	};
+	const followup = await collect(
+		open()({ ...turn, results: [result] }, signal, {
+			...context,
+			messages: [
+				...messages,
+				{
+					role: "assistant",
+					content: "",
+					calls: reply.calls,
+					reasoning: reply.reasoning,
+				},
+				{ role: "tool", content: result.outcome.value, callId: call.id },
+			],
+		}),
+	);
+	assert.deepEqual(followup, [
+		{ kind: "progress", text: "May " },
+		{ kind: "progress", text: "12 🔎" },
+		{ kind: "candidate", text: "May 12 🔎" },
+	]);
+	assert.deepEqual(usage, [
+		{
+			purpose: "conversation",
+			inputTokens: 54,
+			outputTokens: 13,
+			totalTokens: 67,
+			cachedTokens: 4,
+			cacheWriteTokens: 0,
+			uncachedTokens: 50,
+			reasoningTokens: 6,
+		},
+	]);
+	assert.equal(fixture.requests.length, 2);
+	for (const { body, path, auth } of fixture.requests) {
+		assert.equal(auth, `Bearer ${secret}`);
+		assert.equal(path, "/v1/responses");
+		assert.equal(body.model, fixture.hosted.model);
+		assert.deepEqual(body.reasoning, { effort: "medium" });
+		assert.equal(body.store, false);
+		assert.equal(body.stream, true);
+		assert.equal(body.max_output_tokens, budget.outputTokens);
+		assert.deepEqual(body.tools, [
+			{
+				type: "function",
+				name: call.name,
+				description: turn.tools[0].description,
+				parameters: turn.tools[0].schema,
+				strict: false,
+			},
+		]);
+		assert.doesNotMatch(
+			JSON.stringify(body),
+			/messages|tool_calls|previous_response_id|stream_options|private chain|async_|test-value-only/,
+		);
+	}
+	assert.deepEqual(fixture.requests[0].body.input, messages);
+	assert.deepEqual(fixture.requests[1].body.input, [
+		...messages,
+		thinking,
+		preface,
+		lookup,
+		{ type: "function_call_output", call_id: call.id, output: "May 12" },
+	]);
+});
+
+test("Responses waits for a complete result, validates the full batch and fails without fallback", async (t) => {
+	const cases: [string, unknown][] = [
+		["interrupted", { type: "response.output_item.done", item: lookup }],
+		[
+			"truncated",
+			{
+				type: "response.incomplete",
+				response: {
+					status: "incomplete",
+					incomplete_details: { reason: "max_output_tokens" },
+					output: [lookup],
+					usage: responseUsage,
+				},
+			},
+		],
+		[
+			"rejected",
+			{
+				type: "response.failed",
+				response: { status: "failed", error: { message: secret } },
+			},
+		],
+		[
+			"credentials",
+			{ type: "error", code: "invalid_api_key", message: secret },
+		],
+		[
+			"rejected",
+			completed({
+				...responseText(""),
+				content: [{ type: "refusal", refusal: secret }],
+			}),
+		],
+		["arguments", completed(lookup, lookup)],
+		[
+			"arguments",
+			completed({ ...lookup, arguments: '{"order":218.000000000000001}' }),
+		],
+		[
+			"arguments",
+			completed({ ...lookup, arguments: '{"order":218,"order":219}' }),
+		],
+		["tools", completed({ ...lookup, name: "other" })],
+		["private", completed(responseText(secret))],
+		["private", completed({ ...thinking, encrypted_content: secret }, lookup)],
+	];
+	const fixture = await endpoint(t, (res, index) => {
+		sse(res, cases[index][1], "[DONE]");
+		res.end();
+	});
+	const usage: Usage[] = [];
+	const model = createProvider(
+		{ ...fixture.hosted, ...responseOptions },
+		{ env, onUsage: (u) => usage.push(u) },
+	);
+	for (const [code] of cases) {
+		await assert.rejects(collect(model(turn, signal)), { code });
+	}
+	assert.equal(fixture.requests.length, cases.length);
+	assert.ok(fixture.requests.every((req) => req.path === "/v1/responses"));
+	assert.equal(usage.length, 1);
+	assert.equal(usage[0].reasoningTokens, 6);
+});
+
+test("Responses keeps summaries tool-free, honors omitted effort and stops during streaming", async (t) => {
+	const closed = Promise.withResolvers<void>();
+	const fixture = await endpoint(t, (res, i) => {
+		const progress = { type: "response.output_text.delta", delta: "Checking." };
+		if (i) {
+			res.once("close", closed.resolve);
+			sse(res, progress);
+			return;
+		}
+		sse(
+			res,
+			progress,
+			completed(
+				responseText("Checking.", "commentary"),
+				responseText("Ready."),
+			),
+		);
+		res.end();
+	});
+	const selected = { ...fixture.hosted, api: "responses" as const };
+	const model = createProvider(selected, { env });
+	const summary = await collect(
+		model(turn, signal, {
+			...budget,
+			purpose: "compaction",
+			toolChoice: "none",
+			messages: [{ role: "user", content: "Summarize." }],
+		}),
+	);
+	assert.deepEqual(summary, [{ kind: "candidate", text: "Ready." }]);
+	const body = fixture.requests[0].body;
+	assert.equal(body.tools, undefined);
+	assert.equal(body.reasoning, undefined);
+	assert.equal(body.store, false);
+	const stop = new AbortController();
+	const iterator = model(turn, stop.signal)[Symbol.asyncIterator]();
+	assert.deepEqual((await iterator.next()).value, {
+		kind: "progress",
+		text: "Checking.",
+	});
+	stop.abort();
+	await assert.rejects(iterator.next(), { name: "AbortError" });
+	await closed.promise;
+	assert.equal(fixture.requests.length, 2);
+});
