@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -42,6 +48,68 @@ const list = Array.from(
 const stopped = Promise.withResolvers();
 const checking = Promise.withResolvers();
 const disconnected = Promise.withResolvers();
+function respond(body, res) {
+	res.writeHead(200, { "content-type": "text/event-stream" });
+	function send(type, fields) {
+		res.write(
+			`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`,
+		);
+	}
+	const result = body.input.findLast(
+		(item) => item.type === "function_call_output",
+	);
+	const output = [];
+	if (!result && ["read", "hold"].includes(mode)) {
+		const name = mode === "read" ? "shippingDate" : "hold";
+		output.push(
+			{
+				id: "rs_first",
+				type: "reasoning",
+				encrypted_content: "sealed-context",
+				summary: [],
+			},
+			{
+				id: "fc_first",
+				type: "function_call",
+				call_id: "call_first",
+				name,
+				arguments: '{"order":218}',
+				status: "completed",
+			},
+		);
+		send("response.output_item.done", { item: output[1], output_index: 1 });
+	} else {
+		const answer =
+			mode === "read"
+				? `Ships on ${result.output}.`
+				: mode === "hold"
+					? "Done."
+					: "Connected.";
+		send("response.output_text.delta", { delta: answer.slice(0, 2) });
+		send("response.output_text.delta", { delta: answer.slice(2) });
+		output.push({
+			id: "msg_first",
+			type: "message",
+			role: "assistant",
+			phase: "final_answer",
+			status: "completed",
+			content: [{ type: "output_text", text: answer, annotations: [] }],
+		});
+	}
+	send("response.completed", {
+		response: {
+			status: "completed",
+			output,
+			usage: {
+				input_tokens: 14,
+				output_tokens: 8,
+				total_tokens: 22,
+				output_tokens_details: { reasoning_tokens: 5 },
+			},
+		},
+	});
+	res.end();
+}
 const server = createServer(async (req, res) => {
 	const source = req.url.split("/")[1];
 	const authorized =
@@ -60,7 +128,14 @@ const server = createServer(async (req, res) => {
 		return res.end(JSON.stringify({ data: [{ id: `${source}-id` }] }));
 	}
 	const body = JSON.parse(await text(req));
-	observed.push({ source, body });
+	observed.push({ source, path: req.url, body });
+	if (mode === "bad-settings")
+		return res.writeHead(400).end(
+			JSON.stringify({
+				error: { param: "reasoning.effort", message: credential },
+			}),
+		);
+	if (req.url === "/hosted/v1/responses") return respond(body, res);
 	if (mode === "unknown") return res.writeHead(404).end(credential);
 	if (mode === "unreachable") return res.writeHead(503).end(credential);
 	if (malformed.includes(mode)) {
@@ -198,8 +273,8 @@ function add(name, source = name, context = 8192, output = 512) {
 		...(remote ? ["--key-env MOCK_MODEL_KEY"] : []),
 	].join(" ")}\r`;
 }
-async function run(args, code = 0, pipe = "") {
-	const child = spawn(process.execPath, [bin, "run", ...args], options);
+async function run(args, code = 0, pipe = "", command = "run") {
+	const child = spawn(process.execPath, [bin, command, ...args], options);
 	const done = once(child, "close");
 	child.stdin.end(pipe);
 	const [out, err, [status]] = await Promise.all([
@@ -786,6 +861,123 @@ try {
 		["Explain.", "local confirmed.", "One line.", "local confirmed."],
 	);
 	assert.equal(observed.at(-1).body.messages.at(-1).content, "One line.");
+	const connection = {
+		name: "answers",
+		model: "hosted-id",
+		provider: "openai",
+		api: "responses",
+		reasoningEffort: "medium",
+		store: false,
+		url: `${base}/hosted/v1`,
+		keyEnv: "MOCK_MODEL_KEY",
+		contextTokens: 8192,
+		outputTokens: 512,
+	};
+	const config = JSON.parse(settings());
+	config.profiles.push(connection);
+	const saveConfig = () =>
+		writeFileSync(
+			join(project, ".theseus", "models.json"),
+			JSON.stringify(config),
+		);
+	saveConfig();
+	const direct = [
+		...usingHost,
+		"--model",
+		connection.name,
+		"--format",
+		"jsonl",
+	];
+	const inspect = () => run(["--last"], 0, "", "inspect");
+	const firstRequest = observed.length;
+	mode = "text";
+	assert.equal(
+		await run(["--model", connection.name, "Confirm."]),
+		"Connected.\n",
+	);
+	mode = "read";
+	const lookup = await run([...direct, "When does order 218 ship?"]);
+	assert.match(lookup, /"outcome":"value"/);
+	assert.match(lookup, /Ships on May 12/);
+	assert.doesNotMatch(lookup, /sealed-context/);
+	assert.equal(observed.length, firstRequest + 3);
+	const report = await inspect();
+	assert.match(report, /44 tokens/);
+	assert.match(report, /10 reasoning/);
+	assert.doesNotMatch(report, /sealed-context/);
+	assert.ok(observed.at(-2).body.tools.some((t) => t.name === "shippingDate"));
+	assert.equal(
+		observed
+			.at(-1)
+			.body.input.find((item) => item.type === "function_call_output").output,
+		"May 12",
+	);
+	mode = "hold";
+	await run([...direct, "Put order 218 on hold"], 4);
+	const paused = latest(true);
+	assert.deepEqual(paused.pending.connection, connection);
+	connection.reasoningEffort = "high";
+	connection.store = true;
+	saveConfig();
+	const session = launch(
+		"resume",
+		paused.last.id,
+		...usingHost,
+		"--model",
+		"direct",
+	);
+	await session.see("Enter to continue.");
+	await session.see("> Decline", "\r");
+	await session.see("Done.", "\x1b[B\r");
+	await session.see(idle);
+	assert.equal(observed.length, firstRequest + 5);
+	for (const { path, body } of observed.slice(firstRequest)) {
+		assert.equal(path, "/hosted/v1/responses");
+		assert.equal(body.model, "hosted-id");
+		assert.deepEqual(body.reasoning, { effort: "medium" });
+		assert.equal(body.store, false);
+		assert.equal(body.stream, true);
+		assert.equal(body.max_output_tokens, 512);
+	}
+	for (const { body } of [observed.at(-3), observed.at(-1)]) {
+		assert.deepEqual(
+			body.input.filter((item) => item.type).map((item) => item.type),
+			["reasoning", "function_call", "function_call_output"],
+		);
+		assert.equal(
+			body.input.find((item) => item.type === "reasoning").encrypted_content,
+			"sealed-context",
+		);
+		assert.equal(
+			body.input.find((item) => item.type === "function_call_output").call_id,
+			"call_first",
+		);
+	}
+	assert.equal(
+		observed
+			.at(-1)
+			.body.input.find((item) => item.type === "function_call_output").output,
+		'{"kind":"effect"}',
+	);
+	mode = "text";
+	await session.see("chat-only confirmed.", "Check again.\r");
+	await session.see(idle);
+	assert.doesNotMatch(await session.leave(), /sealed-context|private/);
+	assert.deepEqual(latest(true).transcript.at(-2).changes, [holdLabel]);
+	assert.equal(observed.at(-1).path, "/chat-only/v1/chat/completions");
+	assert.equal(observed.at(-1).body.model, "chat-only-id");
+	assert.doesNotMatch(
+		JSON.stringify(observed.at(-1).body),
+		/"reasoning"|"store"|sealed-context|max_output_tokens/,
+	);
+	assert.match(await inspect(), /Tokens unknown/);
+	mode = "bad-settings";
+	for (const name of ["answers", "direct"]) {
+		const count = observed.length;
+		const reply = await run(["--model", name, "--format", "json", "Check."], 1);
+		assert.match(JSON.parse(reply).message, /supported settings/);
+		assert.equal(observed.length, count + 1);
+	}
 	assert.doesNotMatch(JSON.stringify(observed), /private|MOCK_MODEL_KEY/);
 	console.log(
 		"Local and hosted model fixtures, switching, tool results and Stop passed.",

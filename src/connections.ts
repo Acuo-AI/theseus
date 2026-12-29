@@ -62,6 +62,9 @@ function parse(argument: string, profiles: readonly Connection[] = []) {
 			options: {
 				url: { type: "string" },
 				"key-env": { type: "string" },
+				api: { type: "string" },
+				"reasoning-effort": { type: "string" },
+				store: { type: "string" },
 				context: { type: "string" },
 				output: { type: "string" },
 			},
@@ -80,14 +83,25 @@ function parse(argument: string, profiles: readonly Connection[] = []) {
 	}
 	const known = preset(provider);
 	const url = flags.url ?? known?.url;
-	const previous = flags["key-env"]
-		? undefined
-		: profiles.find(
-				(c) =>
-					c.name === name &&
-					c.provider === provider &&
-					c.url === url?.replace(/\/+$/, ""),
-			);
+	const existing = profiles.find(
+		(c) =>
+			c.name === name &&
+			c.provider === provider &&
+			c.url === url?.replace(/\/+$/, ""),
+	);
+	const previous = flags["key-env"] ? undefined : existing;
+	const api = flags.api ?? existing?.api;
+	const effort =
+		flags["reasoning-effort"] ??
+		(api === "responses" ? existing?.reasoningEffort : undefined);
+	if (flags.store !== undefined && !["false", "true"].includes(flags.store))
+		throw new ConnectionError("setup");
+	const store =
+		flags.store !== undefined
+			? flags.store === "true"
+			: api === "responses"
+				? existing?.store
+				: undefined;
 	const keyId = previous?.keyId;
 	const keyEnv = keyId
 		? undefined
@@ -103,6 +117,9 @@ function parse(argument: string, profiles: readonly Connection[] = []) {
 		url,
 		...(keyEnv ? { keyEnv } : {}),
 		...(keyId ? { keyId } : {}),
+		...(api && api !== "chat" ? { api } : {}),
+		...(effort ? { reasoningEffort: effort } : {}),
+		...(store === undefined ? {} : { store }),
 		contextTokens: Number(flags.context ?? previous?.contextTokens ?? 8192),
 		outputTokens: Number(flags.output ?? previous?.outputTokens ?? 1024),
 	});
@@ -111,6 +128,7 @@ function parse(argument: string, profiles: readonly Connection[] = []) {
 function compatible(profile: Connection) {
 	return (
 		!profile.keyId &&
+		!profile.api &&
 		(profile.provider === "local" || profile.provider === "openai")
 	);
 }
@@ -262,6 +280,9 @@ export function connections({
 			other.model === original.model &&
 			other.provider === original.provider &&
 			other.url === original.url &&
+			other.api === original.api &&
+			other.reasoningEffort === original.reasoningEffort &&
+			other.store === original.store &&
 			other.keyEnv === original.keyEnv &&
 			other.keyId === original.keyId;
 		const choice = options.selection;

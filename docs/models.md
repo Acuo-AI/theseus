@@ -14,7 +14,7 @@ If the server isn't listed, choose **Custom endpoint** and enter its API base UR
 
 ## Choose a provider
 
-Select [OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list/), [Anthropic](https://platform.claude.com/docs/en/api/openai-sdk) or [OpenRouter](https://openrouter.ai/docs/quickstart). Type part of a model name to filter the list. Choose a model that supports chat and the tools you plan to use. Theseus uses the Chat Completions interface. Some provider-specific features are available only through the provider's native API.
+Select [OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list/), [Anthropic](https://platform.claude.com/docs/en/api/openai-sdk) or [OpenRouter](https://openrouter.ai/docs/quickstart). Type part of a model name to filter the list. Choose a model that supports chat and the tools you plan to use. Theseus uses Chat Completions by default. For OpenAI models that require Responses for tools, [configure a Responses connection](#openai-responses).
 
 Theseus can read `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` from the shell that starts it. To use a different key, select **Use another API key**. Choose one of the following options.
 
@@ -55,6 +55,59 @@ Enter the key when `read` waits for input. In Theseus, substitute your account's
 
 The OpenAI route uses `https://api.openai.com/v1`. To select another compatible hosted endpoint, supply its HTTPS base URL with `--url` and explicitly name the credential variable with `--key-env`. Theseus saves the variable name in `~/.theseus/models.json`. Keep it available each time you launch the client. Hosted requests can incur charges.
 
+### OpenAI Responses
+
+Choose [Responses](https://developers.openai.com/api/docs/guides/migrate-to-responses) when your model needs it for function calls with reasoning. Set the effort and output budget to values your model supports. The output budget includes reasoning tokens.
+
+```text
+/model add answers openai YOUR_MODEL_ID --api responses --reasoning-effort medium --store false --context 65536 --output 8192
+```
+
+This sends `reasoning.effort` set to `medium` and `store` set to `false` on every request to `/responses`, including tool results and summaries. Without `--reasoning-effort`, a new connection uses the model's default effort. New Responses connections send `store: false` unless you specify `--store true`. This controls [response storage at OpenAI](https://developers.openai.com/api/docs/guides/your-data). Theseus still saves your conversation locally, including the [encrypted reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses) needed to resume a tool call.
+
+When you update the same OpenAI connection at the same address, Theseus keeps the API, effort and storage settings you omit. If you repeat `--key-env`, include your token budgets to keep them. Use `--api chat` to return to Chat Completions. An unfinished request keeps its original API, effort and storage choice.
+
+### Set up a script
+
+For a fresh profile, create `~/.theseus/models.json` in the home directory of the account running the command. Replace the example IDs, local base URL and token budgets. If you already have saved connections, use `/model add` to keep them.
+
+```json
+{
+  "selected": "local",
+  "profiles": [
+    {
+      "name": "answers",
+      "provider": "openai",
+      "url": "https://api.openai.com/v1",
+      "model": "YOUR_HOSTED_MODEL_ID",
+      "keyEnv": "OPENAI_API_KEY",
+      "api": "responses",
+      "reasoningEffort": "medium",
+      "store": false,
+      "contextTokens": 65536,
+      "outputTokens": 8192
+    },
+    {
+      "name": "local",
+      "provider": "local",
+      "url": "http://127.0.0.1:8080/v1",
+      "model": "YOUR_LOCAL_MODEL_ID",
+      "contextTokens": 8192,
+      "outputTokens": 1024
+    }
+  ]
+}
+```
+
+Set `OPENAI_API_KEY` in the environment for the hosted request. Choose a connection for each invocation.
+
+```sh
+theseus run --model answers "What is 12 times 8?"
+theseus run --model local "What is 12 times 8?"
+```
+
+Match the name after `--model` to its saved profile. `theseus doctor --model answers` checks availability. To confirm the actual settings, check the destination, model ID, reasoning effort and storage flag in server diagnostics if available. The local request goes straight to `/chat/completions` without these OpenAI options or the hosted key. A rejected request stays on the chosen connection. Run `theseus inspect --last` to see any usage the server reported.
+
 ## Choose a connection
 
 A successful setup selects the connection. The picker shows the saved name and destination. For a new connection, it uses the model ID as the name and adds a number if that name is already taken. Use the saved name with `--model`. To change its settings, repeat the add command with the same name. Theseus checks the server's model list before saving. If a local server doesn't implement model listing, Theseus saves the new settings after the first successful reply. A successful retry still saves the connection after a restart. Choosing another connection in the meantime keeps your newer choice as the default. A failed setup leaves the previously saved selection intact.
@@ -72,7 +125,7 @@ With an explicit `--host`, choose a model that host supports. A model change pre
 
 ## Switch between versions
 
-The previous CLI can use local and OpenAI connections saved in `~/.theseus/models.json`. It can read keys from environment variables. Connections that use Anthropic, OpenRouter or a pasted key are saved separately in `~/.theseus/models-v2.json`. Pasted keys stay in your device's credential store.
+The previous CLI can use local and OpenAI Chat Completions connections saved in `~/.theseus/models.json`. It can read keys from environment variables. Connections added with `/model` that use OpenAI Responses, Anthropic, OpenRouter or a pasted key are saved separately in `~/.theseus/models-v2.json`. Pasted keys stay in your device's credential store. Use a separate profile for earlier versions that don't recognize Responses settings.
 
 Leave these files in place when you switch versions. If you select OpenRouter after using a local model, the previous CLI still opens with the local model. When you upgrade again, OpenRouter is still selected unless you chose another connection with `/model` while using the previous CLI. You can use `--model NAME` for one request without changing that choice.
 

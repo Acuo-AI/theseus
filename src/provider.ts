@@ -5,6 +5,7 @@ import { fitHistory, structure, tokens } from "./budget.ts";
 import { modelMessages } from "./engine.ts";
 import { exchanges, visibleMessages } from "./engine-history.ts";
 import { retainHistory } from "./file-evidence.ts";
+import { responseInput, responseOutput } from "./responses.ts";
 import { pendingProjection, projectMessages } from "./preferences.ts";
 import { publicText } from "./output.ts";
 import { validateBatch } from "./validation.ts";
@@ -20,7 +21,7 @@ import type {
 const errors = {
 	vault:
 		"Unlock your credential store or choose an environment variable in /model.",
-	setup: "Check the model name, API base URL and token budgets in /model.",
+	setup: "Check the model name, API settings and token budgets in /model.",
 	credentials: "Check the API key and account access in /model.",
 	model: "The model wasn't found. Check the model ID and endpoint in /model.",
 	tools:
@@ -36,7 +37,7 @@ const errors = {
 	context:
 		"The request exceeds the context window. Shorten it or choose a larger window.",
 	invalid:
-		"The model sent an invalid reply. Check that the endpoint supports Chat Completions.",
+		"The model sent an invalid reply. Check that the endpoint supports the selected API.",
 	rejected:
 		"The model rejected the request. Check the model and its supported settings.",
 	limited:
@@ -87,6 +88,11 @@ const profile = z.strictObject({
 	name: word,
 	model: word,
 	provider: z.enum(["local", "openai", "anthropic", "openrouter"]),
+	api: z.literal("responses").optional(),
+	reasoningEffort: z
+		.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+		.optional(),
+	store: z.boolean().optional(),
 	url: word,
 	keyId: z.uuid().optional(),
 	keyEnv: z
@@ -106,6 +112,8 @@ export function connection(value: unknown): Connection {
 		throw new ConnectionError("setup");
 	const url = new URL(config.url);
 	if (
+		(config.api && config.provider !== "openai") ||
+		(!config.api && (config.store !== undefined || config.reasoningEffort)) ||
 		(config.keyId && config.keyEnv) ||
 		!["https:", "http:"].includes(url.protocol) ||
 		url.username ||
@@ -259,7 +267,7 @@ async function request(
 	after?: string,
 ) {
 	const endpoint = body
-		? "chat/completions"
+		? (config.api ?? "chat/completions")
 		: after
 			? "models?after_id=" + encodeURIComponent(after)
 			: "models";
@@ -399,10 +407,34 @@ const usage = z.object({
 	cost: z.number().nonnegative().nullish(),
 });
 
+const responseUsage = z.object({
+	input_tokens: count,
+	output_tokens: count,
+	total_tokens: count,
+	input_tokens_details: z
+		.object({ cached_tokens: count, cache_write_tokens: count })
+		.nullish(),
+	output_tokens_details: z.object({ reasoning_tokens: count }).nullish(),
+	cost: z.number().nonnegative().nullish(),
+});
+
 function reported(
 	value: unknown,
 	purpose: Usage["purpose"],
+	api?: Connection["api"],
 ): Usage | undefined {
+	if (api === "responses") {
+		const counts = responseUsage.safeParse(value).data;
+		if (!counts) return;
+		value = {
+			prompt_tokens: counts.input_tokens,
+			completion_tokens: counts.output_tokens,
+			total_tokens: counts.total_tokens,
+			prompt_tokens_details: counts.input_tokens_details,
+			completion_tokens_details: counts.output_tokens_details,
+			cost: counts.cost,
+		};
+	}
 	const tokens = usage.safeParse(value).data;
 	if (!tokens) return;
 	const counts = Object.entries({
@@ -471,8 +503,9 @@ function prepare(
 	preferences?: ModelContext["preferences"],
 ) {
 	const compact = context?.purpose === "compaction";
+	const current = messagesFor(turn, context);
 	const messages = modelMessages(turn, {
-		messages: messagesFor(turn, context),
+		messages: current,
 		purpose: context?.purpose ?? "conversation",
 		history:
 			attachment === undefined
@@ -522,6 +555,51 @@ function prepare(
 		output >= contextTokens
 	)
 		throw new ConnectionError("setup");
+	if (config.api === "responses") {
+		const input = responseInput(config, messages, current, names);
+		const body = {
+			model: config.model,
+			stream: true,
+			store: config.store ?? false,
+			include: ["reasoning.encrypted_content"],
+			max_output_tokens: output,
+			...(config.reasoningEffort
+				? { reasoning: { effort: config.reasoningEffort } }
+				: {}),
+			input,
+			...(tools.length
+				? {
+						tools: tools.map((tool) => ({
+							type: "function",
+							...tool.function,
+							strict: false,
+						})),
+						tool_choice: "auto",
+					}
+				: {}),
+		};
+		let remaining = contextTokens - output;
+		for (const item of input) {
+			if ("content" in item && typeof item.content === "string")
+				remaining -= tokens(item.content);
+			else if (
+				"output" in item &&
+				typeof item.output === "string" &&
+				"call_id" in item
+			)
+				remaining -= tokens(item.output) + structure(item.call_id);
+			else remaining -= structure(item);
+		}
+		if (body.tools) remaining -= structure(body.tools);
+		return {
+			body,
+			available,
+			compact,
+			contextTokens,
+			outputTokens: output,
+			remaining,
+		};
+	}
 	const body = {
 		model: config.model,
 		stream: true,
@@ -914,22 +992,83 @@ export function prepareProvider(
 		const { body, available, compact } = await plan(turn, signal, context);
 		const purpose = context?.purpose ?? "conversation";
 		const response = await request(current, key, signal, body, (value) => {
-			const stats = reported(value, purpose);
+			const stats = reported(value, purpose, current.api);
 			if (stats) onUsage?.(withUncached(stats));
 		});
 		if (!response) throw new ConnectionError("unreachable");
-		const calls = new Map<number, PartialCall>();
+		let calls = new Map<number, PartialCall>();
+		let reasoning: string | undefined;
 		let malformed: ConnectionError | undefined;
 		let text = "";
 		let sent = 0;
 		let finish: string | undefined;
 		let stats: Usage | undefined;
+		function extend(content: string, stream: boolean) {
+			text += content;
+			const offset = sent + guard.visible(text.slice(sent));
+			const progress =
+				!compact && stream ? publicText(text.slice(sent, offset)) : "";
+			sent = offset;
+			return progress;
+		}
 		try {
 			for await (const raw of frames(response)) {
 				signal.throwIfAborted();
-				const counts = reported(raw?.usage, purpose);
+				const counts = reported(
+					current.api === "responses"
+						? (raw?.response?.usage ?? raw?.usage)
+						: raw?.usage,
+					purpose,
+					current.api,
+				);
 				if (counts) stats = { ...stats, ...counts };
 				if (raw?.error) throw rejection(raw.error);
+				if (current.api === "responses") {
+					if (raw?.type === "error") throw rejection(raw);
+					if (raw?.type === "response.output_text.delta") {
+						if (typeof raw.delta !== "string")
+							throw new ConnectionError("invalid");
+						const progress = extend(raw.delta, true);
+						if (progress) yield { kind: "progress", text: progress };
+						continue;
+					}
+					const whole =
+						raw?.object === "response" &&
+						response.headers.get("content-type")?.includes("application/json");
+					const result = whole ? raw : raw?.response;
+					if (raw?.type === "response.failed" || result?.error)
+						throw rejection(result?.error);
+					if (
+						raw?.type === "response.incomplete" ||
+						result?.status === "incomplete"
+					)
+						throw new ConnectionError(
+							result?.incomplete_details?.reason === "max_output_tokens"
+								? "truncated"
+								: "rejected",
+						);
+					if (raw?.type !== "response.completed" && !whole) {
+						if (
+							typeof raw?.type === "string" &&
+							raw.type.startsWith("response.")
+						)
+							continue;
+						throw new ConnectionError("invalid");
+					}
+					if (result?.status !== "completed")
+						throw new ConnectionError("invalid");
+					const output = responseOutput(current, result.output);
+					if (output?.refused) throw new ConnectionError("rejected");
+					if (!output?.text.startsWith(text))
+						throw new ConnectionError("invalid");
+					guard.inspect([output.text, output.reasoning], "private");
+					calls = output.calls;
+					reasoning = output.reasoning;
+					finish = calls.size ? "tool_calls" : "stop";
+					text = output.answer;
+					sent = Math.max(0, sent - (output.text.length - text.length));
+					break;
+				}
 				const result = frame.safeParse(raw);
 				if (!result.success) throw new ConnectionError("invalid");
 				const [choice] = result.data.choices;
@@ -952,13 +1091,8 @@ export function prepareProvider(
 					continue;
 				}
 				if (content) {
-					text += content;
-					const offset = sent + guard.visible(text.slice(sent));
-					if (!compact && choice.delta && offset > sent) {
-						const progress = publicText(text.slice(sent, offset));
-						if (progress) yield { kind: "progress", text: progress };
-					}
-					sent = offset;
+					const progress = extend(content, !!choice.delta);
+					if (progress) yield { kind: "progress", text: progress };
 				}
 			}
 		} catch (error) {
@@ -976,7 +1110,11 @@ export function prepareProvider(
 		if (malformed) throw malformed;
 		guard.inspect(text, "private");
 		if (finish === "tool_calls" && calls.size) {
-			yield { kind: "calls", calls: complete(calls, available, turn, guard) };
+			yield {
+				kind: "calls",
+				calls: complete(calls, available, turn, guard),
+				...(reasoning ? { reasoning } : {}),
+			};
 			return;
 		}
 		if (calls.size || finish === "tool_calls" || finish === "function_call")

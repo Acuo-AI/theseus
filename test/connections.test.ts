@@ -211,6 +211,51 @@ test("the hosted default uses the official endpoint and an environment reference
 	assert.equal(profile.keyEnv, "OPENAI_API_KEY");
 });
 
+test("Responses options are explicit, isolated and fixed for unfinished requests", async (t) => {
+	const { read, addHosted, addLocal, seen } = await fixture(t);
+	const settings = "--api responses --reasoning-effort medium --store false";
+	for (const command of [
+		`${addLocal} ${settings}`,
+		`${addHosted} --api invalid`,
+		`${addHosted} --store false`,
+		`${addHosted} --reasoning-effort medium`,
+		`${addHosted} --api responses --reasoning-effort invalid`,
+		`${addHosted} --api responses --store sometimes`,
+	]) {
+		await assert.rejects(read().select(command, signal), { code: "setup" });
+	}
+	assert.equal(seen.length, 0);
+	const original = read().parse(addHosted);
+	const selected = {
+		...original,
+		api: "responses" as const,
+		reasoningEffort: "medium" as const,
+		store: false,
+	};
+	await read().select(`${addHosted} ${settings}`, signal);
+	assert.deepEqual(read().resolve(), selected);
+	await read().select(addLocal, signal);
+	assert.deepEqual(read().resolve(), read().parse(addLocal));
+	assert.deepEqual(read().resolve("hosted"), selected);
+	await read().select(`${addHosted} --output 256`, signal);
+	assert.deepEqual(read().restore(selected, undefined, {}).connection, {
+		...selected,
+		outputTokens: 256,
+	});
+	for (const command of [
+		`${addHosted} --reasoning-effort high`,
+		`${addHosted} --reasoning-effort medium --store true`,
+		`${addHosted} --api chat`,
+	]) {
+		await read().select(command, signal);
+		assert.deepEqual(
+			read().restore(selected, undefined, {}).connection,
+			selected,
+		);
+	}
+	assert.deepEqual(read().resolve(), original);
+});
+
 test("saved credentials cannot appear in later settings or endpoint checks", async (t) => {
 	const { file, seen, read, addLocal, addHosted } = await fixture(t);
 	await read().select(addHosted, signal);
