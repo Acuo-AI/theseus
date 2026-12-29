@@ -36,6 +36,7 @@ import {
 import { publicText, resultFor, toolTitle, type Evidence } from "./output.ts";
 import { appendAttachments, type Attachment } from "./attachments.ts";
 import { fileActivity, fileTools, projectRead } from "./files.ts";
+import { fileSpace, inside } from "./file-paths.ts";
 import { fileEvidenceModel, retainHistory } from "./file-evidence.ts";
 import { mcpReceipts, mcpTools, type McpPolicy } from "./mcp-tools.ts";
 import { McpError } from "./mcp-settings.ts";
@@ -77,6 +78,7 @@ type ToolContext = {
 };
 export type ClientOptions = ModelOptions & {
 	project?: string;
+	unattended?: boolean;
 	tools?(context: ToolContext): readonly ManagedTool[];
 };
 export type Conversation = ReturnType<typeof openSession>;
@@ -155,12 +157,14 @@ function standaloneTools(
 	command = localCommands(scope(options), new Set()),
 ) {
 	const owner = scope(options);
+	const workspace =
+		options.unattended && !options.tools ? fileSpace(owner) : undefined;
 	const search = options.tools ? undefined : configuredSearch();
 	const choices = createToolSettings({
 		...owner,
 		askInitially: options.tools
 			? undefined
-			: (name) => projectRead(name) || name === "read_page",
+			: (name) => (!workspace && projectRead(name)) || name === "read_page",
 	});
 	const settings = webSettings(choices, owner, search);
 	const tools = options.tools?.({
@@ -171,9 +175,18 @@ function standaloneTools(
 		...fileTools({
 			...projectFiles(options.project, session),
 			settings,
-			access: (operation) => (projectRead(operation) ? "allowed" : "ask"),
+			access: (operation) =>
+				workspace || projectRead(operation) ? "allowed" : "ask",
 		}),
-		command(),
+		command({
+			access: (invocation) =>
+				workspace &&
+				invocation &&
+				inside(workspace.root, invocation.cwd) &&
+				workspace.currentProject()
+					? "allowed"
+					: "ask",
+		}),
 		...standaloneWeb(settings, owner, search),
 		...mcpTools(owner),
 	];

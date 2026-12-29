@@ -106,6 +106,12 @@ export function fileSpace({
 	const root = projectRoot(project);
 	const original = identity(statSync(root, { bigint: true }));
 	const privatePath = resolve(directory);
+	function currentProject() {
+		return (
+			projectRoot(project) === root &&
+			identity(statSync(root, { bigint: true })) === original
+		);
+	}
 	function allowed(path: string, explicit: boolean) {
 		if (!explicit && !inside(root, path)) return false;
 		const privateRoot = lstatSync(privatePath, { throwIfNoEntry: false })
@@ -118,11 +124,7 @@ export function fileSpace({
 		mode: "select" | "create" | "existing" = "existing",
 	) {
 		const explicit = mode === "select";
-		if (
-			projectRoot(project) !== root ||
-			identity(statSync(root, { bigint: true })) !== original
-		)
-			throw new FileError(errors.changed);
+		if (!currentProject()) throw new FileError(errors.changed);
 		const input = resolvePath(root, path);
 		if (!explicit && !inside(root, input) && !inside(resolve(project), input))
 			throw new FileError(errors.denied);
@@ -192,7 +194,7 @@ export function fileSpace({
 			name: relative(root, target) || ".",
 		};
 	}
-	return { root, directory: privatePath, locate };
+	return { root, directory: privatePath, locate, currentProject };
 }
 
 export type FileTarget = ReturnType<ReturnType<typeof fileSpace>["locate"]>;

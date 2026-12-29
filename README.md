@@ -137,7 +137,7 @@ The second command lets a saved model request project files. By default each req
 
 For a long file, try “Count the lines containing cancelled in bookings.txt, then show me the first match.” Theseus can [return selected lines or a count](#select-evidence-from-a-file) while checking the whole file locally. Each follow-up read uses the same permission rules.
 
-Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. In a script, a proposed change waits for approval. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
+Ask “Change 08:45 to 09:20 in train checklist.txt.” Review the path and the exact replacement before choosing **Allow once**. By default, a script waits for approval of a proposed change. Use `theseus resume --project ./trip` to open the request. Creating a file preserves existing files. Edits can fill an empty file or replace one matching passage. They preserve the original encoding. Use UTF-8 or UTF-16 with a byte order mark.
 
 Theseus checks the version of a project file you attached, read, created or edited during the request. When several changes arrive together, Theseus remembers every proposed file before the first approval, even if you close the terminal. Consecutive edits to one file can build on a verified change. If someone saves the file in the meantime, ask Theseus to read it again and propose a new edit. If a read and an edit arrive together, the model hasn't seen the new text yet. Check the new text before approving another change, even if the passage you want to replace still matches.
 
@@ -263,6 +263,20 @@ Without `--host`, `--model` selects a saved connection for one invocation. With 
 A host that accepts change requests should return `expectedEffects(input)` with the required tool names and arguments. The order example requires one verified hold for order 218. Each expectation consumes a separate matching result. A model's “Done” can't satisfy one. Only verified changes count toward `effects`. The conversation keeps the checked reply, including an explanation if a change was denied or remains unconfirmed. When integrating your own host, define what counts as a change in your application and use the [answer policy](#check-an-answer-before-saving-it) to check other claims.
 
 If shutdown fails, a denial or unconfirmed change keeps its original outcome. For an otherwise successful answer, the script exits with status 1 and the terminal reports that delivery failed. Open `/sessions` and press Tab to check the saved reply and verified changes without repeating the request. Inspect the host's saved records after interruption or a lost reply before sending a second request.
+
+### Run unattended in a disposable workspace
+
+Start a disposable container or VM, copy the project into it and configure a [saved model](docs/models.md) there. Keep personal files, credentials the commands don't need and access to the host outside that environment. Set network access in the container or VM. A command can access anything its account can reach, even when it starts in the project folder.
+
+Run this inside that environment, using your connection name and project path.
+
+```sh
+theseus run --unattended --project ./work --model local --format json "Read the project, fix the failing check and run it again."
+```
+
+`--unattended` lets Theseus list, inspect, read, create and edit project files and start commands in the project or its subfolders. Without `--project`, the current directory is the project. A command that requests a different working directory still needs approval. The option applies only to this standalone request. It can't be combined with `--host`. It leaves web and connected tools, hidden tools, revoked access and explicit **Ask every time** choices alone.
+
+Another run or a resumed conversation uses the usual permissions. File version checks and Stop still apply. If a check fails and a later command succeeds, the run still exits with status 1. Read the ordered `commands` entries for both exit codes and `effects` for the number of verified changes.
 
 ## Chat in the terminal
 
