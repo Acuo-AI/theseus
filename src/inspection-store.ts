@@ -126,6 +126,21 @@ export function lastRequest(scope: InspectionScope & { session?: string }) {
 	return rows.at(0);
 }
 
+function referenceFor(session: string, run: string) {
+	return createHash("sha256")
+		.update(JSON.stringify([session, run]))
+		.digest("hex");
+}
+
+export function requestMeasurement(scope: InspectionOwner, run: string) {
+	return read(
+		scope,
+		"SELECT run,facts FROM reports WHERE summary=0 AND session=? AND run=?",
+		scope.session,
+		referenceFor(scope.session, run),
+	).at(0);
+}
+
 function writer(scope: InspectionOwner, run: string, summary: boolean) {
 	const file = path(scope);
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -158,9 +173,7 @@ function writer(scope: InspectionOwner, run: string, summary: boolean) {
 			usage TEXT NOT NULL CHECK(json_valid(usage)),
 			PRIMARY KEY(run,request)
 		)`);
-		const reference = createHash("sha256")
-			.update(JSON.stringify([scope.session, run]))
-			.digest("hex");
+		const reference = referenceFor(scope.session, run);
 		const saved = db
 			.prepare("SELECT position,facts FROM reports WHERE session=? AND run=?")
 			.get(scope.session, reference);

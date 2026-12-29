@@ -54,7 +54,7 @@ function duration(value: number) {
 	return `${Number(Math.max(0, value).toFixed(1))} ms`;
 }
 
-function modelRequest(request: Request) {
+export function modelRequest(request: Request) {
 	return (
 		request.purpose !== "correction" ||
 		(request.modelCalled ?? request.usage !== undefined)
@@ -117,19 +117,21 @@ function operation(tool: Operation, index: number) {
 		.join("  ");
 }
 
+export function reportedUsage(request: Pick<Request, "usage">): Usage {
+	const counts = request.usage ?? {};
+	const { totalTokens, inputTokens, outputTokens } = counts;
+	if (
+		totalTokens === undefined &&
+		inputTokens !== undefined &&
+		outputTokens !== undefined
+	)
+		return { ...counts, totalTokens: inputTokens + outputTokens };
+	return counts;
+}
+
 function usage(requests: Pick<Request, "usage">[], partial: boolean) {
 	if (!requests.length) return [];
-	const amounts = requests.map((request): Usage => {
-		const counts = request.usage ?? {};
-		const { totalTokens, inputTokens, outputTokens } = counts;
-		if (
-			totalTokens === undefined &&
-			inputTokens !== undefined &&
-			outputTokens !== undefined
-		)
-			return { ...counts, totalTokens: inputTokens + outputTokens };
-		return counts;
-	});
+	const amounts = requests.map(reportedUsage);
 	function total(field: keyof Usage, label: string) {
 		const supplied = amounts.flatMap((amount) => amount[field] ?? []);
 		if (!supplied.length) return;

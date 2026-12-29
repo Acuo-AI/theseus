@@ -113,6 +113,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	assert.notEqual(original.integrity, upgrade.integrity);
 	assert.match(upgrade.version, /-test-upgrade$/);
 	const files = [
+		".build/acp.js",
 		".build/approval.js",
 		".build/assignment-host.d.ts",
 		".build/assignment-host.js",
@@ -273,6 +274,7 @@ test("a clean consumer installs the licensed release by name", (t) => {
 	const [run] = readdirSync(results);
 	const { checks } = readJSON(join(results, run, "comparison.json"));
 	for (const script of [
+		"acp.mjs",
 		"delivery.mjs",
 		"summary-usage.mjs",
 		"assignment-evidence.mjs",

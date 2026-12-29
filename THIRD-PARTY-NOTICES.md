@@ -256,9 +256,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## @agentclientprotocol/sdk 2.16.1
+
+[Apache License 2.0](LICENSE)
+
 ## Model Context Protocol
 
-`@modelcontextprotocol/client 2.6.0` and `@modelcontextprotocol/core 2.6.0` include [Apache 2.0](LICENSE) and MIT contributions. The packages include the full licensing transition notice in their LICENSE files.
+`@modelcontextprotocol/client 2.6.0`, `@modelcontextprotocol/core 2.6.0` and the optional `@modelcontextprotocol/server 2.6.0` include [Apache 2.0](LICENSE) and MIT contributions. The packages include the full licensing transition notice in their LICENSE files.
 
 ```text
 MIT License

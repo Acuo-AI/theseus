@@ -278,6 +278,35 @@ theseus run --unattended --project ./work --model local --format json "Read the 
 
 Another run or a resumed conversation uses the usual permissions. File version checks and Stop still apply. If a check fails and a later command succeeds, the run still exits with status 1. Read the ordered `commands` entries for both exit codes and `effects` for the number of verified changes.
 
+## Connect an ACP client
+
+Configure a [saved model](docs/models.md) in the account that runs Theseus. Set the credential variable in that account's environment. Keep its value out of the launcher, working directory and prompt.
+
+Start the installed `theseus` executable with `acp` as its argument. The command speaks [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/overview) over standard input and output. For a client that reads ACP registry entries, use the absolute file URI of your verified archive. For example, if you keep it in `/opt/packages`, use this entry.
+
+```json
+{
+  "id": "theseus",
+  "name": "Theseus",
+  "version": "0.1.0-preview.4",
+  "description": "Standalone agent",
+  "distribution": {
+    "npx": {
+      "package": "file:///opt/packages/acuo-theseus-0.1.0-preview.4.tgz",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+The client sends `initialize`, then `session/new` with the project's absolute `cwd` and an empty `mcpServers` list. Theseus uses its own configured tools. Choose an advertised model with `session/set_config_option`, using `configId` of `model` and the option's `value`. This is the model ID unless several connections use it. In that case, choose the entry that also names the connection. Your saved default stays unchanged.
+
+Select a model before the first prompt in each session. If the selection is missing or invalid, Theseus returns an error before sending anything to a provider.
+
+Send text with `session/prompt`. The client receives tool progress, verified outcomes and the answer through `session/update`. It can respond to `session/request_permission` or stop the turn with `session/cancel`. A failed command still fails the turn after a successful correction. Use `theseus inspect --last --project FOLDER` for the saved request and its usage. Clients that read turn usage receive totals only when every model call supplied the counts. Canceling a turn preserves the reported usage.
+
+For one [unattended request](#run-unattended-in-a-disposable-workspace), use `["acp", "--unattended"]` inside the disposable environment. Only the first prompt gets the temporary file and command permissions. Any action that still needs approval waits for a person in `theseus resume` in the same project.
+
 ## Chat in the terminal
 
 On [first launch](#open-theseus), choose **Connect a model**. In a conversation, enter `/model` to set up or select a [model connection](docs/models.md). You can also select a trusted host. From an installed preview with the orders example, run the following command and ask “When does order 218 ship?”

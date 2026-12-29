@@ -29,6 +29,10 @@ Run `mise run test` to install in a path with spaces. The [consumer](test/verify
 
 The [pipeline test](test/pipeline.mjs) starts the installed command with separate input and output streams. On Linux and macOS it uses Python 3's standard `pty` module to supply a real terminal for stdin. Run `mise run check` and compare the command's exit status, parsed records and effect count with the [test host's ledger](test/pipeline-host.mjs). Keep the [script interface](README.md#run-a-request-from-a-script) compatible with the independent consumer. Include missing approval, a refusal, a preauthorized action, a lost response and a late effect after Stop. Reopen each saved conversation and check what a follow-up would see. Fail the next results commit, cancellation commit and host shutdown separately. Verify that earlier effects still count exactly once.
 
+### Agent Client Protocol
+
+The [installed client test](test/acp.mjs) runs over stdio with scripted local providers. The runtime-only install omits optional packages as well as development dependencies because the protocol library lists the test server as an optional peer. Verify the model, unchanged prompt and working folder, progress, final answer, cancellation, permission decisions and reported token counts. Check the edited file and both command results after a correction. Keep the stock client independent of the repository.
+
 ### Request inspection
 
 Run `mise run test`. The [timing tests](test/inspection.test.ts) vary each wait separately. Compare the [installed CLI](test/inspection.mjs) with the [host ledger](test/inspection-host.mjs) and the actual notebook. Check that the two inspection paths agree, the conversation counts summaries and failed attempts once, and private inputs and receipts stay out of both the saved measurements and their display.
