@@ -1011,17 +1011,27 @@ test("a short summary leaves room for recent exchanges without reducing the outp
 	assert.deepEqual(last.slice(-5, -1), history.slice(-4));
 });
 
-for (const route of ["local", "hosted"] as const) {
+for (const route of ["local", "hosted", "responses"] as const) {
 	test(
 		route +
 			" budgets history, attachments, schemas and active messages before posting",
 		async (t) => {
 			const fixture = await endpoint(t, (res) => {
-				sse(res, chunk({ content: "Order 218." }, "stop"), stats, "[DONE]");
+				if (route === "responses") {
+					const event = completed(responseText("Order 218."));
+					sse(res, {
+						...event,
+						response: { ...event.response, usage: responseUsage },
+					});
+				} else
+					sse(res, chunk({ content: "Order 218." }, "stop"), stats, "[DONE]");
 				res.end();
 			});
+			const field = route === "responses" ? "input" : "messages";
 			const config = {
-				...fixture[route],
+				...(route === "responses"
+					? { ...fixture.hosted, ...responseOptions }
+					: fixture[route]),
 				contextTokens: 128,
 				outputTokens: 32,
 			};
@@ -1043,16 +1053,25 @@ for (const route of ["local", "hosted"] as const) {
 			const replies = await collect(model(plain, signal));
 			assert.equal(replies.at(-1)?.kind, "candidate");
 			assert.equal(usage.at(-1)?.purpose, "conversation");
-			assert.ok(usage.some((event) => event.purpose === "compaction"));
+			assert.ok(
+				usage.filter((event) => event.purpose === "compaction").length > 1,
+			);
 			assert.equal(usage.length, fixture.requests.length);
-			const last = fixture.requests.at(-1)?.body.messages as {
+			const last = fixture.requests.at(-1)?.body[field] as {
 				content: string;
 			}[];
 			assert.match(JSON.stringify(last), /Order 218/);
 			assert.equal(last.at(-1)?.content, plain.input);
 			assert.equal(history[1].content, long);
-			for (const [index, { body }] of fixture.requests.entries()) {
-				const messages = body.messages as { content: string }[];
+			for (const [index, { body, path }] of fixture.requests.entries()) {
+				const messages = body[field] as { content: string }[];
+				assert.equal(body.model, config.model);
+				if (route === "responses") {
+					assert.equal(path, "/v1/responses");
+					assert.equal(body.max_output_tokens, config.outputTokens);
+					assert.equal(body.store, false);
+					assert.deepEqual(body.reasoning, { effort: "medium" });
+				}
 				assert.ok(
 					messages.reduce(
 						(sum, m) => sum + 8 + Math.ceil(m.content.length / 4),

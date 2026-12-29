@@ -578,11 +578,19 @@ function prepare(
 					}
 				: {}),
 		};
-		const remaining =
-			contextTokens -
-			output -
-			structure(input) -
-			(body.tools ? structure(body.tools) : 0);
+		let remaining = contextTokens - output;
+		for (const item of input) {
+			if ("content" in item && typeof item.content === "string")
+				remaining -= tokens(item.content);
+			else if (
+				"output" in item &&
+				typeof item.output === "string" &&
+				"call_id" in item
+			)
+				remaining -= tokens(item.output) + structure(item.call_id);
+			else remaining -= structure(item);
+		}
+		if (body.tools) remaining -= structure(body.tools);
 		return {
 			body,
 			available,

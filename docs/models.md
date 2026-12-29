@@ -65,7 +65,7 @@ Choose [Responses](https://developers.openai.com/api/docs/guides/migrate-to-resp
 
 This sends `reasoning.effort` set to `medium` and `store` set to `false` on every request to `/responses`, including tool results and summaries. Without `--reasoning-effort`, a new connection uses the model's default effort. New Responses connections send `store: false` unless you specify `--store true`. This controls [response storage at OpenAI](https://developers.openai.com/api/docs/guides/your-data). Theseus still saves your conversation locally, including the [encrypted reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses) needed to resume a tool call.
 
-When you update the same OpenAI connection at the same address, omitted settings retain their previous values. Use `--api chat` to return it to Chat Completions. An unfinished request keeps its original API, effort and storage choice.
+When you update the same OpenAI connection at the same address, Theseus keeps the API, effort and storage settings you omit. If you repeat `--key-env`, include your token budgets to keep them. Use `--api chat` to return to Chat Completions. An unfinished request keeps its original API, effort and storage choice.
 
 ### Set up a script
 
