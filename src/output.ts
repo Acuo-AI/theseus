@@ -16,6 +16,7 @@ import type { ApprovalLabel } from "./sessions.js";
 
 export type RunSettings = {
 	host?: string;
+	unattended?: boolean;
 	model?: string;
 	project?: string;
 	attach?: string[];
@@ -178,6 +179,7 @@ export function parseRun(args: string[]): {
 			args,
 			options: {
 				host: { type: "string" },
+				unattended: { type: "boolean" },
 				model: { type: "string" },
 				project: { type: "string" },
 				attach: { type: "string", multiple: true },
@@ -191,19 +193,21 @@ export function parseRun(args: string[]): {
 			if (token.kind !== "option") continue;
 			if (
 				(token.name !== "attach" && names.has(token.name)) ||
-				!token.value?.trim()
+				(token.name !== "unattended" && !token.value?.trim())
 			)
 				invalid = true;
 			names.add(token.name);
 		}
 		if (
 			invalid ||
+			(values.unattended && values.host) ||
 			positionals.length > 1 ||
 			(values.format !== undefined && values.format !== format)
 		)
 			return { format };
 		const options: RunSettings = {};
 		if (values.host) options.host = values.host;
+		if (values.unattended) options.unattended = true;
 		if (values.model) options.model = values.model;
 		if (values.project) options.project = values.project;
 		if (values.attach) options.attach = values.attach;

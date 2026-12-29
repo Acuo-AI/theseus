@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	copyFileSync,
@@ -8,6 +9,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
+	renameSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -120,6 +122,7 @@ const server = createServer(async (req, res) => {
 	received.push(body);
 	const next = pending.shift();
 	if (!next) return res.writeHead(400).end();
+	next.before?.();
 	const delta = next.name
 		? {
 				tool_calls: [
@@ -141,17 +144,21 @@ const server = createServer(async (req, res) => {
 	res.end(`data: ${event}\n\ndata: [DONE]\n\n`);
 });
 
-async function run(input, code = 0, format = "json", route = hosted) {
+async function run(input, code = 0, format = "json", route = hosted, stopOn) {
 	const worker = spawn(
 		process.execPath,
 		[cli, "run", "--format", format, ...route, input],
-		options,
+		route.includes("--project") ? { ...options, cwd: root } : options,
 	);
 	const done = once(worker, "close");
 	worker.stdin.end();
 	let out = "";
 	let err = "";
 	function ack(value) {
+		if (stopOn && value.includes(stopOn)) {
+			stopOn = undefined;
+			worker.kill("SIGINT");
+		}
 		if (input === "stream" && value.includes("first line"))
 			writeFileSync(join(cwd, "ack"), "");
 	}
@@ -295,6 +302,151 @@ async function scripts() {
 	}
 }
 
+const unattended = ["--unattended", "--project", project, "--model", "primary"];
+
+async function workspace() {
+	const path = "check.txt";
+	const file = join(project, path);
+	const read = { name: "read_file", args: { path } };
+	const create = { name: "create_file", args: { path, content: "draft" } };
+	const edit = {
+		name: "edit_file",
+		args: {
+			path,
+			oldText: "draft",
+			newText: "ready",
+			version: createHash("sha256").update("draft").digest("hex"),
+		},
+	};
+	const check = {
+		name: "run_command",
+		args: {
+			executable: "node",
+			args: [
+				"-e",
+				'const value = require("node:fs").readFileSync("check.txt", "utf8"); console.log(value); if (value !== "ready") process.exitCode = 7',
+			],
+		},
+	};
+	pending.push(create);
+	await run("Create a file.", 4, "json", []);
+	assert.equal(existsSync(file), false);
+	pending.push(
+		{ name: "list_directory", args: { path: "." } },
+		create,
+		read,
+		edit,
+		check,
+	);
+	answer("Verified.");
+	const success = await run(
+		"Create and verify the file.",
+		0,
+		"jsonl",
+		unattended,
+	);
+	assert.equal(success.final.answer, "Verified.");
+	assert.equal(success.final.effects, 2);
+	assert.deepEqual(
+		success.messages.filter((m) => m.type === "verified").map((m) => m.outcome),
+		["value", "effect", "value", "effect", "value"],
+	);
+	assert.deepEqual(success.final.commands, [
+		{ exitCode: 0, stdout: "ready\n", stderr: "" },
+	]);
+	assert.equal(readFileSync(file, "utf8"), "ready");
+	assert.equal(preview().turn.changes.length, 2);
+	pending.push(read);
+	await run("Read it again.", 4, "json", []);
+	assert.equal(preview().turn.approval.description, "Read a file");
+	writeFileSync(file, "draft");
+	pending.push(read, check, edit, check);
+	answer("Checked again.");
+	const retry = await run(
+		"Correct the failure and check again.",
+		1,
+		"json",
+		unattended,
+	);
+	assert.equal(retry.effects, 1);
+	assert.deepEqual(
+		retry.commands.map(({ exitCode }) => exitCode),
+		[7, 0],
+	);
+	assert.match(retry.message, /code 7/);
+	assert.equal(readFileSync(file, "utf8"), "ready");
+	writeFileSync(file, "draft");
+	pending.push(read, {
+		...edit,
+		before: () => writeFileSync(file, "draft by another writer"),
+	});
+	answer("Finished.");
+	const stale = await run("Edit the file.", 1, "json", unattended);
+	assert.equal(stale.effects, 0);
+	assert.equal(readFileSync(file, "utf8"), "draft by another writer");
+	pending.push({
+		name: check.name,
+		args: { executable: "node", args: ["--version"], cwd: ".." },
+	});
+	await run("Check another directory.", 4, "json", unattended);
+	assert.equal(preview().turn.approval.description, "Run a local command");
+	const resumed = interactive(
+		{ ...options, cwd: root },
+		"resume",
+		preview().id,
+		"--project",
+		project,
+	);
+	await resumed.see("Enter to continue.");
+	await resumed.see('Run "node" "--version"', "\r");
+	await resumed.see("> Decline");
+	pending.push(check);
+	await resumed.see('Run "node" "-e"', "\r");
+	await resumed.see("Stopped.", "\x03");
+	await resumed.see(idle);
+	await resumed.leave();
+	const previous = join(root, "previous");
+	const next = join(root, "next");
+	pending.push({
+		name: check.name,
+		args: {
+			executable: "node",
+			args: ["-e", 'require("node:fs").writeFileSync("started", "yes")'],
+		},
+		before() {
+			renameSync(project, previous);
+			mkdirSync(project);
+		},
+	});
+	try {
+		await run("Check the workspace.", 4, "json", unattended);
+		assert.equal(existsSync(join(project, "started")), false);
+	} finally {
+		renameSync(project, next);
+		renameSync(previous, project);
+	}
+	await run("Run the host.", 2, "json", [...hosted, "--unattended"]);
+	if (process.platform !== "win32") {
+		const stop = join(project, "stop");
+		mkdirSync(stop);
+		copyFileSync("process-fixture.cjs", join(stop, "task.cjs"));
+		pending.push({
+			name: check.name,
+			args: { ...commandFor("tree"), cwd: "stop" },
+		});
+		const stopped = await run(
+			"Start the job.",
+			130,
+			"jsonl",
+			unattended,
+			"child ready",
+		);
+		assert.equal(stopped.final.outcome, "cancelled");
+		for (const name of ["root", "leaf"]) await exited(processID(stop, name));
+		assert.equal(existsSync(join(stop, "done")), false);
+	}
+}
+
 async function conversation() {
 	const question = "Show these arguments.";
 	call("echo");
@@ -373,6 +525,9 @@ async function conversation() {
 		);
 		await terminal.see(idle);
 		if (mode === "revoke") {
+			call("revoke");
+			answer("Nothing ran.");
+			await run("Check revoked access.", 5, "json", unattended);
 			await terminal.see(
 				"Access revoked  Run a local command",
 				"/permissions\r",
@@ -380,6 +535,9 @@ async function conversation() {
 			await terminal.see("> Ask every time", menu);
 			await terminal.see("Needs approval  Run a local command", "\r");
 			await terminal.see(idle);
+			call("revoke");
+			await run("Check saved approval.", 4, "json", unattended);
+			assert.equal(count("revoke"), 0);
 		}
 		const screen = await terminal.leave();
 		safe(screen);
@@ -425,20 +583,40 @@ async function conversation() {
 	assert.ok(
 		!received.at(-1).tools.some((item) => item.function.name === "run_command"),
 	);
+	answer("Tool hidden.");
+	await run("Check available tools.", 0, "json", unattended);
+	assert.ok(
+		!received.at(-1).tools.some((item) => item.function.name === "run_command"),
+	);
+}
+
+function processID(directory, name) {
+	const pid = Number(readFileSync(join(directory, name), "utf8"));
+	assert.ok(Number.isSafeInteger(pid) && pid > 1);
+	return pid;
+}
+
+async function exited(pid) {
+	for (let i = 0; i < 100; i++) {
+		try {
+			process.kill(pid, 0);
+		} catch {
+			break;
+		}
+		await delay(20);
+	}
+	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 }
 
 async function stopTree(mode) {
-	function processID(name) {
-		const pid = Number(readFileSync(join(cwd, name), "utf8"));
-		assert.ok(Number.isSafeInteger(pid) && pid > 1);
-		return pid;
-	}
 	const terminal = interactive(options, ...hosted);
 	await terminal.see(idle);
 	await terminal.see('Output "child ready', `${mode}\r`);
 	if (mode === "direct") {
-		assert.throws(() => process.kill(processID("root"), 0), { code: "ESRCH" });
-		assert.ok(process.kill(processID("leaf"), 0));
+		assert.throws(() => process.kill(processID(cwd, "root"), 0), {
+			code: "ESRCH",
+		});
+		assert.ok(process.kill(processID(cwd, "leaf"), 0));
 	}
 	await terminal.see("Stopped.", "\x03");
 	assert.equal(existsSync(join(cwd, "done")), false);
@@ -449,16 +627,7 @@ async function stopTree(mode) {
 	for (const name of mode === "handoff"
 		? ["root", "launcher", "leaf"]
 		: ["root", "leaf"]) {
-		const pid = processID(name);
-		for (let i = 0; i < 100; i++) {
-			try {
-				process.kill(pid, 0);
-			} catch {
-				break;
-			}
-			await delay(20);
-		}
-		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+		await exited(processID(cwd, name));
 	}
 	await terminal.see("Finished.", "echo\r");
 	await terminal.see(idle);
@@ -493,6 +662,7 @@ try {
 		}),
 	);
 	await scripts();
+	await workspace();
 	options.env.LATER_SERVER = markers[4];
 	await conversation();
 	const sibling = spawn(

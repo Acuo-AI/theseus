@@ -56,7 +56,17 @@ test("late activity cannot append another script event after a candidate or Stop
 });
 
 test("malformed flags and ambiguous arguments stop before opening the host", () => {
+	assert.deepEqual(parseRun(["--unattended", "--project", "work"]).options, {
+		unattended: true,
+		project: "work",
+	});
+	assert.deepEqual(parseRun(["--", "--unattended"]).options, {
+		prompt: "--unattended",
+	});
 	for (const argv of [
+		["--unattended", "--unattended"],
+		["--unattended=false"],
+		["--unattended", "--host", "orders.mjs"],
 		["--model"],
 		["--format", "xml"],
 		["--host", " "],

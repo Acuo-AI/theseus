@@ -41,8 +41,9 @@ const commands: CliCommand[] = [
 	{
 		name: "run",
 		usage:
-			"run [--host path] [--model name] [--project folder] [--attach file] [--format text|json|jsonl] [prompt]",
-		summary: "Ask a question or pipe a request.",
+			"run [--host path | --unattended] [--model name] [--project folder] [--attach file] [--format text|json|jsonl] [prompt]",
+		summary:
+			"Ask a question or pipe a request. --unattended permits project files and commands for one run in an isolated workspace.",
 		run: async (args) => (await import("./run.ts")).run(args),
 	},
 ];
